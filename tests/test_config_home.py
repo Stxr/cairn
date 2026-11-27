@@ -9,6 +9,7 @@ from typer.testing import CliRunner
 
 from cairn.cli.main import app
 from cairn.core.config import (
+    find_cwd_repo_root,
     find_repo_root,
     init_cairn_home,
     load_settings,
@@ -73,9 +74,9 @@ def test_absolute_data_dir_override_respected(tmp_path: Path, monkeypatch) -> No
     assert s.cairn_data_dir == ext_data.resolve()
 
 
-def test_find_repo_root_and_upgrade_cli(tmp_path: Path, monkeypatch) -> None:
-    repo = find_repo_root()
-    assert repo is not None and (repo / "pyproject.toml").exists()
+def test_find_repo_root_and_upgrade_cli_worktree_priority(tmp_path: Path, monkeypatch) -> None:
+    installed_repo = find_repo_root()
+    assert installed_repo is not None and (installed_repo / "pyproject.toml").exists()
 
     monkeypatch.setenv("CAIRN_HOME", str(tmp_path / "home"))
     calls: list[list[str]] = []
@@ -87,19 +88,46 @@ def test_find_repo_root_and_upgrade_cli(tmp_path: Path, monkeypatch) -> None:
         return SimpleNamespace(returncode=0)
 
     monkeypatch.setattr("cairn.cli.main.subprocess.run", _fake_run)
-
     runner = CliRunner()
-    res = runner.invoke(app, ["upgrade", "--no-restart"])
-    assert res.exit_code == 0, res.output
-    assert len(calls) == 1
-    assert calls[0] == [
+
+    # 1) Outside any Cairn repo -> falls back to currently installed editable repo
+    unrelated = tmp_path / "unrelated"
+    unrelated.mkdir()
+    monkeypatch.chdir(unrelated)
+    assert find_cwd_repo_root() is None
+
+    res1 = runner.invoke(app, ["upgrade", "--no-restart"])
+    assert res1.exit_code == 0, res1.output
+    assert calls[-1] == [
         "/usr/local/bin/uv",
         "tool",
         "install",
         "--editable",
-        str(repo),
+        str(installed_repo),
         "--python",
         "3.12",
         "--reinstall",
     ]
+
+    # 2) Inside a second git worktree (even from a nested subdir) -> prefers current worktree!
+    wt2 = tmp_path / "cairn-worktree-2"
+    nested = wt2 / "src" / "cairn" / "notify"
+    nested.mkdir(parents=True)
+    (wt2 / "pyproject.toml").write_text('[project]\nname = "cairn"\n', encoding="utf-8")
+    (wt2 / "src" / "cairn" / "__init__.py").write_text("", encoding="utf-8")
+    monkeypatch.chdir(nested)
+    assert find_cwd_repo_root() == wt2.resolve()
+
+    res2 = runner.invoke(app, ["upgrade", "--no-restart"])
+    assert res2.exit_code == 0, res2.output
+    assert "切换全局 cairn 源码" in res2.output
+    assert calls[-1][4] == str(wt2.resolve())
+
+    # 3) Explicit --source overrides both CWD worktree and installed repo
+    wt3 = tmp_path / "cairn-worktree-3"
+    wt3.mkdir()
+    (wt3 / "pyproject.toml").write_text('[project]\nname = "cairn"\n', encoding="utf-8")
+    res3 = runner.invoke(app, ["upgrade", "--no-restart", "--source", str(wt3)])
+    assert res3.exit_code == 0, res3.output
+    assert calls[-1][4] == str(wt3.resolve())
 

@@ -130,11 +130,24 @@ def resolve_cairn_home(home: Path | str | None = None) -> Path:
     return (Path.home() / ".cairn").resolve()
 
 
+def _is_cairn_repo(path: Path) -> bool:
+    return (path / "pyproject.toml").is_file() and (path / "src" / "cairn" / "__init__.py").is_file()
+
+
 def find_repo_root() -> Path | None:
-    """Locate source repository root when running from an editable checkout."""
+    """Locate the currently installed editable package's source repository root (via `__file__`)."""
     candidate = Path(__file__).resolve().parents[3]
-    if (candidate / "pyproject.toml").exists() and (candidate / "src" / "cairn").is_dir():
+    if _is_cairn_repo(candidate):
         return candidate
+    return None
+
+
+def find_cwd_repo_root(start: Path | None = None) -> Path | None:
+    """Walk upward from `start` (default CWD) to detect a Cairn repo / git worktree."""
+    cur = (start or Path.cwd()).resolve()
+    for candidate in (cur, *cur.parents):
+        if _is_cairn_repo(candidate):
+            return candidate
     return None
 
 
