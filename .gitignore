@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.env
+/data/
+/reports/
+/logs/
+*.duckdb*
+*.sqlite*
+.DS_Store

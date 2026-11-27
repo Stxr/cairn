@@ -1,0 +1,40 @@
+# =============================================================================
+# Cairn 三地观察标的池配置（首期复用已查询的 6 只标的，零额外配额消耗）
+# =============================================================================
+# 说明：
+# - market: HK / US / CN
+# - execution: signal_only (A 股强制锁定) | auto (遵循全局 CAIRN_EXECUTION_MODE)
+# - session: intraday (常规盘，默认) | all (含盘前/盘后/夜盘，仅美股有效)
+
+defaults:
+  default_period: "1m"
+  warmup_bars: 200
+
+markets:
+  HK:
+    execution: auto
+    session: intraday
+    symbols:
+      - symbol: "700.HK"
+        name: "腾讯控股"
+
+  US:
+    execution: auto
+    session: intraday
+    symbols:
+      - symbol: "AAPL.US"
+        name: "Apple Inc."
+
+  CN:
+    execution: signal_only   # A 股强制只做行情回测、监控与信号推送
+    session: intraday
+    symbols:
+      - symbol: "600519.SH"
+        name: "贵州茅台"
+      - symbol: "510300.SH"
+        name: "沪深300ETF"
+      - symbol: "301588.SZ"
+        name: "美新科技"
+      - symbol: "000001.SH"
+        name: "上证指数"
+        tradeable: false

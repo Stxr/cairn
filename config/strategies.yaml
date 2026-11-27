@@ -1,0 +1,47 @@
+# =============================================================================
+# Cairn 策略配置（回测与实时监控共用同一套策略定义）
+# =============================================================================
+strategies:
+  - name: "ema_cross_fast"
+    type: "ema_cross"
+    enabled: true
+    period: "1m"
+    symbols:
+      - "700.HK"
+      - "AAPL.US"
+      - "600519.SH"
+      - "510300.SH"
+      - "301588.SZ"
+    params:
+      fast_period: 9
+      slow_period: 21
+      vol_ma_period: 20
+      min_vol_ratio: 1.0
+
+  - name: "rsi_reversion_1m"
+    type: "rsi_reversion"
+    enabled: true
+    period: "1m"
+    symbols:
+      - "700.HK"
+      - "AAPL.US"
+      - "600519.SH"
+      - "510300.SH"
+    params:
+      rsi_period: 14
+      oversold: 30.0
+      overbought: 70.0
+      bb_period: 20
+      bb_std: 2.0
+
+  - name: "orb_breakout_1m"
+    type: "orb_breakout"
+    enabled: false
+    period: "1m"
+    symbols:
+      - "700.HK"
+      - "AAPL.US"
+      - "510300.SH"
+    params:
+      opening_minutes: 15
+      vol_multiplier: 1.2
