@@ -1,28 +1,32 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   Activity,
   AlertTriangle,
   Bell,
+  BrainCircuit,
   CheckCircle2,
   Link2,
   Loader2,
   PlusCircle,
+  Save,
   Send,
   ShieldCheck,
   Stethoscope,
 } from "lucide-react";
 import { KpiCard } from "../components/ui/KpiCard";
 import { api, formatIsoShort } from "../lib/api";
-import type { AuthStatus, DoctorReport, NotifyTestResponse } from "../types/api";
+import type { AiStatus, AuthStatus, DoctorReport, NotifyTestResponse } from "../types/api";
 
 interface SystemConnectViewProps {
   authStatus: AuthStatus | null;
+  aiStatus?: AiStatus | null;
   onOpenAuthModal: () => void;
   onDataChanged: () => void;
 }
 
 export function SystemConnectView({
   authStatus,
+  aiStatus,
   onOpenAuthModal,
   onDataChanged,
 }: SystemConnectViewProps) {
@@ -40,6 +44,37 @@ export function SystemConnectView({
   const [seedMsg, setSeedMsg] = useState<string | null>(null);
 
   const [regionBusy, setRegionBusy] = useState(false);
+
+  const [aiModel, setAiModel] = useState(aiStatus?.model ?? "gemini-4-neon");
+  const [aiThinking, setAiThinking] = useState(aiStatus?.thinking_level ?? "medium");
+  const [aiBusy, setAiBusy] = useState(false);
+  const [aiMsg, setAiMsg] = useState<{ tone: "ok" | "err"; text: string } | null>(null);
+
+  useEffect(() => {
+    if (aiStatus?.model) setAiModel(aiStatus.model);
+    if (aiStatus?.thinking_level) setAiThinking(aiStatus.thinking_level);
+  }, [aiStatus?.model, aiStatus?.thinking_level]);
+
+  const handleSaveAiConfig = async () => {
+    if (!aiModel.trim()) return;
+    setAiBusy(true);
+    setAiMsg(null);
+    try {
+      const updated = await api.updateAiConfig({
+        model: aiModel.trim(),
+        thinking_level: aiThinking,
+      });
+      setAiMsg({
+        tone: "ok",
+        text: `已保存并热生效：${updated.model} (${updated.thinking_level})，三端共享 ~/.cairn/.env`,
+      });
+      onDataChanged();
+    } catch (err) {
+      setAiMsg({ tone: "err", text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setAiBusy(false);
+    }
+  };
 
   const handleRunDoctor = async () => {
     setDoctorLoading(true);
@@ -102,8 +137,8 @@ export function SystemConnectView({
 
   return (
     <div className="space-y-5">
-      {/* Top 3 Action Cards: Connection, Notify Test, Quota Seed */}
-      <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+      {/* Top 4 Action Cards: Connection, AI Engine Config, Notify Test, Quota Seed */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
         {/* Longbridge Connection Card */}
         <div className="rounded-xl border border-slate-800/80 bg-[#0d1424] p-4 flex flex-col justify-between gap-4">
           <div className="space-y-2.5">
@@ -159,6 +194,87 @@ export function SystemConnectView({
             <ShieldCheck className="w-4 h-4" />
             {authStatus?.ready ? "管理授权 / 切换 Token 模式" : "一键注册并授权连接 Longbridge"}
           </button>
+        </div>
+
+        {/* AI Engine & Model Configuration Card */}
+        <div className="rounded-xl border border-indigo-500/25 bg-[#0d1424] p-4 flex flex-col justify-between gap-3">
+          <div className="space-y-2.5">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <BrainCircuit className="w-4 h-4 text-indigo-400" />
+                <h3 className="text-sm font-semibold text-slate-100">AI 引擎与模型配置</h3>
+              </div>
+              <span
+                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold border ${
+                  aiStatus?.configured
+                    ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/35"
+                    : "bg-amber-500/15 text-amber-300 border-amber-500/35"
+                }`}
+              >
+                {aiStatus?.configured ? <CheckCircle2 className="w-3 h-3" /> : <AlertTriangle className="w-3 h-3" />}
+                {aiStatus?.provider_label ?? "Gemini"} · {aiStatus?.configured ? "已就绪" : "未配密钥"}
+              </span>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+              <div className="sm:col-span-2">
+                <label className="block text-[11px] text-slate-400 mb-1">默认模型（支持下拉或自定义输入）</label>
+                <input
+                  list="cairn-ai-models"
+                  value={aiModel}
+                  onChange={(e) => setAiModel(e.target.value)}
+                  placeholder="如 gemini-4-neon"
+                  className="w-full rounded-lg border border-slate-700/80 bg-slate-900/90 px-3 py-1.5 text-xs text-slate-100 font-mono-num focus:border-indigo-400 focus:outline-none"
+                />
+                <datalist id="cairn-ai-models">
+                  {(aiStatus?.available_models ?? ["gemini-4-neon", "gemini-4-argon", "gemini-3.8-flash"]).map((m) => (
+                    <option key={m} value={m} />
+                  ))}
+                </datalist>
+              </div>
+              <div>
+                <label className="block text-[11px] text-slate-400 mb-1">推理思考档位</label>
+                <select
+                  value={aiThinking}
+                  onChange={(e) => setAiThinking(e.target.value)}
+                  className="w-full rounded-lg border border-slate-700/80 bg-slate-900/90 px-2.5 py-1.5 text-xs text-slate-100 font-mono-num focus:border-indigo-400 focus:outline-none"
+                >
+                  {(aiStatus?.available_thinking_levels ?? ["low", "medium", "high", "off"]).map((lv) => (
+                    <option key={lv} value={lv}>
+                      {lv}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+
+            <p className="text-[11px] text-slate-500 leading-relaxed">
+              写入 <code className="text-slate-300">~/.cairn/.env</code> 并热生效，与终端 <code className="text-slate-300">cairn ai config</code> 及飞书 <code className="text-slate-300">/ai</code> 卡片实时同步。
+            </p>
+          </div>
+
+          <div className="space-y-2">
+            {aiMsg && (
+              <div
+                className={`rounded-lg border px-3 py-1.5 text-[11px] ${
+                  aiMsg.tone === "ok"
+                    ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-200"
+                    : "border-rose-500/35 bg-rose-500/10 text-rose-200"
+                }`}
+              >
+                {aiMsg.text}
+              </div>
+            )}
+            <button
+              type="button"
+              disabled={aiBusy || !aiModel.trim()}
+              onClick={() => void handleSaveAiConfig()}
+              className="w-full inline-flex items-center justify-center gap-2 rounded-lg border border-indigo-500/45 bg-indigo-500/20 px-4 py-2 text-xs font-semibold text-indigo-100 hover:bg-indigo-500/30 disabled:opacity-50 transition cursor-pointer"
+            >
+              {aiBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
+              保存为三端默认 AI 模型
+            </button>
+          </div>
         </div>
 
         {/* Notify Channel Test Card */}

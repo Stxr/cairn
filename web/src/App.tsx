@@ -4,6 +4,7 @@ import {
   Database,
   Grid3X3,
   Link2,
+  Newspaper,
   Radio,
   RefreshCw,
   Shield,
@@ -15,6 +16,7 @@ import { BacktestWorkbench } from "./pages/BacktestWorkbench";
 import { CacheQuotaView } from "./pages/CacheQuotaView";
 import { GridOptimizer } from "./pages/GridOptimizer";
 import { LiveMonitorView } from "./pages/LiveMonitorView";
+import { NewsAiView } from "./pages/NewsAiView";
 import { SystemConnectView } from "./pages/SystemConnectView";
 import type {
   AuthStatus,
@@ -29,6 +31,7 @@ import type {
 const TABS: { id: TabId; label: string; icon: typeof CandlestickChart }[] = [
   { id: "backtest", label: "回测工作台", icon: CandlestickChart },
   { id: "grid", label: "参数网格寻优", icon: Grid3X3 },
+  { id: "intel", label: "资讯与 AI", icon: Newspaper },
   { id: "cache", label: "缓存与配额", icon: Database },
   { id: "monitor", label: "实时监控看板", icon: Radio },
   { id: "system", label: "连接与体检", icon: Stethoscope },
@@ -200,6 +203,7 @@ export default function App() {
             cacheItems={cacheData?.items ?? []}
             universeSymbols={cacheData?.universe_symbols ?? []}
             strategies={strategiesData?.builtins ?? []}
+            aiStatus={strategiesData?.ai_status ?? null}
             preset={preset}
             onPresetConsumed={() => setPreset(null)}
             onDataChanged={() => void loadBootstrap()}
@@ -212,6 +216,16 @@ export default function App() {
             strategies={strategiesData?.builtins ?? []}
             onLoadPreset={handleOpenInWorkbench}
             onDataChanged={() => void loadBootstrap()}
+          />
+        )}
+        {activeTab === "intel" && (
+          <NewsAiView
+            cacheItems={cacheData?.items ?? []}
+            universeSymbols={cacheData?.universe_symbols ?? []}
+            strategies={strategiesData?.builtins ?? []}
+            aiStatus={strategiesData?.ai_status ?? null}
+            onOpenInWorkbench={handleOpenInWorkbench}
+            onAiConfigSaved={() => void loadBootstrap()}
           />
         )}
         {activeTab === "cache" && (
@@ -228,6 +242,7 @@ export default function App() {
         {activeTab === "system" && (
           <SystemConnectView
             authStatus={authStatus}
+            aiStatus={strategiesData?.ai_status ?? null}
             onOpenAuthModal={() => {
               setAuthModalReason(null);
               setAuthModalOpen(true);

@@ -100,6 +100,10 @@ def run_parameter_grid(
     sym = symbol.upper()
     market = Market.from_symbol(sym)
     strat_cls = STRATEGY_REGISTRY[key]
+    if not strat_cls.SUPPORTS_GRID:
+        raise ValueError(
+            f"策略 '{strat_cls.DISPLAY_NAME or key}' 不支持多组参数网格批量扫描，请在回测工作台单独运行。"
+        )
     merged_base = {**strat_cls.default_params(), **(base_params or {})}
     engine = BacktestEngine(
         initial_capital=initial_capital,

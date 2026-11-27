@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from typing import Any
 
 from cairn.backtest.market_rules import MarketRule, get_market_rule
 from cairn.backtest.metrics import BacktestResult, EquityPoint, compute_metrics
@@ -39,6 +40,7 @@ class BacktestEngine:
         strategy: BaseStrategy,
         *,
         record_indicators: bool = False,
+        initial_state: dict[str, Any] | None = None,
     ) -> BacktestResult:
         sym = symbol.upper()
         market = Market.from_symbol(sym)
@@ -46,6 +48,8 @@ class BacktestEngine:
         tz = MARKET_TIMEZONES[market]
 
         ctx = StrategyContext(max_history=600, record_indicators=record_indicators)
+        if initial_state:
+            ctx.state.update(initial_state)
         pos = Position(symbol=sym, market=market, quantity=0, available_quantity=0)
         ctx.positions[sym] = pos
         strategy.on_init(ctx)

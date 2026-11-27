@@ -1,8 +1,16 @@
-"""Unified application service layer shared by CLI, Web Workbench, and Feishu Bot."""
+"""Unified application services shared across CLI, Web, and Feishu Bot."""
 
-from __future__ import annotations
-
+from cairn.service.ai_service import AiService, GeminiProvider, LLMProvider, build_llm_provider
 from cairn.service.auth_service import AuthService
+from cairn.service.news_service import NewsService
 from cairn.service.runtime_manager import RuntimeManager
 
-__all__ = ["AuthService", "RuntimeManager"]
+__all__ = [
+    "AiService",
+    "AuthService",
+    "GeminiProvider",
+    "LLMProvider",
+    "NewsService",
+    "RuntimeManager",
+    "build_llm_provider",
+]

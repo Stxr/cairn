@@ -5,15 +5,37 @@ from __future__ import annotations
 from typing import Any
 
 from cairn.strategy.base import BaseStrategy
+from cairn.strategy.builtins.ai_fusion import AiFusionStrategy
 from cairn.strategy.builtins.ema_cross import EmaCrossStrategy
+from cairn.strategy.builtins.mfi_flow import MfiFlowStrategy
 from cairn.strategy.builtins.orb_breakout import OrbBreakoutStrategy
 from cairn.strategy.builtins.rsi_reversion import RsiReversionStrategy
+from cairn.strategy.builtins.vpa_breakout import VpaBreakoutStrategy
+from cairn.strategy.builtins.vwap_reversion import VwapReversionStrategy
 
 STRATEGY_REGISTRY: dict[str, type[BaseStrategy]] = {
+    # Volume-Price (量价结合)
+    "vwap_reversion": VwapReversionStrategy,
+    "vpa_breakout": VpaBreakoutStrategy,
+    "mfi_flow": MfiFlowStrategy,
+    # AI Hybrid (Pluggable LLM Provider)
+    "ai_fusion": AiFusionStrategy,
+    # Classic Technicals
     "ema_cross": EmaCrossStrategy,
     "rsi_reversion": RsiReversionStrategy,
     "orb_breakout": OrbBreakoutStrategy,
 }
+
+# Preserve meaningful display order: volume_price -> ai -> classic
+_DISPLAY_ORDER = [
+    "vwap_reversion",
+    "vpa_breakout",
+    "mfi_flow",
+    "ai_fusion",
+    "ema_cross",
+    "orb_breakout",
+    "rsi_reversion",
+]
 
 
 def create_strategy(strategy_type: str, name: str | None = None, params: dict[str, Any] | None = None) -> BaseStrategy:
@@ -26,14 +48,21 @@ def create_strategy(strategy_type: str, name: str | None = None, params: dict[st
 
 def list_strategy_metadata() -> list[dict[str, Any]]:
     """Return declarative metadata & parameter schemas for all registered strategies."""
+    ordered_keys = [k for k in _DISPLAY_ORDER if k in STRATEGY_REGISTRY]
+    for k in sorted(STRATEGY_REGISTRY):
+        if k not in ordered_keys:
+            ordered_keys.append(k)
+
     items: list[dict[str, Any]] = []
-    for key in sorted(STRATEGY_REGISTRY):
+    for key in ordered_keys:
         cls = STRATEGY_REGISTRY[key]
         items.append(
             {
                 "type": key,
                 "display_name": cls.DISPLAY_NAME or key,
                 "description": cls.DESCRIPTION,
+                "category": cls.CATEGORY,
+                "supports_grid": cls.SUPPORTS_GRID,
                 "params": [
                     {
                         "name": s.name,

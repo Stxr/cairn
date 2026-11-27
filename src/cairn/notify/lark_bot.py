@@ -41,6 +41,7 @@ from cairn.data.quota import StateDatabase
 from cairn.data.storage import MarketDataStore
 from cairn.notify.cards import (
     QuoteSnapshot,
+    build_ai_config_card,
     build_cache_card,
     build_help_card,
     build_notice_card,
@@ -195,6 +196,8 @@ class LarkCommandRouter:
         allowed_open_ids: set[str] | None = None,
         quote_fetcher: Callable[[str], Awaitable[QuoteSnapshot | None]] | None = None,
         status_provider: Callable[[], dict[str, Any]] | None = None,
+        ai_status_provider: Callable[[], dict[str, Any]] | None = None,
+        ai_config_updater: Callable[..., dict[str, Any]] | None = None,
     ) -> None:
         self.state_db = state_db
         self.store = store
@@ -204,6 +207,8 @@ class LarkCommandRouter:
         self.allowed_open_ids = {x.strip() for x in (allowed_open_ids or set()) if x.strip()}
         self.quote_fetcher = quote_fetcher
         self.status_provider = status_provider
+        self.ai_status_provider = ai_status_provider
+        self.ai_config_updater = ai_config_updater
 
     def is_authorized(self, open_id: str) -> bool:
         if not self.allowed_open_ids:
@@ -219,6 +224,13 @@ class LarkCommandRouter:
         mb = self.store.disk_usage_bytes() / (1024 * 1024)
         paused = self.dispatcher.paused if self.dispatcher else False
         extra = self.status_provider() if self.status_provider else {}
+        ai_label = ""
+        if self.ai_status_provider is not None:
+            try:
+                ai_st = self.ai_status_provider()
+                ai_label = f"{ai_st.get('model', '')} ({ai_st.get('thinking_level', 'medium')})"
+            except Exception:
+                ai_label = ""
         return build_status_card(
             execution_mode=self.execution_mode,
             paused=paused,
@@ -227,6 +239,7 @@ class LarkCommandRouter:
             cache_mb=mb,
             subscribed_count=int(extra.get("subscribed_count", 0)),
             bars_received=int(extra.get("bars_received", 0)),
+            ai_label=ai_label,
         )
 
     async def handle_text_command(
@@ -300,6 +313,29 @@ class LarkCommandRouter:
             self.dispatcher.paused = False
             return self._make_status_card()
 
+        if cmd in ("/ai", "ai", "模型"):
+            if self.ai_status_provider is None:
+                return build_notice_card("AI 配置未挂载", "当前模式未挂载 AI 服务。", template="orange")
+            if not args:
+                return build_ai_config_card(self.ai_status_provider())
+            if self.ai_config_updater is None:
+                return build_notice_card("操作不可用", "当前模式不支持修改 AI 配置。", template="orange")
+            levels = {"low", "med", "medium", "high", "off"}
+            first = args[0].strip()
+            model_arg: str | None = None
+            thinking_arg: str | None = None
+            if len(args) == 1 and first.lower() in levels:
+                thinking_arg = first.lower()
+            else:
+                model_arg = first
+                if len(args) >= 2:
+                    thinking_arg = args[1].strip().lower()
+            try:
+                updated_ai = self.ai_config_updater(model=model_arg, thinking_level=thinking_arg)
+                return build_ai_config_card(updated_ai)
+            except Exception as exc:
+                return build_notice_card("AI 配置更新失败", f"`{exc}`", template="red")
+
         if text.startswith("/"):
             return build_notice_card(
                 "未知指令",
@@ -341,6 +377,28 @@ class LarkCommandRouter:
 
         if action == "refresh_status":
             return ("success", "状态已刷新", self._make_status_card())
+
+        if action == "open_ai_config":
+            if self.ai_status_provider is None:
+                return ("warning", "当前未挂载 AI 配置服务", None)
+            return ("info", "已切换至 AI 模型配置卡片", build_ai_config_card(self.ai_status_provider()))
+
+        if action == "set_ai_config":
+            if self.ai_config_updater is None:
+                return ("warning", "当前不支持修改 AI 配置", None)
+            try:
+                updated_ai = self.ai_config_updater(
+                    provider=value.get("provider"),
+                    model=value.get("model"),
+                    thinking_level=value.get("thinking_level"),
+                )
+                return (
+                    "success",
+                    f"AI 配置已热生效：{updated_ai['model']} ({updated_ai['thinking_level']})",
+                    build_ai_config_card(updated_ai),
+                )
+            except Exception as exc:
+                return ("error", f"更新失败: {exc}", None)
 
         if action == "refresh_quote" and symbol and self.quote_fetcher is not None:
             try:

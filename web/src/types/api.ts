@@ -2,7 +2,7 @@ export type Market = "HK" | "US" | "CN" | "UNKNOWN";
 export type Period = "1m" | "5m" | "15m" | "30m" | "1h" | "day" | "week" | "month";
 export type AdjustMode = "forward" | "none";
 export type TradeSessionFilter = "intraday" | "all";
-export type TabId = "backtest" | "grid" | "cache" | "monitor" | "system";
+export type TabId = "backtest" | "grid" | "intel" | "cache" | "monitor" | "system";
 
 export interface OAuthFlowStatus {
   status: "idle" | "registering" | "waiting_authorization" | "authenticated" | "failed";
@@ -229,11 +229,28 @@ export interface StrategyParamSpec {
   description: string;
 }
 
+export type StrategyCategory = "volume_price" | "ai" | "classic";
+
 export interface StrategyMeta {
   type: string;
   display_name: string;
   description: string;
+  category?: StrategyCategory;
+  supports_grid?: boolean;
   params: StrategyParamSpec[];
+}
+
+export type AiThinkingLevel = "low" | "medium" | "high" | "off";
+
+export interface AiStatus {
+  provider: string;
+  provider_label: string;
+  configured: boolean;
+  model: string;
+  thinking_level: AiThinkingLevel | string;
+  available_models: string[];
+  available_thinking_levels?: string[];
+  available_providers?: string[];
 }
 
 export interface ConfiguredStrategy {
@@ -248,7 +265,78 @@ export interface ConfiguredStrategy {
 export interface StrategiesResponse {
   builtins: StrategyMeta[];
   objectives: string[];
+  ai_status?: AiStatus;
   configured: ConfiguredStrategy[];
+}
+
+export interface NewsContentItem {
+  id: string;
+  kind: "news" | "topic";
+  title: string;
+  description: string;
+  url: string;
+  published_at: string;
+  comments_count: number;
+  likes_count: number;
+  shares_count: number;
+}
+
+export interface MarketTemperatureItem {
+  market: Market;
+  temperature: number;
+  valuation: number;
+  sentiment: number;
+  description: string;
+  timestamp: string;
+}
+
+export interface SymbolIntelResponse {
+  symbol: string;
+  market: Market;
+  fetched_at: string;
+  news_count: number;
+  topics_count: number;
+  news: NewsContentItem[];
+  topics: NewsContentItem[];
+  market_temperatures: Record<string, MarketTemperatureItem>;
+}
+
+export interface AiBacktestStats {
+  calls: number;
+  cache_hits: number;
+  buy_votes: number;
+  sell_votes: number;
+  hold_votes: number;
+  errors: number;
+  provider?: string;
+  provider_label?: string;
+  model: string;
+  thinking_level?: string;
+  news_loaded: number;
+}
+
+export interface AiAnalysisResponse {
+  symbol: string;
+  period: string;
+  provider: string;
+  provider_label: string;
+  model: string;
+  thinking_level?: string;
+  generated_at: string;
+  verdict: "BULLISH" | "CAUTIOUSLY_BULLISH" | "NEUTRAL" | "CAUTIOUSLY_BEARISH" | "BEARISH" | string;
+  verdict_label: string;
+  confidence: number;
+  sentiment_score: number;
+  headline: string;
+  volume_price_diagnosis: string;
+  news_catalysts: { impact: "POSITIVE" | "NEGATIVE" | "NEUTRAL" | string; point: string }[];
+  key_levels: { support: number | null; resistance: number | null };
+  risks: string[];
+  recommended_strategy: { type: string; reason: string };
+  volume_price_snapshot: Record<string, number | string | null>;
+  news_used: number;
+  topics_used: number;
+  sync_info?: SyncInfo;
 }
 
 export interface BacktestSummary {
@@ -340,6 +428,7 @@ export interface BacktestRunResponse {
   indicators: Record<string, IndicatorSeriesData>;
   bars?: BarPoint[];
   sync_info?: SyncInfo;
+  ai_stats?: AiBacktestStats;
 }
 
 export interface BacktestBatchResponse {

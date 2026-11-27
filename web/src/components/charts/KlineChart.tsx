@@ -172,7 +172,12 @@ export function KlineChart({
     // Main overlays on Pane 0
     if (showIndicators) {
       mainIndicators.forEach(([name, data], idx) => {
-        const isBandEdge = name.includes("upper") || name.includes("lower") || name.startsWith("orb_");
+        const lowerName = name.toLowerCase();
+        const isBandEdge =
+          lowerName.includes("upper") ||
+          lowerName.includes("lower") ||
+          lowerName.startsWith("orb_") ||
+          lowerName.startsWith("dc_");
         const color = OVERLAY_COLORS[idx % OVERLAY_COLORS.length];
         const line = chart.addSeries(
           LineSeries,
@@ -246,7 +251,8 @@ export function KlineChart({
             value: p.value,
           }))
         );
-        if (name.toLowerCase().startsWith("rsi")) {
+        const lowerSub = name.toLowerCase();
+        if (lowerSub.startsWith("rsi")) {
           subLine.createPriceLine({
             price: 70,
             color: "rgba(244, 63, 94, 0.45)",
@@ -262,6 +268,32 @@ export function KlineChart({
             lineStyle: LineStyle.Dashed,
             axisLabelVisible: true,
             title: "30",
+          });
+        } else if (lowerSub.startsWith("mfi")) {
+          subLine.createPriceLine({
+            price: 80,
+            color: "rgba(244, 63, 94, 0.45)",
+            lineWidth: 1,
+            lineStyle: LineStyle.Dashed,
+            axisLabelVisible: true,
+            title: "80",
+          });
+          subLine.createPriceLine({
+            price: 20,
+            color: "rgba(16, 185, 129, 0.45)",
+            lineWidth: 1,
+            lineStyle: LineStyle.Dashed,
+            axisLabelVisible: true,
+            title: "20",
+          });
+        } else if (lowerSub === "cmf") {
+          subLine.createPriceLine({
+            price: 0,
+            color: "rgba(148, 163, 184, 0.4)",
+            lineWidth: 1,
+            lineStyle: LineStyle.Dashed,
+            axisLabelVisible: true,
+            title: "0",
           });
         }
       });

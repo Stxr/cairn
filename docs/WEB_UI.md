@@ -67,21 +67,23 @@ pnpm --dir web dev
 
 ---
 
-## 3. 五大核心工作区（与 CLI 能力全面共通）
+## 3. 六大核心工作区（与 CLI 能力全面共通）
 
 > **零终端闭环体验**：任意需要联网拉取或启动监控的操作若检测到尚未认证，后端返回结构化 `AUTH_REQUIRED`，前端会自动弹出 **Longbridge 一键连接弹窗**（自动完成 OAuth 客户端注册、写 `.env` 热生效并打开浏览器授权，或直接填写 Token 凭证），全程无需回终端敲命令或重启服务。
 
 1. **回测工作台（Backtest Workbench）**
    - **缓存优先 + 缺失自动拉取**：本地有缓存时直接走 DuckDB 零 API 消耗；本地无缓存且开启「缓存缺失时自动拉取」（默认开启）时，后端自动通过 Longbridge HTTP 通道（`HistorySyncer`，严格受配额账本与 55/30s 限流保护，不抢占实盘 WS）拉取落盘并无缝完成回测。
-   - 支持动态前复权 / 原始不复权切换、日期窗口裁剪与滑点/初始资金配置。
-   - 策略参数表单根据 `STRATEGY_REGISTRY` 的 `PARAM_SPECS` 自动生成。
+   - **分组策略库**：涵盖主流**量价结合策略**（`VWAP 量价通道回归`、`VPA 量价动能突破`、`MFI 资金流量共振`）、**AI 融合策略**（`AI 量价资讯融合`，基于可插拔 `LLMProvider` 抽象，默认接入 Google Gemini，严格过滤 `published_at <= bar.timestamp` 防未来函数）以及**经典技术策略**（`EMA 双均线`、`ORB 开盘区间突破`、`RSI + 布林带`）。
+   - 支持动态前复权 / 原始不复权切换、日期窗口裁剪与滑点/初始资金配置；底部内置「完整回合」「成交流水」「长桥资讯」「多标的横向对比」四视图联动。
    - **联动体验**：K 线主图自动叠加 Python 策略实际计算出的指标线与买卖点箭头；点击底部「完整回合」或「成交流水」的任意一行，K 线图会**平滑定位到该笔成交对应的 K 线**。
-   - 支持**多标的横向对比**（一键对同一周期的全部观察标的运行同套策略并按夏普排行）。
 2. **参数网格寻优（Grid Optimizer）**
-   - 支持一维（柱状图）或二维（ECharts 热力图）参数扫描，内置安全上限（单次最多 200 组）并自动跳过非法组合（如 `fast_period >= slow_period`、`oversold >= overbought`）。
+   - 支持一维（柱状图）或二维（ECharts 热力图）参数扫描，内置安全上限（单次最多 200 组）并自动跳过非法组合（如 `fast_period >= slow_period`、`oversold >= overbought`）与不支持网格扫描的 AI 策略。
    - 支持按夏普比率、总收益率、索提诺、卡玛、盈亏比、胜率或最小最大回撤排序。
    - **点击热力图任意格子或排行榜行**，可一键载入该参数组合并跳转回测工作台展开完整 K 线复盘。
-3. **缓存与配额（Cache & Quota）**
+3. **资讯与 AI 投研中心（News & AI Intel）**
+   - 通过 Longbridge `AsyncContentContext` 与 `AsyncQuoteContext` 实时展示港/美/A 三地**市场温度计（温度/估值/情绪）**、个股**长桥实时资讯**与**社区热议**（带 180s TTL 缓存）。
+   - 内置**可插拔 AI 深度研判**面板（通过 `LLMProvider` 抽象与具体厂商解耦，当前默认 Google Gemini，`CAIRN_AI_PROVIDER=gemini`），一键综合 K 线量价特征（VWAP/RVOL/CMF/MFI/OBV）+ 长桥资讯输出结构化方向评级、量价诊断、资讯催化、支撑/阻力位与风险提示，并支持**一键套用推荐策略跳转回测**。
+4. **缓存与配额（Cache & Quota）**
    - 内置「在线增量同步」工具条，可直接在网页一键回补全部 `universe.yaml` 或指定标的的历史 K 线。
    - 展示 `sync_coverage` 本地确定性缓存水位线、Parquet Zstd 磁盘占用、以及本月免费独立标的配额账本（`used / 380`，官方上限 400）。
    - 内置交互式历史 K 线浏览器，支持实时切换前复权/不复权查看分红除权前后价格曲线。
@@ -112,7 +114,11 @@ pnpm --dir web dev
 | `POST /api/sync` | 缓存优先增量同步指定标的或观察池行情（HTTP 通道） |
 | `GET /api/quota` / `POST /api/quota/seed` | 查询或手动补登当月独立标的配额账本 |
 | `GET /api/bars` | 按标的/周期/时段/复权口径查询本地历史 K 线 |
-| `GET /api/strategies` | 已注册策略模板（含参数 Schema）与 `strategies.yaml` 实例 |
+| `GET /api/strategies` | 已注册策略模板（含分类/参数 Schema/网格支持标记）、AI Provider 状态与 `strategies.yaml` 实例 |
+| `GET /api/news` | 拉取长桥个股资讯、社区热议与港/美/A 三地市场温度（180s TTL 缓存） |
+| `GET /api/ai/status` | 查询当前可插拔 AI Provider 就绪状态、默认模型（默认 `gemini-4-neon`）与推理档位（默认 `medium`）（绝不回传 API Key） |
+| `POST /api/ai/config` | 持久化修改默认 AI Provider / 模型 / 推理思考档位至 `~/.cairn/.env` 并热生效（与 CLI `cairn ai config`、飞书 `/ai` 卡片同步） |
+| `POST /api/ai/analyze` | 综合 K 线量价特征 + 长桥资讯与市场温度生成结构化 AI 研判报告 |
 | `POST /api/backtest/run` | 单标的完整回测（支持 `auto_sync=true` 缺失自动拉取） |
 | `POST /api/backtest/batch` | 多标的同策略横向回测对比（支持 `auto_sync=true`） |
 | `POST /api/backtest/grid` | 1D/2D 参数网格寻优与热力图数据（支持 `auto_sync=true`） |

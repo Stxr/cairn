@@ -86,12 +86,12 @@ cairn/
 │   ├── core/                   # models.py (Bar/Signal/OrderIntent), config.py, errors.py (领域异常)
 │   ├── broker/                 # auth.py (OAuth/Token, 双向时区转换, 模拟盘守卫)
 │   ├── data/                   # quota.py (SQLite WAL + 双限流), storage.py (Parquet+DuckDB), syncer.py
-│   ├── strategy/               # base.py + builtins/{ema_cross, rsi_reversion, orb_breakout}.py
+│   ├── strategy/               # base.py + builtins/{vwap_reversion, vpa_breakout, mfi_flow, ai_fusion, ema_cross, rsi_reversion, orb_breakout}.py
 │   ├── backtest/               # market_rules.py, engine.py, metrics.py, grid.py (参数网格寻优)
 │   ├── notify/                 # cards.py (Card 2.0 卡片/原生表格), dispatcher.py, lark_bot.py (lark-oapi + WS)
 │   ├── execution/              # risk.py (A股硬禁/美股合规), oms.py (幂等下单/TradePush)
 │   ├── live/                   # quote_hub.py (单 WS 预热/实盘落盘/A股延迟告警), daemon.py (后台 start/stop/restart)
-│   ├── service/                # auth_service.py (OAuth/Token热重载+Doctor), runtime_manager.py (单WS锁+监控/Bot托管)
+│   ├── service/                # auth_service.py, runtime_manager.py, news_service.py (长桥资讯/社区/市场温度), ai_service.py (LLMProvider 抽象 + GeminiProvider + AiService)
 │   ├── web/                    # app.py, schemas.py (FastAPI REST+SSE 与 web/dist 托管)
 │   └── cli/                    # main.py (cairn 命令入口，含 init/upgrade/daemon/web，与 Web 共享 service/)
 └── tests/                      # 全链路离线单元测试（零外部网络依赖）
@@ -137,6 +137,7 @@ flowchart TB
 | **历史回测与参数寻优** | `BacktestEngine` + `run_parameter_grid` | `cairn backtest` + HTML 报告 | 回测工作台（K 线/指标/买卖点联动）+ 2D 参数热力图 | — |
 | **实时监控与飞书 WS** | `RuntimeManager` | `cairn monitor` / `cairn bot` / `cairn daemon` | 实时监控看板**一键启停监控与飞书 WS**、查看实时事件流 | `/pause` `/resume` `/status` |
 | **通知通道联调** | `RuntimeManager.send_test_signal()` | `cairn notify-test` | 页面一键「测试通知」并实时展示终端 / macOS / 飞书回执 | 收到测试卡片 |
+| **AI 模型与推理档位配置** | `AuthService` + `AiService` (`LLMProvider`) | `cairn ai status` / `cairn ai config --model ... --thinking ...` | 「连接与体检」与「资讯与 AI」页可视化配置并热生效 | `/ai` Card 2.0 按钮一键切换并热生效 |
 
 ### 4.2 四项关键工程设计
 

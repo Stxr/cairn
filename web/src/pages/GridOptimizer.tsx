@@ -42,6 +42,27 @@ function parseNumberList(raw: string): number[] {
 
 function defaultAxisValues(strategyType: string, paramName: string): string {
   const presets: Record<string, Record<string, string>> = {
+    vwap_reversion: {
+      band_std: "1.2, 1.5, 1.8, 2.0, 2.3, 2.6",
+      exit_std: "0.0, 0.3, 0.5, 0.8, 1.0",
+      min_rvol: "0.8, 1.0, 1.2, 1.5, 1.8",
+      vol_ma_period: "10, 15, 20, 30",
+      min_bars: "5, 10, 15, 20",
+    },
+    vpa_breakout: {
+      breakout_period: "10, 15, 20, 30, 40",
+      exit_period: "5, 8, 10, 15, 20",
+      min_rvol: "1.0, 1.2, 1.4, 1.6, 2.0",
+      min_cmf: "0.0, 0.03, 0.05, 0.08, 0.12",
+      cmf_period: "10, 15, 20, 30",
+    },
+    mfi_flow: {
+      oversold: "18, 22, 25, 30, 35",
+      overbought: "70, 75, 78, 82, 86",
+      mfi_period: "10, 14, 18, 24",
+      trend_ema: "20, 30, 45, 60",
+      min_rvol: "0.8, 1.0, 1.2, 1.5",
+    },
     ema_cross: {
       fast_period: "5, 7, 9, 12, 15, 18",
       slow_period: "15, 21, 26, 34, 45, 60",
@@ -75,15 +96,20 @@ export function GridOptimizer({
   const [adjust, setAdjust] = useState<AdjustMode>("forward");
   const [session] = useState<TradeSessionFilter>("intraday");
   const [daysPreset, setDaysPreset] = useState<string>("all");
-  const [strategyType, setStrategyType] = useState<string>("ema_cross");
+  const gridStrategies = useMemo(
+    () => strategies.filter((s) => s.supports_grid !== false),
+    [strategies]
+  );
+
+  const [strategyType, setStrategyType] = useState<string>("vwap_reversion");
   const [metric, setMetric] = useState<string>("sharpe_ratio");
   const [capital, setCapital] = useState<number>(100000);
   const [slippageBps, setSlippageBps] = useState<number>(2);
   const [autoSync, setAutoSync] = useState<boolean>(true);
 
   const activeStrategy = useMemo(
-    () => strategies.find((s) => s.type === strategyType) ?? strategies[0],
-    [strategies, strategyType]
+    () => gridStrategies.find((s) => s.type === strategyType) ?? gridStrategies[0],
+    [gridStrategies, strategyType]
   );
 
   const [xParam, setXParam] = useState<string>("fast_period");
@@ -224,7 +250,7 @@ export function GridOptimizer({
                 onChange={(e) => setStrategyType(e.target.value)}
                 className="w-full rounded-lg border border-slate-700/80 bg-slate-900/90 px-2.5 py-1.5 text-xs text-slate-100"
               >
-                {strategies.map((s) => (
+                {gridStrategies.map((s) => (
                   <option key={s.type} value={s.type}>
                     {s.display_name}
                   </option>

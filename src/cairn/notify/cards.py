@@ -284,6 +284,7 @@ def build_help_card() -> dict[str, Any]:
             {"cmd": "**/quote**", "desc": "港/美/A 三地实时行情卡片", "example": "`/quote AAPL.US`"},
             {"cmd": "**/cache**", "desc": "本地 Parquet 分钟线缓存清单", "example": "`/cache` 或 `缓存`"},
             {"cmd": "**/quota**", "desc": "当月免费独立标的配额账本", "example": "`/quota` 或 `配额`"},
+            {"cmd": "**/ai**", "desc": "查看或一键切换 AI 模型与推理档位", "example": "`/ai` 或 `/ai gemini-4-neon medium`"},
             {"cmd": "**/pause**", "desc": "暂停实时信号推送（缓存照常）", "example": "`/pause`"},
             {"cmd": "**/resume**", "desc": "恢复实时信号推送", "example": "`/resume`"},
         ],
@@ -308,10 +309,27 @@ def build_status_card(
     cache_mb: float,
     subscribed_count: int = 0,
     bars_received: int = 0,
+    ai_label: str = "",
 ) -> dict[str, Any]:
     push_label = "已暂停" if paused else "运行中"
     push_color = "orange" if paused else "green"
     toggle_label = "恢复信号推送" if paused else "暂停信号推送"
+
+    fields: list[tuple[str, str]] = [
+        ("执行模式", f"`{execution_mode}`"),
+        ("A 股安全边界", "硬锁定 `SIGNAL_ONLY`"),
+        ("实时订阅路数", f"{subscribed_count} 路"),
+        ("本次已收 Bar", f"{bars_received:,} 根"),
+    ]
+    if ai_label:
+        fields.append(("当前 AI 模型", f"`{ai_label}`"))
+
+    buttons = [
+        _cb_button(toggle_label, {"action": "toggle_pause"}, btn_type="primary_filled" if paused else "default"),
+        _cb_button("刷新状态", {"action": "refresh_status"}, btn_type="default"),
+    ]
+    if ai_label:
+        buttons.append(_cb_button("AI 模型配置", {"action": "open_ai_config"}, btn_type="default"))
 
     elements: list[dict[str, Any]] = [
         _kpi_row(
@@ -321,20 +339,8 @@ def build_status_card(
                 ("信号推送状态", push_label, push_color),
             ]
         ),
-        _fields_div(
-            [
-                ("执行模式", f"`{execution_mode}`"),
-                ("A 股安全边界", "硬锁定 `SIGNAL_ONLY`"),
-                ("实时订阅路数", f"{subscribed_count} 路"),
-                ("本次已收 Bar", f"{bars_received:,} 根"),
-            ]
-        ),
-        _button_row(
-            [
-                _cb_button(toggle_label, {"action": "toggle_pause"}, btn_type="primary_filled" if paused else "default"),
-                _cb_button("刷新状态", {"action": "refresh_status"}, btn_type="default"),
-            ]
-        ),
+        _fields_div(fields),
+        _button_row(buttons),
     ]
     return _card_shell(
         title="Cairn 系统运行状态",
@@ -519,6 +525,86 @@ def build_quota_card(month: str, rows: list[dict[str, Any]], budget: int) -> dic
         elements=elements,
         width_mode="fill",
         summary=f"本月配额 {used}/{budget}",
+    )
+
+
+def build_ai_config_card(ai_status: dict[str, Any]) -> dict[str, Any]:
+    """Card 2.0 interactive panel for inspecting and switching AI model & thinking level."""
+    provider_label = str(ai_status.get("provider_label", "AI Engine"))
+    provider_id = str(ai_status.get("provider", "gemini"))
+    configured = bool(ai_status.get("configured", False))
+    cur_model = str(ai_status.get("model", "gemini-4-neon"))
+    cur_thinking = str(ai_status.get("thinking_level", "medium")).lower()
+    avail_models = list(ai_status.get("available_models") or ["gemini-4-neon", "gemini-4-argon", "gemini-3.8-flash", "gemini-pro-latest"])
+    avail_levels = list(ai_status.get("available_thinking_levels") or ["low", "medium", "high", "off"])
+
+    quick_models = avail_models[:4]
+    if cur_model not in quick_models:
+        quick_models = [cur_model, *quick_models[:3]]
+
+    level_labels = {"low": "Low 快速", "medium": "Medium 均衡", "high": "High 深度", "off": "Off 关闭"}
+
+    elements: list[dict[str, Any]] = [
+        _kpi_row(
+            [
+                ("当前 AI 引擎", provider_label, "blue"),
+                ("当前默认模型", cur_model, "turquoise"),
+                ("推理思考档位", cur_thinking.upper(), "green" if configured else "orange"),
+            ]
+        ),
+        _fields_div(
+            [
+                ("API 密钥状态", "已就绪" if configured else "未配置（请写入 `~/.cairn/.env`）"),
+                ("Provider 标识", f"`{provider_id}`（可插拔抽象）"),
+            ]
+        ),
+        {"tag": "markdown", "content": "**一键切换模型**"},
+    ]
+
+    # Render model buttons in clean 2-per-row strips
+    for idx in range(0, len(quick_models), 2):
+        chunk = quick_models[idx : idx + 2]
+        elements.append(
+            _button_row(
+                [
+                    _cb_button(
+                        f"✓ {m}" if m == cur_model else m,
+                        {"action": "set_ai_config", "model": m},
+                        btn_type="primary_filled" if m == cur_model else "default",
+                    )
+                    for m in chunk
+                ]
+            )
+        )
+
+    elements.append({"tag": "markdown", "content": "**一键切换推理思考档位**"})
+    elements.append(
+        _button_row(
+            [
+                _cb_button(
+                    f"✓ {level_labels.get(lv, lv)}" if lv == cur_thinking else level_labels.get(lv, lv),
+                    {"action": "set_ai_config", "thinking_level": lv},
+                    btn_type="primary_filled" if lv == cur_thinking else "default",
+                )
+                for lv in avail_levels[:4]
+            ]
+        )
+    )
+    elements.append(
+        {
+            "tag": "markdown",
+            "content": "<font color='grey'>修改立即写入 `~/.cairn/.env` 并热生效（Web / CLI / 飞书三端同步）。也可直接发送 `/ai <模型名> [low|medium|high|off]` 切换任意模型。</font>",
+            "text_size": "notation",
+        }
+    )
+
+    return _card_shell(
+        title="Cairn AI 模型配置",
+        subtitle="三端统一配置 · 即时持久化至 ~/.cairn/.env",
+        template="blue" if configured else "orange",
+        tags=[(cur_model, "turquoise"), (cur_thinking.upper(), "blue")],
+        elements=elements,
+        summary=f"Cairn AI 模型: {cur_model} ({cur_thinking})",
     )
 
 

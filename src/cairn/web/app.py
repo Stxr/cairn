@@ -33,10 +33,14 @@ from cairn.core.models import AdjustMode, Bar, ExecutionMode, Market, Period, Tr
 from cairn.data.quota import QuotaBudgetExceededError, StateDatabase, make_history_kline_limiter
 from cairn.data.storage import MARKET_TIMEZONES, MarketDataStore
 from cairn.data.syncer import HistorySyncer, SyncReport
+from cairn.service.ai_service import AiService
 from cairn.service.auth_service import AuthService
+from cairn.service.news_service import NewsService
 from cairn.service.runtime_manager import RuntimeManager
 from cairn.strategy import STRATEGY_REGISTRY, create_strategy, list_strategy_metadata
 from cairn.web.schemas import (
+    AiAnalyzeRequest,
+    AiConfigUpdateRequest,
     BacktestBatchRequest,
     BacktestRunRequest,
     ConnectionPrefsRequest,
@@ -245,6 +249,8 @@ def create_app(
     dist_dir: Path | None = None,
     auth_service: AuthService | None = None,
     runtime_manager: RuntimeManager | None = None,
+    news_service: NewsService | None = None,
+    ai_service: AiService | None = None,
     syncer_factory: Callable[[], Awaitable[HistorySyncer]] | None = None,
     auto_start_monitor: bool = False,
     auto_monitor_mode: ExecutionMode = ExecutionMode.SIGNAL_ONLY,
@@ -263,9 +269,12 @@ def create_app(
     history_limiter = make_history_kline_limiter()
     syncer_lock = asyncio.Lock()
     cached_syncer: dict[str, HistorySyncer | None] = {"instance": None}
+    news_svc_holder: dict[str, NewsService | None] = {"instance": None}
 
     def _reset_syncer() -> None:
         cached_syncer["instance"] = None
+        if news_svc_holder["instance"] is not None:
+            news_svc_holder["instance"].reset_clients()
 
     auth_svc = auth_service or AuthService(
         settings=cfg,
@@ -284,13 +293,20 @@ def create_app(
 
         auth_svc._on_credentials_changed = _chained_reset
 
+    news_svc = news_service or NewsService(auth_service=auth_svc)
+    news_svc_holder["instance"] = news_svc
+    ai_svc = ai_service or AiService.from_auth_service(auth_svc)
+
     runtime_mgr = runtime_manager or RuntimeManager(
         auth_service=auth_svc,
         state_db=db,
         store=data_store,
         universe_path=eff_universe_path,
         strategies_path=eff_strategies_path,
+        ai_service=ai_svc,
     )
+    if runtime_manager is not None and ai_service is not None:
+        runtime_mgr.ai_service = ai_svc
 
     async def _get_syncer() -> HistorySyncer:
         if cached_syncer["instance"] is not None:
@@ -860,6 +876,7 @@ def create_app(
         return {
             "builtins": list_strategy_metadata(),
             "objectives": sorted(SUPPORTED_OBJECTIVES),
+            "ai_status": ai_svc.get_status(),
             "configured": [
                 {
                     "name": s.name,
@@ -872,6 +889,122 @@ def create_app(
                 for s in strat_cfg.strategies
             ],
         }
+
+    # --- Longbridge News / Market Temperature & Pluggable AI Routes ---
+
+    @app.get("/api/news")
+    async def get_news(
+        symbol: str = Query(..., min_length=3),
+        limit: int = Query(default=30, ge=1, le=60),
+        include_topics: bool = Query(default=True),
+        include_temps: bool = Query(default=True),
+        force_refresh: bool = Query(default=False),
+    ) -> dict[str, Any]:
+        sym = symbol.upper().strip()
+        try:
+            Market.from_symbol(sym)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        try:
+            return await news_svc.get_symbol_intel(
+                sym,
+                limit=limit,
+                include_topics=include_topics,
+                include_temps=include_temps,
+                force_refresh=force_refresh,
+            )
+        except CairnDomainError:
+            raise
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail=f"拉取长桥资讯失败：{exc}") from exc
+
+    @app.get("/api/ai/status")
+    async def get_ai_status() -> dict[str, Any]:
+        return ai_svc.get_status()
+
+    @app.post("/api/ai/config")
+    async def update_ai_config(req: AiConfigUpdateRequest) -> dict[str, Any]:
+        try:
+            return ai_svc.update_config(
+                provider=req.provider,
+                model=req.model,
+                thinking_level=req.thinking_level,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    @app.post("/api/ai/analyze")
+    async def analyze_with_ai(req: AiAnalyzeRequest) -> dict[str, Any]:
+        sym = req.symbol.upper().strip()
+        try:
+            Market.from_symbol(sym)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        if not ai_svc.get_status()["configured"]:
+            raise HTTPException(
+                status_code=400,
+                detail=ai_svc.provider.missing_config_hint(),
+            )
+
+        # Load recent bars (cache-first, optional auto-sync; non-fatal if unavailable so news-only still works)
+        bars: list[Bar] = []
+        sync_info: dict[str, Any] | None = None
+        try:
+            bars, sync_info = await _load_or_auto_sync_bars(
+                symbol=sym,
+                period=req.period,
+                session=req.session,
+                adjust=req.adjust,
+                start=None,
+                end=None,
+                days=req.days,
+                auto_sync=req.auto_sync,
+            )
+        except HTTPException:
+            bars = []
+        except CairnDomainError:
+            bars = []
+
+        # Fetch Longbridge news, topics, and market temperature (best-effort so offline bars still analyze)
+        intel: dict[str, Any] = {"news": [], "topics": [], "market_temperatures": {}}
+        try:
+            intel = await news_svc.get_symbol_intel(
+                sym,
+                limit=20,
+                include_topics=True,
+                include_temps=True,
+                force_refresh=req.force_refresh_news,
+            )
+        except Exception:
+            pass
+
+        if not bars and not intel.get("news"):
+            raise HTTPException(
+                status_code=404,
+                detail=f"既无 {sym} 的本地 K 线缓存也未能获取到长桥资讯，请先完成 Longbridge 授权或同步数据。",
+            )
+
+        try:
+            report = await ai_svc.analyze_symbol_intel(
+                symbol=sym,
+                period=req.period.value,
+                bars=bars,
+                news=intel.get("news", []),
+                topics=intel.get("topics", []),
+                market_temperatures=intel.get("market_temperatures", {}),
+                model=req.model,
+                thinking_level=req.thinking_level,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"AI 研判调用失败：{exc}") from exc
+
+        if sync_info is not None:
+            report["sync_info"] = sync_info
+        return report
 
     @app.post("/api/backtest/run")
     async def run_backtest(req: BacktestRunRequest) -> dict[str, Any]:
@@ -893,6 +1026,51 @@ def create_app(
         if not strat_cls.validate_params(merged_params):
             raise HTTPException(status_code=400, detail=f"策略参数不合法: {merged_params}")
 
+        initial_state: dict[str, Any] | None = None
+        ai_meta: dict[str, Any] | None = None
+        if strat_key == "ai_fusion":
+            ai_status = ai_svc.get_status()
+            if not ai_status["configured"]:
+                raise HTTPException(
+                    status_code=400,
+                    detail=ai_svc.provider.missing_config_hint(),
+                )
+            eff_model = (req.ai_model or "").strip() or ai_status["model"]
+            eff_thinking = (req.ai_thinking_level or "").strip() or ai_status.get("thinking_level", "medium")
+            news_items: list[dict[str, Any]] = []
+            try:
+                news_items = await news_svc.get_news(sym, limit=30)
+            except Exception:
+                news_items = []
+
+            class _ModelBoundEvaluator:
+                def evaluate_bar(self, **kwargs: Any):
+                    return ai_svc.evaluate_bar(
+                        model=eff_model,
+                        thinking_level=eff_thinking,
+                        **kwargs,
+                    )
+
+            ai_stats: dict[str, Any] = {
+                "calls": 0,
+                "cache_hits": 0,
+                "buy_votes": 0,
+                "sell_votes": 0,
+                "hold_votes": 0,
+                "errors": 0,
+                "provider": ai_status["provider"],
+                "provider_label": ai_status["provider_label"],
+                "model": eff_model,
+                "thinking_level": eff_thinking,
+                "news_loaded": len(news_items),
+            }
+            initial_state = {
+                "ai_evaluator": _ModelBoundEvaluator(),
+                "news_items": news_items,
+                "ai_stats": ai_stats,
+            }
+            ai_meta = ai_stats
+
         bars, sync_info = await _load_or_auto_sync_bars(
             symbol=sym,
             period=req.period,
@@ -912,7 +1090,14 @@ def create_app(
                 slippage_bps=req.slippage_bps,
                 lot_size=st.lot_size if st else None,
             )
-            res = engine.run(sym, req.period, bars, strategy, record_indicators=req.include_indicators)
+            res = engine.run(
+                sym,
+                req.period,
+                bars,
+                strategy,
+                record_indicators=req.include_indicators,
+                initial_state=initial_state,
+            )
             payload = _serialize_backtest_result(
                 res,
                 bars=bars if req.include_bars else None,
@@ -921,6 +1106,8 @@ def create_app(
             )
             if sync_info is not None:
                 payload["sync_info"] = sync_info
+            if ai_meta is not None:
+                payload["ai_stats"] = ai_meta
             return payload
 
         return await asyncio.to_thread(_exec)
@@ -935,6 +1122,11 @@ def create_app(
             )
 
         strat_cls = STRATEGY_REGISTRY[strat_key]
+        if not strat_cls.SUPPORTS_GRID:
+            raise HTTPException(
+                status_code=400,
+                detail=f"策略 '{strat_cls.DISPLAY_NAME or strat_key}' 不支持多标的批量扫描，请运行单标的回测。",
+            )
         merged_params = {**strat_cls.default_params(), **req.params}
         if not strat_cls.validate_params(merged_params):
             raise HTTPException(status_code=400, detail=f"策略参数不合法: {merged_params}")

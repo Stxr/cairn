@@ -50,6 +50,7 @@ from cairn.live.daemon import (
     remove_web_runtime,
     write_web_runtime,
 )
+from cairn.service.ai_service import AiService
 from cairn.service.auth_service import AuthService
 from cairn.service.runtime_manager import RuntimeManager
 from cairn.strategy import STRATEGY_REGISTRY, create_strategy
@@ -61,6 +62,9 @@ app = typer.Typer(
 )
 auth_app = typer.Typer(help="Longbridge OAuth 认证管理")
 app.add_typer(auth_app, name="auth")
+
+ai_app = typer.Typer(help="AI 引擎与模型配置（status / config）", no_args_is_help=True)
+app.add_typer(ai_app, name="ai")
 
 daemon_app = typer.Typer(help="后台守护进程管理（start / stop / restart / status / logs）", no_args_is_help=True)
 app.add_typer(daemon_app, name="daemon")
@@ -917,6 +921,51 @@ def daemon_logs(
                     time.sleep(0.25)
     except KeyboardInterrupt:
         pass
+
+
+def _render_ai_status_table(st: dict, env_path: Path, title: str = "Cairn AI 引擎配置") -> None:
+    tbl = Table(title=title)
+    tbl.add_column("项目", style="bold cyan")
+    tbl.add_column("值")
+    tbl.add_row("Provider", f"{st['provider_label']} ([bold]{st['provider']}[/bold])")
+    tbl.add_row(
+        "API Key 状态",
+        "[bold green]已配置[/bold green]" if st["configured"] else "[bold yellow]未配置（请写入 ~/.cairn/.env）[/bold yellow]",
+    )
+    tbl.add_row("默认模型", f"[bold cyan]{st['model']}[/bold cyan]")
+    tbl.add_row("推理思考档位", f"[bold]{st['thinking_level']}[/bold]  [dim](可选: {' | '.join(st['available_thinking_levels'])})[/dim]")
+    tbl.add_row("推荐模型", ", ".join(st["available_models"]))
+    tbl.add_row("配置文件", str(env_path))
+    console.print(tbl)
+
+
+@ai_app.command("status")
+def ai_status_cmd() -> None:
+    """查看当前 AI Provider、默认模型与推理思考档位配置。"""
+    _, _, _, auth_svc, _ = _load_runtime()
+    ai_svc = AiService.from_auth_service(auth_svc)
+    _render_ai_status_table(ai_svc.get_status(), auth_svc.env_path)
+
+
+@ai_app.command("config")
+def ai_config_cmd(
+    provider: Optional[str] = typer.Option(None, "--provider", "-p", help="切换 AI Provider（当前支持: gemini）"),
+    model: Optional[str] = typer.Option(None, "--model", "-m", help="设置默认模型（如 gemini-4-neon / gemini-4-argon / gemini-3.8-flash）"),
+    thinking: Optional[str] = typer.Option(None, "--thinking", "-t", help="设置推理思考档位: low | medium | high | off"),
+) -> None:
+    """配置默认 AI 模型与推理思考档位（写入 ~/.cairn/.env，与 Web 和飞书三端共享）。"""
+    _, _, _, auth_svc, _ = _load_runtime()
+    ai_svc = AiService.from_auth_service(auth_svc)
+    if provider is None and model is None and thinking is None:
+        _render_ai_status_table(ai_svc.get_status(), auth_svc.env_path)
+        console.print("[dim]提示：例如 `cairn ai config --model gemini-4-neon --thinking medium`[/dim]")
+        return
+    try:
+        updated = ai_svc.update_config(provider=provider, model=model, thinking_level=thinking)
+    except ValueError as exc:
+        console.print(f"[bold red]✗ {exc}[/bold red]")
+        raise typer.Exit(code=1) from exc
+    _render_ai_status_table(updated, auth_svc.env_path, title="✓ AI 模型配置已保存并生效")
 
 
 if __name__ == "__main__":

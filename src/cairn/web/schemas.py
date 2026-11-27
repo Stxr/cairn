@@ -24,6 +24,8 @@ class BacktestRunRequest(BaseModel):
     include_bars: bool = True
     include_indicators: bool = True
     auto_sync: bool = Field(default=True, description="本地缓存缺失时自动通过 Longbridge HTTP 增量拉取")
+    ai_model: str | None = Field(default=None, description="仅 AI 策略生效：可选覆盖默认 AI 模型 ID")
+    ai_thinking_level: str | None = Field(default=None, description="仅 AI 策略生效：可选覆盖推理思考档位 (low|medium|high|off)")
 
 
 class BacktestBatchRequest(BaseModel):
@@ -100,3 +102,21 @@ class MonitorStartRequest(BaseModel):
 
 class NotifyTestRequest(BaseModel):
     symbol: str = Field(default="600519.SH", min_length=3)
+
+
+class AiAnalyzeRequest(BaseModel):
+    symbol: str = Field(..., min_length=3, description="如 700.HK / AAPL.US / 600519.SH")
+    period: Period = Period.MIN_5
+    days: int = Field(default=7, ge=1, le=365)
+    session: TradeSessionFilter = TradeSessionFilter.INTRADAY
+    adjust: AdjustMode = AdjustMode.FORWARD
+    auto_sync: bool = True
+    model: str | None = Field(default=None, description="可选覆盖默认 AI 模型")
+    thinking_level: str | None = Field(default=None, description="可选覆盖推理思考档位: low | medium | high | off")
+    force_refresh_news: bool = False
+
+
+class AiConfigUpdateRequest(BaseModel):
+    provider: str | None = Field(default=None, description="AI Provider，如 gemini")
+    model: str | None = Field(default=None, description="默认模型 ID，如 gemini-4-neon")
+    thinking_level: str | None = Field(default=None, description="推理思考档位: low | medium | high | off")

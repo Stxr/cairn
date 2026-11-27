@@ -114,6 +114,11 @@ CAIRN_FEISHU_WS_ENABLED=true
 CAIRN_FEISHU_ALLOWED_OPEN_IDS=
 CAIRN_SIGNAL_COOLDOWN_SECONDS=300
 
+CAIRN_AI_PROVIDER=gemini
+GEMINI_API_KEY=
+GEMINI_MODEL=gemini-4-neon
+CAIRN_AI_THINKING_LEVEL=medium
+
 CAIRN_DATA_DIR=data
 CAIRN_LOGS_DIR=logs
 CAIRN_REPORTS_DIR=reports
@@ -242,6 +247,12 @@ class CairnSettings(BaseSettings):
     cairn_feishu_webhook_url: str = Field(default="", alias="CAIRN_FEISHU_WEBHOOK_URL")
     cairn_feishu_secret: str = Field(default="", alias="CAIRN_FEISHU_SECRET")
     cairn_signal_cooldown_seconds: int = Field(default=300, alias="CAIRN_SIGNAL_COOLDOWN_SECONDS")
+
+    # Pluggable AI provider (default: gemini / gemini-4-neon / medium thinking)
+    cairn_ai_provider: str = Field(default="gemini", alias="CAIRN_AI_PROVIDER")
+    gemini_api_key: str = Field(default="", alias="GEMINI_API_KEY")
+    gemini_model: str = Field(default="gemini-4-neon", alias="GEMINI_MODEL")
+    cairn_ai_thinking_level: str = Field(default="medium", alias="CAIRN_AI_THINKING_LEVEL")
 
     # Paths (relative paths resolve against cairn_home, never arbitrary CWD)
     cairn_data_dir: Path = Field(default=Path("data"), alias="CAIRN_DATA_DIR")

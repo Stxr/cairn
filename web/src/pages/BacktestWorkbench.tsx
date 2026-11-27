@@ -5,9 +5,12 @@ import {
   ArrowDownRight,
   ArrowUpRight,
   BarChart3,
+  BrainCircuit,
   CloudDownload,
+  ExternalLink,
   Layers,
   Loader2,
+  Newspaper,
   Play,
   ShieldAlert,
   TrendingUp,
@@ -19,9 +22,11 @@ import { KpiCard } from "../components/ui/KpiCard";
 import { api, formatIsoShort, formatMoney, formatSignedPct, marketBadgeStyle } from "../lib/api";
 import type {
   AdjustMode,
+  AiStatus,
   BacktestBatchResponse,
   BacktestRunResponse,
   CacheItem,
+  NewsContentItem,
   Period,
   StrategyMeta,
   SyncInfo,
@@ -34,6 +39,7 @@ interface BacktestWorkbenchProps {
   cacheItems: CacheItem[];
   universeSymbols: UniverseSymbolItem[];
   strategies: StrategyMeta[];
+  aiStatus?: AiStatus | null;
   preset?: WorkbenchPreset | null;
   onPresetConsumed?: () => void;
   onDataChanged?: () => void;
@@ -45,6 +51,7 @@ export function BacktestWorkbench({
   cacheItems,
   universeSymbols,
   strategies,
+  aiStatus,
   preset,
   onPresetConsumed,
   onDataChanged,
@@ -56,8 +63,10 @@ export function BacktestWorkbench({
   const [daysPreset, setDaysPreset] = useState<string>("all");
   const [startDate, setStartDate] = useState<string>("");
   const [endDate, setEndDate] = useState<string>("");
-  const [strategyType, setStrategyType] = useState<string>("ema_cross");
+  const [strategyType, setStrategyType] = useState<string>("vwap_reversion");
   const [params, setParams] = useState<Record<string, number>>({});
+  const [aiModel, setAiModel] = useState<string>(aiStatus?.model ?? "gemini-4-neon");
+  const [aiThinking, setAiThinking] = useState<string>(aiStatus?.thinking_level ?? "medium");
   const [capital, setCapital] = useState<number>(100000);
   const [slippageBps, setSlippageBps] = useState<number>(2);
   const [autoSync, setAutoSync] = useState<boolean>(true);
@@ -68,10 +77,51 @@ export function BacktestWorkbench({
   const [syncNotice, setSyncNotice] = useState<SyncInfo | null>(null);
   const [result, setResult] = useState<BacktestRunResponse | null>(null);
   const [batchResult, setBatchResult] = useState<BacktestBatchResponse | null>(null);
-  const [tableTab, setTableTab] = useState<"roundtrips" | "fills" | "batch">("roundtrips");
+  const [tableTab, setTableTab] = useState<"roundtrips" | "fills" | "batch" | "news">("roundtrips");
   const [sideFilter, setSideFilter] = useState<"ALL" | "BUY" | "SELL">("ALL");
   const [focusTime, setFocusTime] = useState<number | null>(null);
   const [selectedRowKey, setSelectedRowKey] = useState<string | null>(null);
+
+  const [symbolNews, setSymbolNews] = useState<NewsContentItem[]>([]);
+  const [newsLoadedFor, setNewsLoadedFor] = useState<string>("");
+  const [newsLoading, setNewsLoading] = useState(false);
+  const [newsError, setNewsError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (aiStatus?.model) setAiModel(aiStatus.model);
+    if (aiStatus?.thinking_level) setAiThinking(aiStatus.thinking_level);
+  }, [aiStatus?.model, aiStatus?.thinking_level]);
+
+  const strategyGroups = useMemo(() => {
+    return {
+      volume_price: strategies.filter((s) => s.category === "volume_price"),
+      ai: strategies.filter((s) => s.category === "ai"),
+      classic: strategies.filter((s) => !s.category || s.category === "classic"),
+    };
+  }, [strategies]);
+
+  const loadSymbolNews = async (targetSym: string) => {
+    const sym = targetSym.trim().toUpperCase();
+    if (!sym) return;
+    setNewsLoading(true);
+    setNewsError(null);
+    try {
+      const res = await api.getNews({ symbol: sym, limit: 20, include_topics: false, include_temps: false });
+      setSymbolNews(res.news);
+      setNewsLoadedFor(sym);
+    } catch (err) {
+      setNewsError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setNewsLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    const activeSym = result?.summary.symbol ?? symbol;
+    if (tableTab === "news" && activeSym && newsLoadedFor !== activeSym) {
+      void loadSymbolNews(activeSym);
+    }
+  }, [tableTab, result?.summary.symbol, symbol, newsLoadedFor]);
 
   const activeStrategy = useMemo(
     () => strategies.find((s) => s.type === strategyType) ?? strategies[0],
@@ -126,6 +176,8 @@ export function BacktestWorkbench({
         adjust,
         session,
         auto_sync: autoSync,
+        ai_model: stType === "ai_fusion" && aiModel ? aiModel : null,
+        ai_thinking_level: stType === "ai_fusion" && aiThinking ? aiThinking : null,
       });
       setResult(data);
       if (data.sync_info?.synced) {
@@ -378,7 +430,26 @@ export function BacktestWorkbench({
         {/* Strategy & Dynamic Params */}
         <div className="border-t border-slate-800/80 pt-3.5 space-y-2.5">
           <div>
-            <label className="block text-[11px] font-medium text-slate-400 mb-1">策略模板</label>
+            <div className="flex items-center justify-between mb-1">
+              <label className="text-[11px] font-medium text-slate-400">策略模板</label>
+              {activeStrategy?.category && (
+                <span
+                  className={`px-1.5 py-0.5 rounded text-[10px] font-medium border ${
+                    activeStrategy.category === "volume_price"
+                      ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/30"
+                      : activeStrategy.category === "ai"
+                      ? "bg-indigo-500/15 text-indigo-300 border-indigo-500/35"
+                      : "bg-slate-800 text-slate-400 border-slate-700"
+                  }`}
+                >
+                  {activeStrategy.category === "volume_price"
+                    ? "量价结合"
+                    : activeStrategy.category === "ai"
+                    ? "AI 融合"
+                    : "经典技术"}
+                </span>
+              )}
+            </div>
             <select
               value={strategyType}
               onChange={(e) => {
@@ -393,11 +464,33 @@ export function BacktestWorkbench({
               }}
               className="w-full rounded-lg border border-slate-700/80 bg-slate-900/90 px-3 py-2 text-xs text-slate-100 focus:border-cyan-500 focus:outline-none"
             >
-              {strategies.map((s) => (
-                <option key={s.type} value={s.type}>
-                  {s.display_name} ({s.type})
-                </option>
-              ))}
+              {strategyGroups.volume_price.length > 0 && (
+                <optgroup label="量价结合策略（主流推荐）">
+                  {strategyGroups.volume_price.map((s) => (
+                    <option key={s.type} value={s.type}>
+                      {s.display_name} ({s.type})
+                    </option>
+                  ))}
+                </optgroup>
+              )}
+              {strategyGroups.ai.length > 0 && (
+                <optgroup label="AI 融合策略（量价 + 资讯）">
+                  {strategyGroups.ai.map((s) => (
+                    <option key={s.type} value={s.type}>
+                      {s.display_name} ({s.type})
+                    </option>
+                  ))}
+                </optgroup>
+              )}
+              {strategyGroups.classic.length > 0 && (
+                <optgroup label="经典技术策略">
+                  {strategyGroups.classic.map((s) => (
+                    <option key={s.type} value={s.type}>
+                      {s.display_name} ({s.type})
+                    </option>
+                  ))}
+                </optgroup>
+              )}
             </select>
             {activeStrategy?.description && (
               <p className="mt-1.5 text-[11px] leading-relaxed text-slate-500">
@@ -405,6 +498,53 @@ export function BacktestWorkbench({
               </p>
             )}
           </div>
+
+          {strategyType === "ai_fusion" && (
+            <div className="rounded-lg border border-indigo-500/30 bg-indigo-500/8 p-2.5 space-y-2">
+              <div className="flex items-center justify-between text-[11px]">
+                <span className="inline-flex items-center gap-1 font-semibold text-indigo-300">
+                  <BrainCircuit className="w-3.5 h-3.5" />
+                  {aiStatus?.provider_label ?? "AI 引擎"}
+                </span>
+                <span className={aiStatus?.configured ? "text-emerald-400" : "text-amber-300"}>
+                  {aiStatus?.configured ? "API Key 已就绪" : "未配置密钥"}
+                </span>
+              </div>
+              <div className="grid grid-cols-3 gap-1.5">
+                <div className="col-span-2">
+                  <label className="block text-[10px] text-slate-400 mb-1">推理模型</label>
+                  <select
+                    value={aiModel}
+                    onChange={(e) => setAiModel(e.target.value)}
+                    className="w-full rounded-md border border-slate-700/80 bg-slate-950/90 px-2 py-1 text-[11px] text-slate-100 font-mono-num"
+                  >
+                    {(aiStatus?.available_models ?? ["gemini-4-neon"]).map((m) => (
+                      <option key={m} value={m}>
+                        {m}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-[10px] text-slate-400 mb-1">思考档位</label>
+                  <select
+                    value={aiThinking}
+                    onChange={(e) => setAiThinking(e.target.value)}
+                    className="w-full rounded-md border border-slate-700/80 bg-slate-950/90 px-2 py-1 text-[11px] text-slate-100 font-mono-num"
+                  >
+                    {(aiStatus?.available_thinking_levels ?? ["low", "medium", "high", "off"]).map((lv) => (
+                      <option key={lv} value={lv}>
+                        {lv}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+              <p className="text-[10px] text-slate-400 leading-relaxed">
+                仅在放量/资金流拐点触发 AI（受冷却期与上限保护），并按时间点严格过滤长桥资讯防未来函数。
+              </p>
+            </div>
+          )}
 
           {activeStrategy && (
             <div className="grid grid-cols-2 gap-2.5 pt-1">
@@ -489,7 +629,12 @@ export function BacktestWorkbench({
 
           <button
             type="button"
-            disabled={batchLoading || (cacheItems.length === 0 && universeSymbols.length === 0)}
+            disabled={
+              batchLoading ||
+              activeStrategy?.supports_grid === false ||
+              (cacheItems.length === 0 && universeSymbols.length === 0)
+            }
+            title={activeStrategy?.supports_grid === false ? "AI 融合策略仅支持单标的回测" : undefined}
             onClick={() => void executeBatchCompare()}
             className="w-full inline-flex items-center justify-center gap-2 rounded-lg border border-slate-700/80 bg-slate-900/80 px-4 py-2 text-xs font-medium text-slate-200 hover:bg-slate-800/80 disabled:opacity-50 transition cursor-pointer"
           >
@@ -511,6 +656,26 @@ export function BacktestWorkbench({
               {syncNotice.new_quota_consumed ? "新占 1 个月度标的配额" : "复用本月配额"}
               ）并写入本地 Parquet 缓存，后续回测零请求。
             </span>
+          </div>
+        )}
+
+        {result?.ai_stats && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-indigo-500/35 bg-indigo-500/10 px-4 py-2.5 text-xs text-indigo-200">
+            <div className="inline-flex items-center gap-2">
+              <BrainCircuit className="w-4 h-4 text-indigo-400 shrink-0" />
+              <span>
+                <strong>{result.ai_stats.provider_label ?? "AI"}</strong> ({result.ai_stats.model}
+                {result.ai_stats.thinking_level ? ` · ${result.ai_stats.thinking_level}` : ""}) 共评估{" "}
+                <strong className="font-mono-num">{result.ai_stats.calls}</strong> 个量价拐点
+                {result.ai_stats.cache_hits > 0 ? `（命中缓存 ${result.ai_stats.cache_hits} 次）` : ""} · 融合{" "}
+                <strong className="font-mono-num">{result.ai_stats.news_loaded}</strong> 条无未来函数长桥资讯
+              </span>
+            </div>
+            <div className="flex items-center gap-2 font-mono-num text-[11px]">
+              <span className="text-emerald-300">BUY {result.ai_stats.buy_votes}</span>
+              <span className="text-rose-300">SELL {result.ai_stats.sell_votes}</span>
+              <span className="text-slate-400">HOLD {result.ai_stats.hold_votes}</span>
+            </div>
           </div>
         )}
 
@@ -625,6 +790,18 @@ export function BacktestWorkbench({
                     }`}
                   >
                     成交流水 ({result.fills.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setTableTab("news")}
+                    className={`inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-medium transition ${
+                      tableTab === "news"
+                        ? "bg-slate-800 text-cyan-300"
+                        : "text-slate-400 hover:text-slate-200"
+                    }`}
+                  >
+                    <Newspaper className="w-3.5 h-3.5" />
+                    长桥资讯{newsLoadedFor === result.summary.symbol ? ` (${symbolNews.length})` : ""}
                   </button>
                   {batchResult && (
                     <button
@@ -790,6 +967,45 @@ export function BacktestWorkbench({
                       )}
                     </tbody>
                   </table>
+                )}
+
+                {tableTab === "news" && (
+                  <div className="divide-y divide-slate-800/60">
+                    {newsLoading ? (
+                      <div className="py-10 flex items-center justify-center gap-2 text-xs text-slate-400">
+                        <Loader2 className="w-4 h-4 animate-spin text-cyan-400" />
+                        正在拉取 {result.summary.symbol} 长桥实时资讯...
+                      </div>
+                    ) : newsError ? (
+                      <div className="p-4 text-xs text-rose-300">{newsError}</div>
+                    ) : symbolNews.length === 0 ? (
+                      <div className="py-10 text-center text-xs text-slate-500">
+                        暂无 {result.summary.symbol} 相关长桥资讯
+                      </div>
+                    ) : (
+                      symbolNews.map((item) => (
+                        <div key={item.id} className="px-4 py-3 hover:bg-slate-800/35 transition space-y-1">
+                          <div className="flex items-start justify-between gap-3">
+                            <a
+                              href={item.url || "#"}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="text-xs font-medium text-slate-100 hover:text-cyan-300 inline-flex items-center gap-1"
+                            >
+                              {item.title}
+                              {item.url && <ExternalLink className="w-3 h-3 opacity-60 shrink-0" />}
+                            </a>
+                            <span className="text-[11px] font-mono-num text-slate-500 whitespace-nowrap">
+                              {formatIsoShort(item.published_at, result.summary.timezone)}
+                            </span>
+                          </div>
+                          {item.description && (
+                            <p className="text-[11px] text-slate-400 line-clamp-2">{item.description}</p>
+                          )}
+                        </div>
+                      ))
+                    )}
+                  </div>
                 )}
 
                 {tableTab === "batch" && batchResult && (

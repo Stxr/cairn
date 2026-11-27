@@ -1,0 +1,199 @@
+"""Longbridge news, community topics, and market temperature service with TTL caching."""
+
+from __future__ import annotations
+
+import asyncio
+import time
+from datetime import datetime, timezone
+from typing import Any
+
+from longbridge.openapi import AsyncContentContext, AsyncQuoteContext, Market as LbMarket
+
+from cairn.core.models import Market
+from cairn.service.auth_service import AuthService
+
+MARKET_TO_LB: dict[Market, Any] = {
+    Market.HK: LbMarket.HK,
+    Market.US: LbMarket.US,
+    Market.CN: LbMarket.CN,
+}
+
+
+def _to_utc_iso(dt: Any) -> str:
+    if isinstance(dt, datetime):
+        if dt.tzinfo is None:
+            # Longbridge SDK 5.5 returns naive datetime in local OS timezone
+            return dt.astimezone(timezone.utc).isoformat()
+        return dt.astimezone(timezone.utc).isoformat()
+    if dt:
+        return str(dt)
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _serialize_content_item(item: Any, kind: str) -> dict[str, Any]:
+    return {
+        "id": str(getattr(item, "id", "")),
+        "kind": kind,
+        "title": str(getattr(item, "title", "") or ""),
+        "description": str(getattr(item, "description", "") or ""),
+        "url": str(getattr(item, "url", "") or ""),
+        "published_at": _to_utc_iso(getattr(item, "published_at", None)),
+        "comments_count": int(getattr(item, "comments_count", 0) or 0),
+        "likes_count": int(getattr(item, "likes_count", 0) or 0),
+        "shares_count": int(getattr(item, "shares_count", 0) or 0),
+    }
+
+
+def _serialize_market_temp(market: Market, temp: Any) -> dict[str, Any]:
+    return {
+        "market": market.value,
+        "temperature": int(getattr(temp, "temperature", 0) or 0),
+        "valuation": int(getattr(temp, "valuation", 0) or 0),
+        "sentiment": int(getattr(temp, "sentiment", 0) or 0),
+        "description": str(getattr(temp, "description", "") or ""),
+        "timestamp": _to_utc_iso(getattr(temp, "timestamp", None)),
+    }
+
+
+class NewsService:
+    """Fetches Longbridge news, community discussion topics, and market temperature over HTTP."""
+
+    def __init__(
+        self,
+        *,
+        auth_service: AuthService,
+        ttl_seconds: float = 180.0,
+    ) -> None:
+        self.auth_service = auth_service
+        self.ttl_seconds = ttl_seconds
+        self._lock = asyncio.Lock()
+        self._content_ctx: AsyncContentContext | None = None
+        self._quote_ctx: AsyncQuoteContext | None = None
+        self._news_cache: dict[str, tuple[float, list[dict[str, Any]]]] = {}
+        self._topics_cache: dict[str, tuple[float, list[dict[str, Any]]]] = {}
+        self._temp_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+
+    def reset_clients(self) -> None:
+        self._content_ctx = None
+        self._quote_ctx = None
+
+    async def _get_contexts(self) -> tuple[AsyncContentContext, AsyncQuoteContext]:
+        if self._content_ctx is not None and self._quote_ctx is not None:
+            return self._content_ctx, self._quote_ctx
+        async with self._lock:
+            if self._content_ctx is not None and self._quote_ctx is not None:
+                return self._content_ctx, self._quote_ctx
+            sdk_cfg, _ = await self.auth_service.build_http_sdk_config(
+                allow_interactive_oauth=False
+            )
+            self._content_ctx = AsyncContentContext.create(sdk_cfg)
+            self._quote_ctx = AsyncQuoteContext.create(sdk_cfg)
+            return self._content_ctx, self._quote_ctx
+
+    async def get_news(
+        self,
+        symbol: str,
+        *,
+        limit: int = 30,
+        force_refresh: bool = False,
+    ) -> list[dict[str, Any]]:
+        sym = symbol.upper().strip()
+        Market.from_symbol(sym)
+        now = time.monotonic()
+        cached = self._news_cache.get(sym)
+        if not force_refresh and cached is not None and (now - cached[0]) < self.ttl_seconds:
+            return cached[1][:limit]
+
+        cctx, _ = await self._get_contexts()
+        raw_items = await cctx.news(sym)
+        items = [_serialize_content_item(it, "news") for it in raw_items]
+        items.sort(key=lambda x: x["published_at"], reverse=True)
+        self._news_cache[sym] = (now, items)
+        return items[:limit]
+
+    async def get_topics(
+        self,
+        symbol: str,
+        *,
+        limit: int = 20,
+        force_refresh: bool = False,
+    ) -> list[dict[str, Any]]:
+        sym = symbol.upper().strip()
+        Market.from_symbol(sym)
+        now = time.monotonic()
+        cached = self._topics_cache.get(sym)
+        if not force_refresh and cached is not None and (now - cached[0]) < self.ttl_seconds:
+            return cached[1][:limit]
+
+        cctx, _ = await self._get_contexts()
+        raw_items = await cctx.topics(sym)
+        items = [_serialize_content_item(it, "topic") for it in raw_items]
+        items.sort(key=lambda x: x["published_at"], reverse=True)
+        self._topics_cache[sym] = (now, items)
+        return items[:limit]
+
+    async def get_market_temperatures(
+        self,
+        *,
+        markets: tuple[Market, ...] = (Market.HK, Market.US, Market.CN),
+        force_refresh: bool = False,
+    ) -> dict[str, dict[str, Any]]:
+        now = time.monotonic()
+        out: dict[str, dict[str, Any]] = {}
+        missing: list[Market] = []
+        for m in markets:
+            cached = self._temp_cache.get(m.value)
+            if not force_refresh and cached is not None and (now - cached[0]) < self.ttl_seconds:
+                out[m.value] = cached[1]
+            else:
+                missing.append(m)
+
+        if missing:
+            _, qctx = await self._get_contexts()
+            for m in missing:
+                try:
+                    raw = await qctx.market_temperature(MARKET_TO_LB[m])
+                    item = _serialize_market_temp(m, raw)
+                    self._temp_cache[m.value] = (now, item)
+                    out[m.value] = item
+                except Exception:
+                    pass
+        return out
+
+    async def get_symbol_intel(
+        self,
+        symbol: str,
+        *,
+        limit: int = 30,
+        include_topics: bool = True,
+        include_temps: bool = True,
+        force_refresh: bool = False,
+    ) -> dict[str, Any]:
+        sym = symbol.upper().strip()
+        market = Market.from_symbol(sym)
+
+        news_items = await self.get_news(sym, limit=limit, force_refresh=force_refresh)
+        topics_items: list[dict[str, Any]] = []
+        if include_topics:
+            try:
+                topics_items = await self.get_topics(sym, limit=min(limit, 25), force_refresh=force_refresh)
+            except Exception:
+                topics_items = []
+
+        market_temps: dict[str, dict[str, Any]] = {}
+        if include_temps:
+            try:
+                market_temps = await self.get_market_temperatures(force_refresh=force_refresh)
+            except Exception:
+                market_temps = {}
+
+        return {
+            "symbol": sym,
+            "market": market.value,
+            "fetched_at": datetime.now(timezone.utc).isoformat(),
+            "news_count": len(news_items),
+            "topics_count": len(topics_items),
+            "news": news_items,
+            "topics": topics_items,
+            "market_temperatures": market_temps,
+        }

@@ -1,5 +1,7 @@
 import type {
   AdjustMode,
+  AiAnalysisResponse,
+  AiStatus,
   AuthStatus,
   BacktestBatchResponse,
   BacktestRunResponse,
@@ -14,6 +16,7 @@ import type {
   QuotaResponse,
   RuntimeStatus,
   StrategiesResponse,
+  SymbolIntelResponse,
   SyncResponse,
   TradeSessionFilter,
 } from "../types/api";
@@ -179,6 +182,8 @@ export const api = {
     adjust: AdjustMode;
     session: TradeSessionFilter;
     auto_sync?: boolean;
+    ai_model?: string | null;
+    ai_thinking_level?: string | null;
   }) =>
     requestJson<BacktestRunResponse>("/api/backtest/run", {
       method: "POST",
@@ -233,6 +238,43 @@ export const api = {
     force_refresh?: boolean;
   }) =>
     requestJson<SyncResponse>("/api/sync", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  getNews: (params: {
+    symbol: string;
+    limit?: number;
+    include_topics?: boolean;
+    include_temps?: boolean;
+    force_refresh?: boolean;
+  }) => {
+    const q = new URLSearchParams({
+      symbol: params.symbol,
+      limit: String(params.limit ?? 30),
+      include_topics: String(params.include_topics ?? true),
+      include_temps: String(params.include_temps ?? true),
+      force_refresh: String(params.force_refresh ?? false),
+    });
+    return requestJson<SymbolIntelResponse>(`/api/news?${q.toString()}`);
+  },
+  getAiStatus: () => requestJson<AiStatus>("/api/ai/status"),
+  updateAiConfig: (body: { provider?: string; model?: string; thinking_level?: string }) =>
+    requestJson<AiStatus>("/api/ai/config", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  analyzeWithAi: (body: {
+    symbol: string;
+    period?: Period;
+    days?: number;
+    session?: TradeSessionFilter;
+    adjust?: AdjustMode;
+    auto_sync?: boolean;
+    model?: string | null;
+    thinking_level?: string | null;
+    force_refresh_news?: boolean;
+  }) =>
+    requestJson<AiAnalysisResponse>("/api/ai/analyze", {
       method: "POST",
       body: JSON.stringify(body),
     }),

@@ -8,9 +8,35 @@ from abc import ABC, abstractmethod
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, ClassVar
+from typing import Any, ClassVar, Protocol
 
 from cairn.core.models import Bar, Position, Signal, SignalSide
+
+
+@dataclass(frozen=True)
+class AiDecision:
+    """Structured decision returned by an external AI evaluator (e.g. Gemini)."""
+
+    action: str  # "BUY" | "SELL" | "HOLD"
+    confidence: float  # 0.0 ~ 1.0
+    sentiment: float = 0.0  # -1.0 ~ 1.0
+    reason: str = ""
+    from_cache: bool = False
+
+
+class AiEvaluator(Protocol):
+    """Protocol decoupling pure strategy code from network LLM providers."""
+
+    def evaluate_bar(
+        self,
+        *,
+        symbol: str,
+        bar: Bar,
+        recent_bars: list[Bar],
+        indicators: dict[str, float],
+        position_qty: int,
+        news_headlines: list[dict[str, Any]],
+    ) -> AiDecision: ...
 
 
 @dataclass(frozen=True)
@@ -138,6 +164,88 @@ def calc_bollinger(values: list[float], period: int = 20, num_std: float = 2.0) 
     return (mid - num_std * std, mid, mid + num_std * std)
 
 
+def calc_rvol(volumes: list[int], period: int = 20) -> float:
+    """Relative volume: current bar volume divided by trailing SMA volume."""
+    if not volumes:
+        return 1.0
+    win = [float(v) for v in volumes[-period:]]
+    avg = sum(win) / len(win) if win else 0.0
+    if avg <= 0.0:
+        return 1.0
+    return volumes[-1] / avg
+
+
+def calc_obv_series(bars: list[Bar]) -> list[float]:
+    """On-Balance Volume (OBV) cumulative series."""
+    if not bars:
+        return []
+    out: list[float] = [0.0]
+    for i in range(1, len(bars)):
+        prev_c = bars[i - 1].close
+        curr_c = bars[i].close
+        vol = float(bars[i].volume)
+        if curr_c > prev_c:
+            out.append(out[-1] + vol)
+        elif curr_c < prev_c:
+            out.append(out[-1] - vol)
+        else:
+            out.append(out[-1])
+    return out
+
+
+def calc_cmf(bars: list[Bar], period: int = 20) -> float | None:
+    """Chaikin Money Flow (CMF) in [-1, 1] measuring volume-weighted close position."""
+    if period <= 0 or len(bars) < period:
+        return None
+    window = bars[-period:]
+    mfv_sum = 0.0
+    vol_sum = 0.0
+    for b in window:
+        hl = b.high - b.low
+        mfm = ((b.close - b.low) - (b.high - b.close)) / hl if hl > 1e-12 else 0.0
+        vol = float(max(b.volume, 0))
+        mfv_sum += mfm * vol
+        vol_sum += vol
+    if vol_sum <= 0.0:
+        return 0.0
+    return max(-1.0, min(1.0, mfv_sum / vol_sum))
+
+
+def calc_mfi(bars: list[Bar], period: int = 14) -> float | None:
+    """Money Flow Index (volume-weighted RSI) in [0, 100]."""
+    if period <= 0 or len(bars) < period + 1:
+        return None
+    window = bars[-(period + 1) :]
+    pos_mf = 0.0
+    neg_mf = 0.0
+    for i in range(1, len(window)):
+        prev_tp = (window[i - 1].high + window[i - 1].low + window[i - 1].close) / 3.0
+        curr_tp = (window[i].high + window[i].low + window[i].close) / 3.0
+        raw_mf = curr_tp * float(max(window[i].volume, 0))
+        if curr_tp > prev_tp:
+            pos_mf += raw_mf
+        elif curr_tp < prev_tp:
+            neg_mf += raw_mf
+    if neg_mf <= 1e-12:
+        return 100.0 if pos_mf > 0.0 else 50.0
+    ratio = pos_mf / neg_mf
+    return 100.0 - (100.0 / (1.0 + ratio))
+
+
+def calc_atr(bars: list[Bar], period: int = 14) -> float | None:
+    """Average True Range (ATR) over trailing window."""
+    if period <= 0 or len(bars) < period + 1:
+        return None
+    window = bars[-(period + 1) :]
+    trs: list[float] = []
+    for i in range(1, len(window)):
+        cur = window[i]
+        prev_c = window[i - 1].close
+        tr = max(cur.high - cur.low, abs(cur.high - prev_c), abs(cur.low - prev_c))
+        trs.append(tr)
+    return sum(trs) / len(trs)
+
+
 @dataclass
 class BaseStrategy(ABC):
     name: str
@@ -145,6 +253,8 @@ class BaseStrategy(ABC):
 
     DISPLAY_NAME: ClassVar[str] = ""
     DESCRIPTION: ClassVar[str] = ""
+    CATEGORY: ClassVar[str] = "classic"  # "classic" | "volume_price" | "ai"
+    SUPPORTS_GRID: ClassVar[bool] = True
     PARAM_SPECS: ClassVar[list[StrategyParamSpec]] = []
 
     @classmethod
@@ -160,7 +270,7 @@ class BaseStrategy(ABC):
     def indicator_pane(cls, indicator_name: str) -> str:
         """Classify an indicator series as 'main' (price overlay) or 'sub' (separate pane)."""
         lower = indicator_name.lower()
-        if lower.startswith(("ema_", "sma_", "bb_", "orb_")):
+        if lower.startswith(("ema_", "sma_", "bb_", "orb_", "vwap", "dc_")):
             return "main"
         return "sub"
 

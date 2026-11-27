@@ -339,6 +339,39 @@ class AuthService:
             self.reload_settings()
         return self.get_status()
 
+    def update_ai_config(
+        self,
+        *,
+        provider: str | None = None,
+        model: str | None = None,
+        thinking_level: str | None = None,
+    ) -> CairnSettings:
+        """Persist AI provider / model / thinking_level to `.env` and hot-reload settings."""
+        updates: dict[str, str] = {}
+        if provider is not None:
+            norm_p = provider.strip().lower()
+            if norm_p not in ("gemini",):
+                raise ValueError(f"不支持的 AI Provider '{provider}'，当前可用: ['gemini']")
+            updates["CAIRN_AI_PROVIDER"] = norm_p
+        if model is not None:
+            norm_m = model.strip()
+            if not norm_m:
+                raise ValueError("AI 模型名称不能为空")
+            if len(norm_m) > 80 or any(ch.isspace() for ch in norm_m):
+                raise ValueError("AI 模型名称格式不合法（不应包含空白字符）")
+            updates["GEMINI_MODEL"] = norm_m
+        if thinking_level is not None:
+            norm_t = thinking_level.strip().lower()
+            if norm_t == "med":
+                norm_t = "medium"
+            if norm_t not in ("low", "medium", "high", "off"):
+                raise ValueError("thinking_level 仅支持 low | medium | high | off")
+            updates["CAIRN_AI_THINKING_LEVEL"] = norm_t
+        if updates:
+            persist_env_vars(self.env_path, updates)
+            return self.reload_settings()
+        return self.settings
+
     async def build_http_sdk_config(
         self,
         *,
