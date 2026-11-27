@@ -17,7 +17,13 @@ from rich.table import Table
 from cairn.backtest.engine import BacktestEngine
 from cairn.backtest.metrics import BacktestResult, render_html_report
 from cairn.broker.auth import build_sdk_config_and_http, persist_env_var, register_oauth_client
-from cairn.core.config import CairnSettings, load_strategies_config, load_universe
+from cairn.core.config import (
+    CairnSettings,
+    init_cairn_home,
+    load_settings,
+    load_strategies_config,
+    load_universe,
+)
 from cairn.core.models import (
     AdjustMode,
     ExecutionMode,
@@ -60,7 +66,7 @@ console = Console()
 
 
 def _load_runtime() -> tuple[CairnSettings, StateDatabase, MarketDataStore]:
-    settings = CairnSettings()
+    settings = load_settings()
     settings.ensure_dirs()
     state_db = StateDatabase(settings.cairn_data_dir / "cairn_state.sqlite")
     store = MarketDataStore(settings.cairn_data_dir, state_db)
@@ -137,18 +143,46 @@ async def _make_quote_fetcher(settings: CairnSettings):
     return _fetch
 
 
+@app.command("init")
+def init_cmd(
+    home: Optional[Path] = typer.Option(None, help="自定义主目录路径（默认 ~/.cairn，或 CAIRN_HOME）"),
+    force: bool = typer.Option(False, "--force", help="覆盖已存在的默认配置文件"),
+) -> None:
+    """初始化 Cairn 配置与数据主目录（默认 ~/.cairn/），支持在任意目录全局调用 cairn。"""
+    root, statuses = init_cairn_home(home=home, overwrite=force)
+    tbl = Table(title=f"Cairn 主目录初始化完成 · {root}")
+    tbl.add_column("文件", style="bold cyan")
+    tbl.add_column("状态")
+    tbl.add_column("完整路径", style="dim")
+    label_map = {
+        "created": "[green]已创建[/green]",
+        "exists": "[yellow]已存在（保留）[/yellow]",
+        "overwritten": "[orange3]已覆盖[/orange3]",
+    }
+    for rel, st in statuses.items():
+        tbl.add_row(rel, label_map.get(st, st), str(root / rel))
+    console.print(tbl)
+    console.print(
+        f"数据目录: [bold]{root / 'data'}[/bold] · 日志目录: [bold]{root / 'logs'}[/bold]\n"
+        f"下一步：编辑 [cyan]{root / '.env'}[/cyan] 并运行 `cairn doctor` 验证连通。"
+    )
+
+
 @auth_app.command("register")
 def auth_register(
     name: str = typer.Option("Cairn Quant", help="OAuth 客户端显示名称"),
     region: str = typer.Option("global", help="注册入口节点: global | cn"),
-    env_file: Path = typer.Option(Path(".env"), help="写入的 .env 文件路径"),
+    env_file: Optional[Path] = typer.Option(None, help="写入的 .env 文件路径（默认 ~/.cairn/.env）"),
 ) -> None:
-    """一次性向 Longbridge 注册 Cairn 专属 OAuth Client ID 并写入 .env。"""
+    """一次性向 Longbridge 注册 Cairn 专属 OAuth Client ID 并写入 ~/.cairn/.env。"""
+    settings = load_settings()
+    settings.ensure_dirs()
+    target_env = env_file.expanduser().resolve() if env_file is not None else settings.env_file_path
     client_id = asyncio.run(register_oauth_client(client_name=name, region=region))
-    persist_env_var(env_file, "CAIRN_AUTH_MODE", "oauth")
-    persist_env_var(env_file, "CAIRN_OAUTH_CLIENT_ID", client_id)
+    persist_env_var(target_env, "CAIRN_AUTH_MODE", "oauth")
+    persist_env_var(target_env, "CAIRN_OAUTH_CLIENT_ID", client_id)
     console.print(f"[bold green]✓ OAuth Client 注册成功！[/bold green] client_id = [cyan]{client_id}[/cyan]")
-    console.print(f"已自动写入 [bold]{env_file}[/bold]。接下来运行 `uv run cairn doctor` 完成首次浏览器授权即可。")
+    console.print(f"已自动写入 [bold]{target_env}[/bold]。接下来运行 `cairn doctor` 完成首次浏览器授权即可。")
 
 
 @app.command("doctor")
@@ -166,7 +200,10 @@ def doctor() -> None:
         packages = await qctx.quote_package_details()
 
         console.print(f"\n[bold cyan]Cairn 系统体检[/bold cyan] · Member ID: [bold]{member_id}[/bold] · Quote Level: {quote_level}")
-        console.print(f"认证模式: [bold]{settings.cairn_auth_mode}[/bold] · 执行模式: [bold]{settings.cairn_execution_mode.value}[/bold]")
+        console.print(
+            f"主目录: [bold]{settings.cairn_home}[/bold] · 认证模式: [bold]{settings.cairn_auth_mode}[/bold] · "
+            f"执行模式: [bold]{settings.cairn_execution_mode.value}[/bold]"
+        )
 
         # Account assets & tier check
         try:
@@ -269,7 +306,7 @@ def sync_cmd(
     end: Optional[str] = typer.Option(None, help="结束日期 YYYY-MM-DD"),
     session: TradeSessionFilter = typer.Option(TradeSessionFilter.INTRADAY, help="交易时段: intraday | all"),
     force_refresh: bool = typer.Option(False, help="忽略缓存命中判断强制重拉"),
-    universe_file: Path = typer.Option(Path("config/universe.yaml"), help="观察池配置文件"),
+    universe_file: Optional[Path] = typer.Option(None, help="观察池配置文件（默认 ~/.cairn/config/universe.yaml）"),
 ) -> None:
     """缓存优先增量同步历史分钟/日线到本地 Parquet 数据库（使用 HTTP 拉取，不干扰实盘长连接）。"""
     settings, state_db, store = _load_runtime()
@@ -280,7 +317,7 @@ def sync_cmd(
             if s.strip():
                 target_list.append((s.strip().upper(), session))
     else:
-        uni = load_universe(universe_file)
+        uni = load_universe(universe_file or settings.universe_file)
         for sym, _, sym_sess, _ in uni.all_symbols():
             target_list.append((sym, sym_sess))
 
@@ -514,14 +551,14 @@ def bot_cmd(
 @app.command("monitor")
 def monitor_cmd(
     mode: ExecutionMode = typer.Option(ExecutionMode.SIGNAL_ONLY, help="执行模式: signal_only | paper | live"),
-    universe_file: Path = typer.Option(Path("config/universe.yaml"), help="观察池配置"),
-    strategies_file: Path = typer.Option(Path("config/strategies.yaml"), help="策略配置"),
+    universe_file: Optional[Path] = typer.Option(None, help="观察池配置（默认 ~/.cairn/config/universe.yaml）"),
+    strategies_file: Optional[Path] = typer.Option(None, help="策略配置（默认 ~/.cairn/config/strategies.yaml）"),
     duration: Optional[float] = typer.Option(None, help="可选运行时长（秒），用于自动化冒烟测试"),
 ) -> None:
     """启动唯一 WebSocket QuoteHub 实时监控港/A/美分钟线，自动写本地缓存、推送信号并联动飞书 WebSocket 双向指令。"""
     settings, state_db, store = _load_runtime()
-    uni = load_universe(universe_file)
-    strat_cfg = load_strategies_config(strategies_file)
+    uni = load_universe(universe_file or settings.universe_file)
+    strat_cfg = load_strategies_config(strategies_file or settings.strategies_file)
 
     symbol_sessions = {sym: sess for sym, _, sess, _ in uni.all_symbols()}
     active_strategies = []
@@ -622,15 +659,15 @@ def monitor_cmd(
     asyncio.run(_run())
 
 
-def _build_daemon_manager(settings: CairnSettings | None = None) -> DaemonManager:
-    s = settings or CairnSettings()
+def _build_daemon_manager(settings: CairnSettings | None = None) -> tuple[CairnSettings, DaemonManager]:
+    s = settings or load_settings()
     s.ensure_dirs()
-    work_dir = Path.cwd().resolve()
-    return DaemonManager(
+    mgr = DaemonManager(
         state_file=s.cairn_data_dir / "daemon.json",
-        log_file=work_dir / "logs" / "cairn-daemon.log",
-        work_dir=work_dir,
+        log_file=s.cairn_logs_dir / "cairn-daemon.log",
+        work_dir=s.cairn_home,
     )
+    return s, mgr
 
 
 @daemon_app.command("start")
@@ -643,17 +680,19 @@ def daemon_start(
         ExecutionMode.SIGNAL_ONLY,
         help="monitor 执行模式: signal_only | paper | live",
     ),
-    universe_file: Path = typer.Option(Path("config/universe.yaml"), help="观察池配置（monitor 生效）"),
-    strategies_file: Path = typer.Option(Path("config/strategies.yaml"), help="策略配置（monitor 生效）"),
+    universe_file: Optional[Path] = typer.Option(None, help="观察池配置（默认 ~/.cairn/config/universe.yaml）"),
+    strategies_file: Optional[Path] = typer.Option(None, help="策略配置（默认 ~/.cairn/config/strategies.yaml）"),
     startup_wait: float = typer.Option(1.5, help="启动健康检查等待秒数"),
 ) -> None:
     """在后台启动 Cairn 守护进程（默认同时运行实盘分钟线监控与飞书 WS 机器人）。"""
-    mgr = _build_daemon_manager()
+    settings, mgr = _build_daemon_manager()
+    uni_path = (universe_file.expanduser().resolve() if universe_file else settings.universe_file)
+    strat_path = (strategies_file.expanduser().resolve() if strategies_file else settings.strategies_file)
     argv = mgr.build_command(
         target=target,
         mode=mode.value,
-        universe_file=universe_file,
-        strategies_file=strategies_file,
+        universe_file=uni_path,
+        strategies_file=strat_path,
     )
     try:
         state = mgr.start(argv, target=target.value, mode=mode.value, startup_wait=startup_wait)
@@ -665,8 +704,9 @@ def daemon_start(
         f"[bold green]✓ Cairn daemon 已在后台启动[/bold green]\n"
         f"  PID: [bold cyan]{state.pid}[/bold cyan] · 目标: [bold]{state.target}[/bold]"
         + (f" · 模式: [bold]{state.mode}[/bold]" if state.target == DaemonTarget.MONITOR.value else "")
-        + f"\n  日志: [dim]{state.log_file}[/dim]\n"
-        f"  查看状态: `uv run cairn daemon status` · 实时日志: `uv run cairn daemon logs -f`"
+        + f"\n  主目录: [dim]{settings.cairn_home}[/dim]\n"
+        f"  日志: [dim]{state.log_file}[/dim]\n"
+        f"  查看状态: `cairn daemon status` · 实时日志: `cairn daemon logs -f`"
     )
 
 
@@ -676,7 +716,7 @@ def daemon_stop(
     force: bool = typer.Option(False, "--force", "-f", help="超时后发送 SIGKILL 强制终止"),
 ) -> None:
     """优雅停止后台 Cairn 守护进程。"""
-    mgr = _build_daemon_manager()
+    _, mgr = _build_daemon_manager()
     try:
         stopped = mgr.stop(timeout=timeout, force=force)
     except DaemonError as exc:
@@ -708,7 +748,7 @@ def daemon_restart(
     startup_wait: float = typer.Option(1.5, help="启动健康检查等待秒数"),
 ) -> None:
     """重启后台 Cairn 守护进程（默认沿用上次目标与参数，支持按需覆盖）。"""
-    mgr = _build_daemon_manager()
+    settings, mgr = _build_daemon_manager()
     prev = mgr.read_state()
 
     explicit_override = any(x is not None for x in (target, mode, universe_file, strategies_file))
@@ -723,11 +763,13 @@ def daemon_restart(
             else DaemonTarget.MONITOR
         )
         eff_mode = mode.value if mode else (prev.mode if prev else ExecutionMode.SIGNAL_ONLY.value)
+        uni_path = universe_file.expanduser().resolve() if universe_file else settings.universe_file
+        strat_path = strategies_file.expanduser().resolve() if strategies_file else settings.strategies_file
         argv = mgr.build_command(
             target=eff_target,
             mode=eff_mode,
-            universe_file=universe_file or Path("config/universe.yaml"),
-            strategies_file=strategies_file or Path("config/strategies.yaml"),
+            universe_file=uni_path,
+            strategies_file=strat_path,
         )
         eff_target_str = eff_target.value
         eff_mode_str = eff_mode
@@ -758,7 +800,7 @@ def daemon_restart(
 @daemon_app.command("status")
 def daemon_status() -> None:
     """查看后台 Cairn 守护进程运行状态。"""
-    mgr = _build_daemon_manager()
+    settings, mgr = _build_daemon_manager()
     st = mgr.status(clean_stale=True)
 
     tbl = Table(title="Cairn 后台守护进程状态")
@@ -769,6 +811,7 @@ def daemon_status() -> None:
         tbl.add_row("状态", "[yellow]未运行 (STOPPED)[/yellow]")
         if st.stale_cleaned:
             tbl.add_row("清理记录", "已自动清理残留的过期 PID 文件")
+        tbl.add_row("主目录", str(settings.cairn_home))
         tbl.add_row("日志路径", str(mgr.log_file))
         console.print(tbl)
         return
@@ -781,7 +824,7 @@ def daemon_status() -> None:
         tbl.add_row("执行模式", s.mode)
     tbl.add_row("启动时间", s.started_at)
     tbl.add_row("运行时长", format_uptime(st.uptime_seconds))
-    tbl.add_row("工作目录", s.cwd)
+    tbl.add_row("主目录", s.cwd)
     tbl.add_row("日志文件", s.log_file)
     console.print(tbl)
 
@@ -792,7 +835,7 @@ def daemon_logs(
     follow: bool = typer.Option(False, "--follow", "-f", help="持续追踪最新日志（Ctrl+C 退出）"),
 ) -> None:
     """查看后台 Cairn 守护进程日志。"""
-    mgr = _build_daemon_manager()
+    _, mgr = _build_daemon_manager()
     if not mgr.log_file.exists():
         console.print(f"[yellow]日志文件尚不存在：{mgr.log_file}[/yellow]")
         return

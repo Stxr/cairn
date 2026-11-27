@@ -21,28 +21,30 @@
 ## 快速开始
 
 ```bash
-# 1. 安装依赖（Python 3.12 + uv）
-uv sync --python 3.12 --extra dev
+# 1. 全局安装可编辑 CLI（等价于 npm link，任意目录可直接运行 cairn）
+uv tool install --editable . --python 3.12
 
-# 2. 初始化环境配置
-cp .env.example .env
+# 2. 初始化 ~/.cairn/ 配置与数据主目录（可通过 CAIRN_HOME 环境变量自定义）
+cairn init
 
-# 3. 注册 Longbridge OAuth 客户端并体检
-uv run cairn auth register
-uv run cairn doctor
+# 3. 注册 Longbridge OAuth 客户端并体检（自动写入 ~/.cairn/.env）
+cairn auth register
+cairn doctor
 
-# 4. 缓存优先增量同步分钟线（按 config/universe.yaml）
-uv run cairn sync --period 1m --days 15
-uv run cairn cache
+# 4. 缓存优先增量同步分钟线（读取 ~/.cairn/config/universe.yaml）
+cairn sync --period 1m --days 15
+cairn cache
 
 # 5. 基于本地缓存运行三地回测并导出 HTML 报告
-uv run cairn backtest --strategy ema_cross --symbols 700.HK,AAPL.US,600519.SH,510300.SH --period 1m --days 15 --html reports/backtest.html
+cairn backtest --strategy ema_cross --symbols 700.HK,AAPL.US,600519.SH,510300.SH --period 1m --days 15 --html ~/.cairn/reports/backtest.html
 
-# 6. 前台运行，或以守护进程在后台运行（推荐）
-uv run cairn daemon start                     # 后台启动 monitor（行情监控 + 飞书WS双向机器人）
-uv run cairn daemon start --target bot        # 或仅后台启动飞书WS机器人
-uv run cairn daemon status                    # 查看 PID、模式、运行时长与日志路径
-uv run cairn daemon logs -f                   # 追踪后台日志
-uv run cairn daemon restart                   # 沿用原配置平滑重启（支持 --target 切换）
-uv run cairn daemon stop                      # 优雅停止（SIGTERM，支持 --force）
+# 6. 后台守护进程管理（任意目录下可执行）
+cairn daemon start                     # 后台启动 monitor（行情监控 + 飞书WS双向机器人）
+cairn daemon start --target bot        # 或仅后台启动飞书WS机器人
+cairn daemon status                    # 查看 PID、模式、运行时长与日志路径
+cairn daemon logs -f                   # 追踪 ~/.cairn/logs/cairn-daemon.log
+cairn daemon restart                   # 沿用原配置平滑重启（支持 --target 切换）
+cairn daemon stop                      # 优雅停止（SIGTERM，支持 --force）
 ```
+
+> 开发者在仓库内调试时也可使用 `uv sync --python 3.12 --extra dev && uv run pytest -v`。

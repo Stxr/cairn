@@ -36,9 +36,9 @@
 
 ---
 
-## 2. 本地 `.env` 配置与首次获取 `open_id`
+## 2. 本地 `~/.cairn/.env` 配置与首次获取 `open_id`
 
-1. 在 `.env` 中先填入应用凭证：
+1. 先运行 `cairn init` 初始化主目录，再在 `~/.cairn/.env` 中填入应用凭证：
    ```env
    CAIRN_FEISHU_APP_ID=cli_xxxxxxxxxxxx
    CAIRN_FEISHU_APP_SECRET=xxxxxxxxxxxxxxxxxxxx
