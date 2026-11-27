@@ -76,7 +76,7 @@ cairn/
 │   ├── backtest/               # market_rules.py, engine.py, metrics.py (含 HTML SVG 报告)
 │   ├── notify/                 # cards.py (Card 2.0 卡片/原生表格), dispatcher.py, lark_bot.py (lark-oapi + WS)
 │   ├── execution/              # risk.py (A股硬禁/美股合规), oms.py (幂等下单/TradePush)
-│   ├── live/                   # quote_hub.py (单 WS 预热/实盘落盘/A股延迟告警)
+│   ├── live/                   # quote_hub.py (单 WS 预热/实盘落盘/A股延迟告警), daemon.py (后台 start/stop/restart)
 │   └── cli/                    # main.py (cairn 命令入口)
 └── tests/                      # 全链路离线单元测试（零外部网络依赖）
 ```

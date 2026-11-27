@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import signal
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
@@ -31,6 +32,7 @@ from cairn.data.storage import MarketDataStore
 from cairn.data.syncer import HistorySyncer
 from cairn.execution.oms import OrderManager
 from cairn.execution.risk import RiskManager
+from cairn.live.daemon import DaemonError, DaemonManager, DaemonTarget, format_uptime
 from cairn.live.quote_hub import QuoteHub
 from cairn.notify.dispatcher import (
     BaseNotifier,
@@ -50,6 +52,9 @@ app = typer.Typer(
 )
 auth_app = typer.Typer(help="Longbridge OAuth 认证管理")
 app.add_typer(auth_app, name="auth")
+
+daemon_app = typer.Typer(help="后台守护进程管理（start / stop / restart / status / logs）", no_args_is_help=True)
+app.add_typer(daemon_app, name="daemon")
 
 console = Console()
 
@@ -615,6 +620,201 @@ def monitor_cmd(
                 ws_bot.stop()
 
     asyncio.run(_run())
+
+
+def _build_daemon_manager(settings: CairnSettings | None = None) -> DaemonManager:
+    s = settings or CairnSettings()
+    s.ensure_dirs()
+    work_dir = Path.cwd().resolve()
+    return DaemonManager(
+        state_file=s.cairn_data_dir / "daemon.json",
+        log_file=work_dir / "logs" / "cairn-daemon.log",
+        work_dir=work_dir,
+    )
+
+
+@daemon_app.command("start")
+def daemon_start(
+    target: DaemonTarget = typer.Option(
+        DaemonTarget.MONITOR,
+        help="后台运行目标: monitor（实时行情+飞书WS，默认）| bot（仅飞书WS机器人）",
+    ),
+    mode: ExecutionMode = typer.Option(
+        ExecutionMode.SIGNAL_ONLY,
+        help="monitor 执行模式: signal_only | paper | live",
+    ),
+    universe_file: Path = typer.Option(Path("config/universe.yaml"), help="观察池配置（monitor 生效）"),
+    strategies_file: Path = typer.Option(Path("config/strategies.yaml"), help="策略配置（monitor 生效）"),
+    startup_wait: float = typer.Option(1.5, help="启动健康检查等待秒数"),
+) -> None:
+    """在后台启动 Cairn 守护进程（默认同时运行实盘分钟线监控与飞书 WS 机器人）。"""
+    mgr = _build_daemon_manager()
+    argv = mgr.build_command(
+        target=target,
+        mode=mode.value,
+        universe_file=universe_file,
+        strategies_file=strategies_file,
+    )
+    try:
+        state = mgr.start(argv, target=target.value, mode=mode.value, startup_wait=startup_wait)
+    except DaemonError as exc:
+        console.print(f"[bold red]✗ {exc}[/bold red]")
+        raise typer.Exit(code=1)
+
+    console.print(
+        f"[bold green]✓ Cairn daemon 已在后台启动[/bold green]\n"
+        f"  PID: [bold cyan]{state.pid}[/bold cyan] · 目标: [bold]{state.target}[/bold]"
+        + (f" · 模式: [bold]{state.mode}[/bold]" if state.target == DaemonTarget.MONITOR.value else "")
+        + f"\n  日志: [dim]{state.log_file}[/dim]\n"
+        f"  查看状态: `uv run cairn daemon status` · 实时日志: `uv run cairn daemon logs -f`"
+    )
+
+
+@daemon_app.command("stop")
+def daemon_stop(
+    timeout: float = typer.Option(10.0, help="优雅退出（SIGTERM）等待秒数"),
+    force: bool = typer.Option(False, "--force", "-f", help="超时后发送 SIGKILL 强制终止"),
+) -> None:
+    """优雅停止后台 Cairn 守护进程。"""
+    mgr = _build_daemon_manager()
+    try:
+        stopped = mgr.stop(timeout=timeout, force=force)
+    except DaemonError as exc:
+        console.print(f"[bold red]✗ {exc}[/bold red]")
+        raise typer.Exit(code=1)
+
+    if stopped is None:
+        console.print("[yellow]Cairn daemon 当前未运行。[/yellow]")
+        return
+    console.print(
+        f"[bold green]✓ Cairn daemon 已停止[/bold green] (PID={stopped.pid}, target={stopped.target})"
+    )
+
+
+@daemon_app.command("restart")
+def daemon_restart(
+    target: Optional[DaemonTarget] = typer.Option(
+        None,
+        help="可选切换运行目标: monitor | bot（留空沿用上次配置，默认 monitor）",
+    ),
+    mode: Optional[ExecutionMode] = typer.Option(
+        None,
+        help="可选切换执行模式: signal_only | paper | live（留空沿用上次配置）",
+    ),
+    universe_file: Optional[Path] = typer.Option(None, help="可选覆盖观察池配置"),
+    strategies_file: Optional[Path] = typer.Option(None, help="可选覆盖策略配置"),
+    timeout: float = typer.Option(10.0, help="停止旧进程等待秒数"),
+    force: bool = typer.Option(False, "--force", "-f", help="停止超时时强制终止"),
+    startup_wait: float = typer.Option(1.5, help="启动健康检查等待秒数"),
+) -> None:
+    """重启后台 Cairn 守护进程（默认沿用上次目标与参数，支持按需覆盖）。"""
+    mgr = _build_daemon_manager()
+    prev = mgr.read_state()
+
+    explicit_override = any(x is not None for x in (target, mode, universe_file, strategies_file))
+    argv: list[str] | None = None
+    eff_target_str: str | None = None
+    eff_mode_str: str | None = None
+
+    if explicit_override:
+        eff_target = target or (
+            DaemonTarget(prev.target)
+            if prev and prev.target in (DaemonTarget.MONITOR.value, DaemonTarget.BOT.value)
+            else DaemonTarget.MONITOR
+        )
+        eff_mode = mode.value if mode else (prev.mode if prev else ExecutionMode.SIGNAL_ONLY.value)
+        argv = mgr.build_command(
+            target=eff_target,
+            mode=eff_mode,
+            universe_file=universe_file or Path("config/universe.yaml"),
+            strategies_file=strategies_file or Path("config/strategies.yaml"),
+        )
+        eff_target_str = eff_target.value
+        eff_mode_str = eff_mode
+
+    try:
+        stopped, started = mgr.restart(
+            argv,
+            target=eff_target_str,
+            mode=eff_mode_str,
+            timeout=timeout,
+            force=force,
+            startup_wait=startup_wait,
+        )
+    except DaemonError as exc:
+        console.print(f"[bold red]✗ {exc}[/bold red]")
+        raise typer.Exit(code=1)
+
+    if stopped is not None:
+        console.print(f"[dim]已停止旧进程 PID={stopped.pid} (target={stopped.target})[/dim]")
+    console.print(
+        f"[bold green]✓ Cairn daemon 已重启[/bold green]\n"
+        f"  PID: [bold cyan]{started.pid}[/bold cyan] · 目标: [bold]{started.target}[/bold]"
+        + (f" · 模式: [bold]{started.mode}[/bold]" if started.target == DaemonTarget.MONITOR.value else "")
+        + f"\n  日志: [dim]{started.log_file}[/dim]"
+    )
+
+
+@daemon_app.command("status")
+def daemon_status() -> None:
+    """查看后台 Cairn 守护进程运行状态。"""
+    mgr = _build_daemon_manager()
+    st = mgr.status(clean_stale=True)
+
+    tbl = Table(title="Cairn 后台守护进程状态")
+    tbl.add_column("项目", style="bold cyan")
+    tbl.add_column("值")
+
+    if not st.running or st.state is None:
+        tbl.add_row("状态", "[yellow]未运行 (STOPPED)[/yellow]")
+        if st.stale_cleaned:
+            tbl.add_row("清理记录", "已自动清理残留的过期 PID 文件")
+        tbl.add_row("日志路径", str(mgr.log_file))
+        console.print(tbl)
+        return
+
+    s = st.state
+    tbl.add_row("状态", "[bold green]运行中 (RUNNING)[/bold green]")
+    tbl.add_row("PID", str(s.pid))
+    tbl.add_row("运行目标", s.target)
+    if s.target == DaemonTarget.MONITOR.value:
+        tbl.add_row("执行模式", s.mode)
+    tbl.add_row("启动时间", s.started_at)
+    tbl.add_row("运行时长", format_uptime(st.uptime_seconds))
+    tbl.add_row("工作目录", s.cwd)
+    tbl.add_row("日志文件", s.log_file)
+    console.print(tbl)
+
+
+@daemon_app.command("logs")
+def daemon_logs(
+    lines: int = typer.Option(50, "--lines", "-n", help="显示末尾行数"),
+    follow: bool = typer.Option(False, "--follow", "-f", help="持续追踪最新日志（Ctrl+C 退出）"),
+) -> None:
+    """查看后台 Cairn 守护进程日志。"""
+    mgr = _build_daemon_manager()
+    if not mgr.log_file.exists():
+        console.print(f"[yellow]日志文件尚不存在：{mgr.log_file}[/yellow]")
+        return
+
+    for line in mgr.read_logs(lines=lines):
+        console.print(line, markup=False, highlight=False)
+
+    if not follow:
+        return
+
+    console.print(f"[dim]--- 正在追踪 {mgr.log_file}（Ctrl+C 退出）---[/dim]")
+    try:
+        with mgr.log_file.open("r", encoding="utf-8", errors="replace") as fp:
+            fp.seek(0, 2)
+            while True:
+                line = fp.readline()
+                if line:
+                    console.print(line.rstrip("\r\n"), markup=False, highlight=False)
+                else:
+                    time.sleep(0.25)
+    except KeyboardInterrupt:
+        pass
 
 
 if __name__ == "__main__":

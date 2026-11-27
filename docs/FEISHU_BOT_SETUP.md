@@ -45,9 +45,11 @@
    CAIRN_FEISHU_DOMAIN=feishu
    CAIRN_FEISHU_WS_ENABLED=true
    ```
-2. 启动独立飞书长连接机器人：
+2. 启动飞书长连接机器人（前台联调，或直接用 `daemon` 放后台常驻）：
    ```bash
-   uv run cairn bot
+   uv run cairn bot                         # 前台运行（Ctrl+C 停止）
+   uv run cairn daemon start --target bot   # 或仅后台常驻飞书机器人
+   uv run cairn daemon start                # 或后台常驻 monitor（行情监控 + 飞书机器人一体化）
    ```
 3. 在飞书里搜索你的应用机器人，私聊发送 `/ping`，机器人会立即回复：
    - 你的 `open_id`（`ou_xxx`）

@@ -38,7 +38,11 @@ uv run cairn cache
 # 5. 基于本地缓存运行三地回测并导出 HTML 报告
 uv run cairn backtest --strategy ema_cross --symbols 700.HK,AAPL.US,600519.SH,510300.SH --period 1m --days 15 --html reports/backtest.html
 
-# 6. 启动飞书 WebSocket 机器人或实盘分钟线监控（默认 signal_only 安全模式）
-uv run cairn bot
-uv run cairn monitor --mode signal_only
+# 6. 前台运行，或以守护进程在后台运行（推荐）
+uv run cairn daemon start                     # 后台启动 monitor（行情监控 + 飞书WS双向机器人）
+uv run cairn daemon start --target bot        # 或仅后台启动飞书WS机器人
+uv run cairn daemon status                    # 查看 PID、模式、运行时长与日志路径
+uv run cairn daemon logs -f                   # 追踪后台日志
+uv run cairn daemon restart                   # 沿用原配置平滑重启（支持 --target 切换）
+uv run cairn daemon stop                      # 优雅停止（SIGTERM，支持 --force）
 ```
