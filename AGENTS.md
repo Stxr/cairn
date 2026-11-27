@@ -21,7 +21,9 @@
      - `notify/`（终端、macOS、飞书 `lark-oapi` 推卡与 WS 指令路由）← 依赖 `core/` + `data/`
      - `execution/`（事前风控与 OMS 执行）← 依赖 `core/` + `data/`
      - `live/`（单长连接 `QuoteHub` 编排）← 组装 `broker/` + `data/` + `strategy/` + `notify/` + `execution/`
-     - `cli/`（`cairn` 命令入口）← 仅做参数解析、依赖装配与输出渲染，不承载业务逻辑
+     - `service/`（统一应用服务层：`AuthService` / `RuntimeManager`）← 封装认证热更新、OAuth 网页/终端授权流、Doctor 体检、单 WS 进程锁与监控/飞书机器人生命周期，被 `cli/`、`web/`、`notify/` 平等复用
+     - `web/`（FastAPI REST/SSE 与前端静态托管；前端源码位于 `web/`）← 仅组装 `service/` + `data/` + `strategy/` + `backtest/`，不承载策略与风控逻辑，禁止暴露密钥与直连下单接口（Web 端监控强制锁定 `SIGNAL_ONLY`）
+     - `cli/`（`cairn` 命令入口）← 仅做参数解析、调用 `service/` 与 Rich 输出渲染，不承载业务逻辑
    - 每个模块对外暴露最小清晰契约，核心纯逻辑（风控、回测规则、命令路由、复权计算、配额账本）必须可脱离网络 100% 单元测试。
 
 ---
@@ -30,6 +32,7 @@
 
 - **所有技术设计、协议调研、部署与运维文档统一归档在 [`docs/`](docs/) 目录下**：
   - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)：系统架构、存储模型、三地交易规则与安全边界
+  - [`docs/WEB_UI.md`](docs/WEB_UI.md)：Web 量化可视化工作台架构、开发流与 API 文档
   - [`docs/LONGBRIDGE_RESEARCH.md`](docs/LONGBRIDGE_RESEARCH.md)：Longbridge OpenAPI / CLI / SDK 5.5.0 限频、配额与实测踩坑参考
   - [`docs/FEISHU_BOT_SETUP.md`](docs/FEISHU_BOT_SETUP.md)：飞书自建应用 OpenAPI + WebSocket 长连接接入指南
 - 根目录 `README.md` 保持精炼，仅保留项目定位、快速上手命令与 `docs/` 导航索引。

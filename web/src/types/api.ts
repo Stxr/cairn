@@ -1,0 +1,473 @@
+export type Market = "HK" | "US" | "CN" | "UNKNOWN";
+export type Period = "1m" | "5m" | "15m" | "30m" | "1h" | "day" | "week" | "month";
+export type AdjustMode = "forward" | "none";
+export type TradeSessionFilter = "intraday" | "all";
+export type TabId = "backtest" | "grid" | "cache" | "monitor" | "system";
+
+export interface OAuthFlowStatus {
+  status: "idle" | "registering" | "waiting_authorization" | "authenticated" | "failed";
+  auth_url: string | null;
+  error: string | null;
+  started_at: string | null;
+  completed_at: string | null;
+}
+
+export interface AuthStatus {
+  auth_mode: string;
+  configured: boolean;
+  token_cached: boolean;
+  ready: boolean;
+  client_id_hint: string;
+  region: string;
+  enable_overnight: boolean;
+  execution_mode: string;
+  cn_hard_locked: boolean;
+  oauth_flow: OAuthFlowStatus;
+}
+
+export interface DoctorReport {
+  checked_at: string;
+  member_id: string;
+  quote_level: string;
+  auth_mode: string;
+  execution_mode: string;
+  balances: {
+    currency: string;
+    net_assets: string;
+    total_cash: string;
+    buy_power: string;
+  }[];
+  balance_warning: string | null;
+  packages: {
+    key: string;
+    name: string;
+    description: string;
+  }[];
+  probe_quotes: {
+    symbol: string;
+    last_done: string;
+    volume: number;
+    timestamp: string;
+  }[];
+  quota: {
+    used: number;
+    budget: number;
+  };
+  disk_usage_mb: number;
+}
+
+export interface RuntimeEvent {
+  timestamp: string;
+  kind: "bar" | "signal" | "warning" | "error" | "system";
+  message: string;
+  symbol?: string;
+  period?: string;
+  close?: number;
+  volume?: number;
+  side?: string;
+  strategy?: string;
+}
+
+export interface RuntimeStatus {
+  monitor_running: boolean;
+  source: string | null;
+  pid: number | null;
+  mode: string;
+  started_at: string | null;
+  uptime_seconds: number;
+  subscribed_count: number;
+  bars_received: number;
+  feishu_ws_running: boolean;
+  external_monitor: {
+    pid: number;
+    source: string;
+    mode: string;
+    started_at: string;
+  } | null;
+  last_error: string | null;
+  recent_events: RuntimeEvent[];
+}
+
+export interface NotifyTestResponse {
+  signal_id: string;
+  symbol: string;
+  outcomes: Record<string, boolean>;
+  feishu_error: string | null;
+}
+
+export interface OverviewResponse {
+  server_time: string;
+  execution_mode: string;
+  cn_hard_locked: boolean;
+  auth?: AuthStatus;
+  runtime?: {
+    monitor_running: boolean;
+    feishu_ws_running: boolean;
+    external_monitor: RuntimeStatus["external_monitor"];
+  };
+  cached_series_count: number;
+  cached_symbols_count: number;
+  total_bars: number;
+  disk_usage_mb: number;
+  quota: {
+    month: string;
+    used: number;
+    budget: number;
+  };
+  active_strategies: number;
+  total_strategies: number;
+  signals_total: number;
+  orders_total: number;
+  latest_signal_at: string | null;
+}
+
+export interface CacheItem {
+  symbol: string;
+  market: Market;
+  name: string;
+  currency: string;
+  lot_size: number;
+  period: Period;
+  session: TradeSessionFilter;
+  bar_count: number;
+  earliest_ts: string | null;
+  latest_ts: string | null;
+  history_floor_date: string | null;
+  updated_at: string;
+}
+
+export interface UniverseSymbolItem {
+  symbol: string;
+  name: string;
+  market: Market;
+  session: TradeSessionFilter;
+}
+
+export interface CacheResponse {
+  disk_usage_mb: number;
+  total_series: number;
+  total_bars: number;
+  items: CacheItem[];
+  universe_symbols?: UniverseSymbolItem[];
+}
+
+export interface SyncInfo {
+  synced: boolean;
+  fetched_bars: number;
+  total_cached_bars: number;
+  api_calls: number;
+  new_quota_consumed: boolean;
+  note: string;
+}
+
+export interface SyncReportItem {
+  symbol: string;
+  period: Period;
+  session: TradeSessionFilter;
+  fetched_bars: number;
+  total_cached_bars: number;
+  api_calls: number;
+  cache_hit_only: boolean;
+  new_quota_consumed: boolean;
+  history_floor_date: string | null;
+  note: string;
+}
+
+export interface SyncResponse {
+  synced_count: number;
+  total_fetched_bars: number;
+  total_api_calls: number;
+  reports: SyncReportItem[];
+}
+
+export interface QuotaResponse {
+  month: string;
+  used: number;
+  budget: number;
+  official_cap: number;
+  symbols: {
+    month: string;
+    symbol: string;
+    first_seen_at: string;
+    last_seen_at: string;
+    query_count: number;
+  }[];
+}
+
+export interface BarPoint {
+  time: number;
+  timestamp: string;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume: number;
+  turnover: number;
+  session: string;
+}
+
+export interface BarsResponse {
+  symbol: string;
+  market: Market;
+  timezone: string;
+  period: Period;
+  session: TradeSessionFilter;
+  adjust: AdjustMode;
+  count: number;
+  truncated: boolean;
+  bars: BarPoint[];
+}
+
+export interface StrategyParamSpec {
+  name: string;
+  label: string;
+  type: "int" | "float";
+  default: number;
+  min: number;
+  max: number;
+  step: number;
+  description: string;
+}
+
+export interface StrategyMeta {
+  type: string;
+  display_name: string;
+  description: string;
+  params: StrategyParamSpec[];
+}
+
+export interface ConfiguredStrategy {
+  name: string;
+  type: string;
+  enabled: boolean;
+  period: Period;
+  symbols: string[];
+  params: Record<string, number>;
+}
+
+export interface StrategiesResponse {
+  builtins: StrategyMeta[];
+  objectives: string[];
+  configured: ConfiguredStrategy[];
+}
+
+export interface BacktestSummary {
+  symbol: string;
+  market: Market;
+  timezone: string;
+  period: Period;
+  strategy_name: string;
+  params: Record<string, number>;
+  initial_capital: number;
+  final_equity: number;
+  total_return_pct: number;
+  buy_hold_return_pct: number;
+  alpha_pct: number;
+  annualized_return_pct: number;
+  sharpe_ratio: number;
+  sortino_ratio: number;
+  calmar_ratio: number;
+  max_drawdown_pct: number;
+  total_trades: number;
+  closed_round_trips: number;
+  win_rate_pct: number;
+  profit_factor: number;
+  total_fees: number;
+  total_commission: number;
+  total_stamp_duty: number;
+  total_slippage: number;
+  bars_count: number;
+  rejected_orders: number;
+  start_ts: string | null;
+  end_ts: string | null;
+}
+
+export interface EquityPoint {
+  time: number;
+  timestamp: string;
+  equity: number;
+  benchmark_equity: number;
+  drawdown_pct: number;
+}
+
+export interface DailyReturnPoint {
+  date: string;
+  equity: number;
+  return_pct: number;
+}
+
+export interface FillRecord {
+  fill_id: string;
+  time: number;
+  timestamp: string;
+  side: "BUY" | "SELL";
+  quantity: number;
+  price: number;
+  commission: number;
+  stamp_duty: number;
+  slippage_cost: number;
+  total_fee: number;
+  reason: string;
+}
+
+export interface RoundTripRecord {
+  entry_time: number;
+  exit_time: number;
+  entry_ts: string;
+  exit_ts: string;
+  entry_price: number;
+  exit_price: number;
+  quantity: number;
+  pnl: number;
+  return_pct: number;
+  holding_minutes: number;
+  fees: number;
+  entry_reason: string;
+  exit_reason: string;
+}
+
+export interface IndicatorSeriesData {
+  pane: "main" | "sub";
+  points: { time: number; value: number }[];
+}
+
+export interface BacktestRunResponse {
+  summary: BacktestSummary;
+  equity_curve: EquityPoint[];
+  daily_returns: DailyReturnPoint[];
+  fills: FillRecord[];
+  round_trips: RoundTripRecord[];
+  indicators: Record<string, IndicatorSeriesData>;
+  bars?: BarPoint[];
+  sync_info?: SyncInfo;
+}
+
+export interface BacktestBatchResponse {
+  strategy_type: string;
+  params: Record<string, number>;
+  results: BacktestSummary[];
+  missing_symbols: string[];
+  synced_symbols?: string[];
+}
+
+export interface GridCell {
+  params: Record<string, number>;
+  x_value: number | null;
+  y_value: number | null;
+  final_equity: number;
+  total_return_pct: number;
+  buy_hold_return_pct: number;
+  annualized_return_pct: number;
+  sharpe_ratio: number;
+  sortino_ratio: number;
+  calmar_ratio: number;
+  max_drawdown_pct: number;
+  win_rate_pct: number;
+  profit_factor: number;
+  total_trades: number;
+  closed_round_trips: number;
+  total_fees: number;
+  rejected_orders: number;
+}
+
+export interface GridSearchResponse {
+  symbol: string;
+  market: Market;
+  period: Period;
+  strategy_type: string;
+  metric: string;
+  x_param: string;
+  x_values: number[];
+  y_param: string | null;
+  y_values: number[];
+  bars_count: number;
+  total_combinations: number;
+  evaluated_combinations: number;
+  skipped_combinations: number;
+  elapsed_ms: number;
+  best: GridCell | null;
+  cells: GridCell[];
+  sync_info?: SyncInfo;
+}
+
+export interface SignalLogRecord {
+  signal_id: string;
+  strategy: string;
+  symbol: string;
+  market: Market;
+  period: Period;
+  side: "BUY" | "SELL";
+  price: number;
+  reason: string;
+  indicators: Record<string, number | string>;
+  bar_ts: string;
+  created_at: string;
+}
+
+export interface OrderLogRecord {
+  client_request_id: string;
+  order_id: string | null;
+  mode: string;
+  symbol: string;
+  market: Market;
+  side: string;
+  quantity: number;
+  price: number | null;
+  order_type: string;
+  status: string;
+  message: string;
+  created_at: string;
+}
+
+export interface WatchlistItem {
+  symbol: string;
+  name: string;
+  market: Market;
+  session: TradeSessionFilter;
+  tradeable: boolean;
+  execution_guard: string;
+  cn_hard_locked: boolean;
+  cached_period: Period | null;
+  bar_count: number;
+  latest_bar_ts: string | null;
+  latest_close: number | null;
+}
+
+export interface MonitorSnapshot {
+  server_time: string;
+  execution_mode: string;
+  cn_hard_locked: boolean;
+  auth_mode: string;
+  auth?: AuthStatus;
+  runtime?: RuntimeStatus;
+  feishu: {
+    app_configured: boolean;
+    ws_enabled: boolean;
+    webhook_configured: boolean;
+    cooldown_seconds: number;
+  };
+  quota: {
+    month: string;
+    used: number;
+    budget: number;
+  };
+  watchlist: WatchlistItem[];
+  strategies: ConfiguredStrategy[];
+  summary: {
+    total_signals: number;
+    total_orders: number;
+    by_market: Record<string, number>;
+    by_side: Record<string, number>;
+    latest_signal_at: string | null;
+  };
+  signals: SignalLogRecord[];
+  orders: OrderLogRecord[];
+}
+
+export interface WorkbenchPreset {
+  symbol: string;
+  period: Period;
+  strategyType?: string;
+  params?: Record<string, number>;
+  focusTime?: number;
+}

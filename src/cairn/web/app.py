@@ -1,0 +1,1137 @@
+"""FastAPI application serving Cairn research, backtest, grid search, cache, and live monitor APIs."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from collections.abc import Awaitable, Callable
+from contextlib import asynccontextmanager
+from dataclasses import asdict
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from longbridge.openapi import AsyncQuoteContext
+
+from cairn.backtest.engine import BacktestEngine
+from cairn.backtest.grid import SUPPORTED_OBJECTIVES, run_parameter_grid
+from cairn.backtest.metrics import BacktestResult
+from cairn.core.config import (
+    CairnSettings,
+    StrategiesConfig,
+    UniverseConfig,
+    load_strategies_config,
+    load_universe,
+)
+from cairn.core.errors import CairnDomainError
+from cairn.core.models import AdjustMode, Bar, ExecutionMode, Market, Period, TradeSessionFilter
+from cairn.data.quota import QuotaBudgetExceededError, StateDatabase, make_history_kline_limiter
+from cairn.data.storage import MARKET_TIMEZONES, MarketDataStore
+from cairn.data.syncer import HistorySyncer, SyncReport
+from cairn.service.auth_service import AuthService
+from cairn.service.runtime_manager import RuntimeManager
+from cairn.strategy import STRATEGY_REGISTRY, create_strategy, list_strategy_metadata
+from cairn.web.schemas import (
+    BacktestBatchRequest,
+    BacktestRunRequest,
+    ConnectionPrefsRequest,
+    GridSearchRequest,
+    MonitorStartRequest,
+    NotifyTestRequest,
+    OAuthStartRequest,
+    QuotaSeedRequest,
+    SyncRequest,
+    TokenConfigRequest,
+)
+
+
+def _default_dist_dir() -> Path:
+    # src/cairn/web/app.py -> repo root -> web/dist
+    return Path(__file__).resolve().parents[3] / "web" / "dist"
+
+
+def _parse_date_bounds(
+    start: str | None,
+    end: str | None,
+    days: int | None,
+    latest_cached_iso: str | None = None,
+) -> tuple[datetime | None, datetime | None]:
+    end_dt: datetime | None = None
+    start_dt: datetime | None = None
+
+    if end:
+        end_dt = datetime.fromisoformat(f"{end[:10]}T23:59:59+00:00")
+    if start:
+        start_dt = datetime.fromisoformat(f"{start[:10]}T00:00:00+00:00")
+    elif days is not None:
+        anchor = end_dt
+        if anchor is None and latest_cached_iso:
+            try:
+                anchor = datetime.fromisoformat(latest_cached_iso)
+                if anchor.tzinfo is None:
+                    anchor = anchor.replace(tzinfo=timezone.utc)
+            except ValueError:
+                anchor = datetime.now(timezone.utc)
+        if anchor is None:
+            anchor = datetime.now(timezone.utc)
+        start_dt = anchor - timedelta(days=days)
+    return start_dt, end_dt
+
+
+def _serialize_bar(bar: Bar) -> dict[str, Any]:
+    return {
+        "time": int(bar.timestamp.timestamp()),
+        "timestamp": bar.timestamp.isoformat(),
+        "open": bar.open,
+        "high": bar.high,
+        "low": bar.low,
+        "close": bar.close,
+        "volume": bar.volume,
+        "turnover": bar.turnover,
+        "session": bar.session,
+    }
+
+
+def _downsample_equity(points: list[dict[str, Any]], max_points: int = 2500) -> list[dict[str, Any]]:
+    if len(points) <= max_points:
+        return points
+    stride = max(len(points) // max_points, 1)
+    sampled = points[::stride]
+    if sampled[-1] is not points[-1]:
+        sampled.append(points[-1])
+    return sampled
+
+
+def _serialize_backtest_result(
+    res: BacktestResult,
+    *,
+    bars: list[Bar] | None = None,
+    params: dict[str, Any] | None = None,
+    include_series: bool = True,
+) -> dict[str, Any]:
+    tz_name = str(MARKET_TIMEZONES[res.market])
+    summary = {
+        "symbol": res.symbol,
+        "market": res.market.value,
+        "timezone": tz_name,
+        "period": res.period.value,
+        "strategy_name": res.strategy_name,
+        "params": params or {},
+        "initial_capital": res.initial_capital,
+        "final_equity": res.final_equity,
+        "total_return_pct": res.total_return_pct,
+        "buy_hold_return_pct": res.buy_hold_return_pct,
+        "alpha_pct": round(res.total_return_pct - res.buy_hold_return_pct, 2),
+        "annualized_return_pct": res.annualized_return_pct,
+        "sharpe_ratio": res.sharpe_ratio,
+        "sortino_ratio": res.sortino_ratio,
+        "calmar_ratio": res.calmar_ratio,
+        "max_drawdown_pct": res.max_drawdown_pct,
+        "total_trades": res.total_trades,
+        "closed_round_trips": res.closed_round_trips,
+        "win_rate_pct": res.win_rate_pct,
+        "profit_factor": res.profit_factor,
+        "total_fees": res.total_fees,
+        "total_commission": res.total_commission,
+        "total_stamp_duty": res.total_stamp_duty,
+        "total_slippage": res.total_slippage,
+        "bars_count": res.bars_count,
+        "rejected_orders": res.rejected_orders,
+        "start_ts": res.start_ts.isoformat() if res.start_ts else None,
+        "end_ts": res.end_ts.isoformat() if res.end_ts else None,
+    }
+    if not include_series:
+        return summary
+
+    eq_points = [
+        {
+            "time": int(p.timestamp.timestamp()),
+            "timestamp": p.timestamp.isoformat(),
+            "equity": round(p.equity, 2),
+            "benchmark_equity": round(p.benchmark_equity, 2),
+            "drawdown_pct": round(p.drawdown_pct, 3),
+        }
+        for p in res.equity_curve
+    ]
+
+    fills = [
+        {
+            "fill_id": f.fill_id,
+            "time": int(f.timestamp.timestamp()),
+            "timestamp": f.timestamp.isoformat(),
+            "side": f.side.value,
+            "quantity": f.quantity,
+            "price": round(f.price, 4),
+            "commission": round(f.commission, 2),
+            "stamp_duty": round(f.stamp_duty, 2),
+            "slippage_cost": round(f.slippage_cost, 2),
+            "total_fee": round(f.total_fee, 2),
+            "reason": f.reason,
+        }
+        for f in res.fills
+    ]
+
+    round_trips = [
+        {
+            "entry_time": int(rt.entry_ts.timestamp()),
+            "exit_time": int(rt.exit_ts.timestamp()),
+            "entry_ts": rt.entry_ts.isoformat(),
+            "exit_ts": rt.exit_ts.isoformat(),
+            "entry_price": rt.entry_price,
+            "exit_price": rt.exit_price,
+            "quantity": rt.quantity,
+            "pnl": rt.pnl,
+            "return_pct": rt.return_pct,
+            "holding_minutes": rt.holding_minutes,
+            "fees": rt.fees,
+            "entry_reason": rt.entry_reason,
+            "exit_reason": rt.exit_reason,
+        }
+        for rt in res.round_trips
+    ]
+
+    indicators = {
+        name: {
+            "pane": res.indicator_panes.get(name, "sub"),
+            "points": [{"time": int(ts.timestamp()), "value": val} for ts, val in series],
+        }
+        for name, series in res.indicator_series.items()
+    }
+
+    payload: dict[str, Any] = {
+        "summary": summary,
+        "equity_curve": _downsample_equity(eq_points),
+        "daily_returns": [asdict(d) for d in res.daily_returns],
+        "fills": fills,
+        "round_trips": round_trips,
+        "indicators": indicators,
+    }
+    if bars is not None:
+        payload["bars"] = [_serialize_bar(b) for b in bars]
+    return payload
+
+
+def _safe_load_universe(path: Path) -> UniverseConfig:
+    if path.exists():
+        try:
+            return load_universe(path)
+        except Exception:
+            pass
+    return UniverseConfig()
+
+
+def _safe_load_strategies(path: Path) -> StrategiesConfig:
+    if path.exists():
+        try:
+            return load_strategies_config(path)
+        except Exception:
+            pass
+    return StrategiesConfig()
+
+
+def create_app(
+    *,
+    settings: CairnSettings | None = None,
+    state_db: StateDatabase | None = None,
+    store: MarketDataStore | None = None,
+    universe_path: Path = Path("config/universe.yaml"),
+    strategies_path: Path = Path("config/strategies.yaml"),
+    env_path: Path = Path(".env"),
+    dist_dir: Path | None = None,
+    auth_service: AuthService | None = None,
+    runtime_manager: RuntimeManager | None = None,
+    syncer_factory: Callable[[], Awaitable[HistorySyncer]] | None = None,
+) -> FastAPI:
+    """Create and wire the Cairn FastAPI web application."""
+    cfg = settings or CairnSettings()
+    cfg.ensure_dirs()
+    db = state_db or StateDatabase(cfg.cairn_data_dir / "cairn_state.sqlite")
+    data_store = store or MarketDataStore(cfg.cairn_data_dir, db)
+    static_dist = dist_dir if dist_dir is not None else _default_dist_dir()
+
+    # Lazily initialized HTTP-only HistorySyncer (never steals `monitor`'s single WebSocket)
+    history_limiter = make_history_kline_limiter()
+    syncer_lock = asyncio.Lock()
+    cached_syncer: dict[str, HistorySyncer | None] = {"instance": None}
+
+    def _reset_syncer() -> None:
+        cached_syncer["instance"] = None
+
+    auth_svc = auth_service or AuthService(
+        settings=cfg,
+        state_db=db,
+        store=data_store,
+        env_path=env_path,
+        on_credentials_changed=_reset_syncer,
+    )
+    if auth_service is not None:
+        prev_cb = auth_svc._on_credentials_changed
+
+        def _chained_reset() -> None:
+            _reset_syncer()
+            if prev_cb is not None:
+                prev_cb()
+
+        auth_svc._on_credentials_changed = _chained_reset
+
+    runtime_mgr = runtime_manager or RuntimeManager(
+        auth_service=auth_svc,
+        state_db=db,
+        store=data_store,
+        universe_path=universe_path,
+        strategies_path=strategies_path,
+    )
+
+    async def _get_syncer() -> HistorySyncer:
+        if cached_syncer["instance"] is not None:
+            return cached_syncer["instance"]
+        async with syncer_lock:
+            if cached_syncer["instance"] is not None:
+                return cached_syncer["instance"]
+            if syncer_factory is not None:
+                syncer = await syncer_factory()
+            else:
+                sdk_cfg, http_cli = await auth_svc.build_http_sdk_config(
+                    allow_interactive_oauth=False
+                )
+                qctx = AsyncQuoteContext.create(sdk_cfg)
+                syncer = HistorySyncer(
+                    quote_ctx=qctx,
+                    store=data_store,
+                    state_db=db,
+                    quota_budget=auth_svc.settings.cairn_monthly_quota_budget,
+                    limiter=history_limiter,
+                    http_client=http_cli,
+                )
+            cached_syncer["instance"] = syncer
+            return syncer
+
+    async def _sync_symbol_now(
+        symbol: str,
+        period: Period,
+        session: TradeSessionFilter,
+        start_dt: datetime | None,
+        end_dt: datetime | None,
+        force_refresh: bool = False,
+    ) -> SyncReport:
+        now_utc = datetime.now(timezone.utc)
+        eff_end = end_dt or now_utc
+        if start_dt is not None:
+            eff_start = start_dt
+        else:
+            default_days = 15 if period.is_intraday else 365
+            eff_start = eff_end - timedelta(days=default_days)
+
+        syncer = await _get_syncer()
+        try:
+            await syncer.sync_static_info([symbol])
+        except Exception:
+            pass
+        rep = await syncer.sync_symbol(
+            symbol=symbol,
+            period=period,
+            start_dt=eff_start,
+            end_dt=eff_end,
+            session=session,
+            force_refresh=force_refresh,
+        )
+        try:
+            await syncer.sync_corp_actions(symbol)
+        except Exception:
+            pass
+        return rep
+
+    async def _load_or_auto_sync_bars(
+        *,
+        symbol: str,
+        period: Period,
+        session: TradeSessionFilter,
+        adjust: AdjustMode,
+        start: str | None,
+        end: str | None,
+        days: int | None,
+        auto_sync: bool,
+    ) -> tuple[list[Bar], dict[str, Any] | None]:
+        cov = db.get_sync_coverage(symbol, period.value, session.value)
+        start_dt, end_dt = _parse_date_bounds(
+            start, end, days, latest_cached_iso=cov["latest_ts"] if cov else None
+        )
+        bars = await asyncio.to_thread(
+            data_store.load_bars, symbol, period, start_dt, end_dt, session, adjust
+        )
+        if bars:
+            return bars, None
+
+        if not auto_sync:
+            raise HTTPException(
+                status_code=404,
+                detail=f"本地缓存暂无 {symbol} ({period.value}/{session.value}) 数据，请开启「缓存缺失时自动拉取」或在「缓存与配额」页一键同步。",
+            )
+
+        # Cache miss with auto_sync enabled -> pull via HTTP HistorySyncer (quota & rate-limit protected)
+        sync_start, sync_end = _parse_date_bounds(start, end, days, latest_cached_iso=None)
+        try:
+            rep = await _sync_symbol_now(
+                symbol=symbol,
+                period=period,
+                session=session,
+                start_dt=sync_start,
+                end_dt=sync_end,
+                force_refresh=False,
+            )
+        except CairnDomainError:
+            raise
+        except QuotaBudgetExceededError as exc:
+            raise HTTPException(status_code=429, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(
+                status_code=503,
+                detail=f"本地缓存暂无 {symbol} ({period.value}/{session.value})，且自动从 Longbridge 同步失败：{exc}",
+            ) from exc
+
+        # Re-read from local Parquet cache after sync
+        cov_after = db.get_sync_coverage(symbol, period.value, session.value)
+        start_after, end_after = _parse_date_bounds(
+            start, end, days, latest_cached_iso=cov_after["latest_ts"] if cov_after else None
+        )
+        bars = await asyncio.to_thread(
+            data_store.load_bars, symbol, period, start_after, end_after, session, adjust
+        )
+        sync_info = {
+            "synced": True,
+            "fetched_bars": rep.fetched_bars,
+            "total_cached_bars": rep.total_cached_bars,
+            "api_calls": rep.api_calls,
+            "new_quota_consumed": rep.new_quota_consumed,
+            "note": rep.note,
+        }
+        if not bars:
+            raise HTTPException(
+                status_code=404,
+                detail=f"已向 Longbridge 发起自动同步，但区间内未返回 {symbol} ({period.value}/{session.value}) K 线数据（可能非交易时段或代码无历史数据）",
+            )
+        return bars, sync_info
+
+    @asynccontextmanager
+    async def _lifespan(_app: FastAPI):
+        try:
+            yield
+        finally:
+            await runtime_mgr.shutdown()
+            await auth_svc.cancel_oauth_flow()
+
+    app = FastAPI(
+        title="Cairn（叠石量化）Web Workbench API",
+        version="0.2.0",
+        docs_url="/api/docs",
+        redoc_url=None,
+        lifespan=_lifespan,
+    )
+
+    @app.exception_handler(CairnDomainError)
+    async def _domain_error_handler(_request: Request, exc: CairnDomainError) -> JSONResponse:
+        return JSONResponse(status_code=exc.status_code, content=exc.to_payload())
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=[
+            "http://localhost:5173",
+            "http://127.0.0.1:5173",
+            "http://localhost:4173",
+            "http://127.0.0.1:4173",
+        ],
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    def _build_cache_items() -> list[dict[str, Any]]:
+        uni = _safe_load_universe(universe_path)
+        uni_names: dict[str, str] = {}
+        for _, grp in uni.markets.items():
+            for entry in grp.symbols:
+                if entry.name:
+                    uni_names[entry.symbol.upper()] = entry.name
+
+        statics = {s.symbol.upper(): s for s in db.list_all_statics()}
+        rows = db.list_sync_coverage()
+        items: list[dict[str, Any]] = []
+        for r in rows:
+            sym = r["symbol"].upper()
+            try:
+                mkt = Market.from_symbol(sym).value
+            except ValueError:
+                mkt = "UNKNOWN"
+            st = statics.get(sym)
+            name = (st.name_zh or st.name_en) if st else uni_names.get(sym, "")
+            if not name:
+                name = uni_names.get(sym, "")
+            items.append(
+                {
+                    "symbol": sym,
+                    "market": mkt,
+                    "name": name,
+                    "currency": st.currency if st else ("CNY" if mkt == "CN" else "USD" if mkt == "US" else "HKD"),
+                    "lot_size": st.lot_size if st else (100 if mkt == "CN" else 1),
+                    "period": r["period"],
+                    "session": r["session"],
+                    "bar_count": int(r["bar_count"]),
+                    "earliest_ts": r["earliest_ts"],
+                    "latest_ts": r["latest_ts"],
+                    "history_floor_date": r["history_floor_date"],
+                    "updated_at": r["updated_at"],
+                }
+            )
+        return items
+
+    def _build_monitor_snapshot(signal_limit: int = 100, order_limit: int = 100) -> dict[str, Any]:
+        uni = _safe_load_universe(universe_path)
+        strat_cfg = _safe_load_strategies(strategies_path)
+        coverage_rows = db.list_sync_coverage()
+        statics = {s.symbol.upper(): s for s in db.list_all_statics()}
+
+        # Index best (prefer 1m, else any) coverage per symbol
+        cov_by_sym: dict[str, dict[str, Any]] = {}
+        for r in coverage_rows:
+            sym = r["symbol"].upper()
+            prev = cov_by_sym.get(sym)
+            if prev is None or (r["period"] == "1m" and prev["period"] != "1m"):
+                cov_by_sym[sym] = r
+
+        watchlist: list[dict[str, Any]] = []
+        for market, group in uni.markets.items():
+            for entry in group.symbols:
+                sym = entry.symbol.upper()
+                cov = cov_by_sym.get(sym)
+                st = statics.get(sym)
+                latest_close: float | None = None
+                latest_bar_ts: str | None = cov["latest_ts"] if cov else None
+                if cov:
+                    try:
+                        tail_df = data_store.load_bars_df(
+                            sym,
+                            Period(cov["period"]),
+                            session=TradeSessionFilter(cov["session"]),
+                            adjust=AdjustMode.NONE,
+                        )
+                        if not tail_df.is_empty():
+                            last_row = tail_df.tail(1).to_dicts()[0]
+                            latest_close = round(float(last_row["close"]), 4)
+                            latest_bar_ts = last_row["timestamp"].isoformat()
+                    except Exception:
+                        pass
+
+                effective_exec = "signal_only" if market == Market.CN else (
+                    "signal_only" if cfg.cairn_execution_mode.value == "signal_only" else group.execution
+                )
+                watchlist.append(
+                    {
+                        "symbol": sym,
+                        "name": entry.name or (st.name_zh or st.name_en if st else ""),
+                        "market": market.value,
+                        "session": (entry.session or group.session).value,
+                        "tradeable": entry.tradeable and market != Market.CN,
+                        "execution_guard": effective_exec,
+                        "cn_hard_locked": market == Market.CN,
+                        "cached_period": cov["period"] if cov else None,
+                        "bar_count": int(cov["bar_count"]) if cov else 0,
+                        "latest_bar_ts": latest_bar_ts,
+                        "latest_close": latest_close,
+                    }
+                )
+
+        signals = db.list_signals(limit=signal_limit)
+        orders = db.list_orders(limit=order_limit)
+        sig_summary = db.get_signal_summary()
+        quota_rows = db.get_month_symbols()
+
+        s = auth_svc.settings
+        return {
+            "server_time": datetime.now(timezone.utc).isoformat(),
+            "execution_mode": s.cairn_execution_mode.value,
+            "cn_hard_locked": True,
+            "auth_mode": s.cairn_auth_mode,
+            "auth": auth_svc.get_status(),
+            "runtime": runtime_mgr.get_status(),
+            "feishu": {
+                "app_configured": bool(s.cairn_feishu_app_id.strip() and s.cairn_feishu_app_secret.strip()),
+                "ws_enabled": bool(s.cairn_feishu_ws_enabled),
+                "webhook_configured": bool(s.cairn_feishu_webhook_url.strip()),
+                "cooldown_seconds": s.cairn_signal_cooldown_seconds,
+            },
+            "quota": {
+                "month": db.current_month_key(),
+                "used": len(quota_rows),
+                "budget": s.cairn_monthly_quota_budget,
+            },
+            "watchlist": watchlist,
+            "strategies": [
+                {
+                    "name": st.name,
+                    "type": st.type,
+                    "enabled": st.enabled,
+                    "period": st.period.value,
+                    "symbols": st.symbols,
+                    "params": st.params,
+                }
+                for st in strat_cfg.strategies
+            ],
+            "summary": sig_summary,
+            "signals": signals,
+            "orders": orders,
+        }
+
+    # --- API Routes ---
+
+    @app.get("/api/health")
+    async def health() -> dict[str, Any]:
+        return {
+            "status": "ok",
+            "service": "cairn-web",
+            "server_time": datetime.now(timezone.utc).isoformat(),
+            "execution_mode": auth_svc.settings.cairn_execution_mode.value,
+            "cn_hard_locked": True,
+            "auth_ready": auth_svc.get_status()["ready"],
+        }
+
+    @app.get("/api/overview")
+    async def overview() -> dict[str, Any]:
+        s = auth_svc.settings
+        cache_items = _build_cache_items()
+        quota_rows = db.get_month_symbols()
+        sig_summary = db.get_signal_summary()
+        strat_cfg = _safe_load_strategies(strategies_path)
+        disk_mb = round(data_store.disk_usage_bytes() / (1024 * 1024), 2)
+        total_bars = sum(item["bar_count"] for item in cache_items)
+        unique_symbols = sorted({item["symbol"] for item in cache_items})
+        return {
+            "server_time": datetime.now(timezone.utc).isoformat(),
+            "execution_mode": s.cairn_execution_mode.value,
+            "cn_hard_locked": True,
+            "auth": auth_svc.get_status(),
+            "runtime": {
+                "monitor_running": runtime_mgr.get_status()["monitor_running"],
+                "feishu_ws_running": runtime_mgr.get_status()["feishu_ws_running"],
+                "external_monitor": runtime_mgr.get_status()["external_monitor"],
+            },
+            "cached_series_count": len(cache_items),
+            "cached_symbols_count": len(unique_symbols),
+            "total_bars": total_bars,
+            "disk_usage_mb": disk_mb,
+            "quota": {
+                "month": db.current_month_key(),
+                "used": len(quota_rows),
+                "budget": s.cairn_monthly_quota_budget,
+            },
+            "active_strategies": sum(1 for st in strat_cfg.strategies if st.enabled),
+            "total_strategies": len(strat_cfg.strategies),
+            "signals_total": sig_summary["total_signals"],
+            "orders_total": sig_summary["total_orders"],
+            "latest_signal_at": sig_summary["latest_signal_at"],
+        }
+
+    # --- Unified Auth, Doctor & Settings Routes ---
+
+    @app.get("/api/auth/status")
+    async def auth_status() -> dict[str, Any]:
+        return auth_svc.get_status()
+
+    @app.post("/api/auth/oauth/start")
+    async def auth_oauth_start(req: OAuthStartRequest) -> dict[str, Any]:
+        return await auth_svc.start_oauth_flow(
+            region=req.region,
+            client_name=req.client_name,
+            force_reauth=req.force_reauth,
+        )
+
+    @app.post("/api/auth/oauth/cancel")
+    async def auth_oauth_cancel() -> dict[str, Any]:
+        return await auth_svc.cancel_oauth_flow()
+
+    @app.post("/api/auth/token")
+    async def auth_configure_token(req: TokenConfigRequest) -> dict[str, Any]:
+        return auth_svc.configure_token_auth(
+            app_key=req.app_key,
+            app_secret=req.app_secret,
+            access_token=req.access_token,
+            region=req.region,
+            enable_overnight=req.enable_overnight,
+        )
+
+    @app.post("/api/auth/prefs")
+    async def auth_update_prefs(req: ConnectionPrefsRequest) -> dict[str, Any]:
+        try:
+            return auth_svc.update_connection_prefs(
+                region=req.region,
+                enable_overnight=req.enable_overnight,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/auth/doctor")
+    async def auth_doctor() -> dict[str, Any]:
+        return await auth_svc.run_doctor(allow_interactive_oauth=False)
+
+    @app.get("/api/cache")
+    async def get_cache() -> dict[str, Any]:
+        items = _build_cache_items()
+        uni = _safe_load_universe(universe_path)
+        uni_symbols = [
+            {
+                "symbol": entry.symbol.upper(),
+                "name": entry.name,
+                "market": mkt.value,
+                "session": (entry.session or grp.session).value,
+            }
+            for mkt, grp in uni.markets.items()
+            for entry in grp.symbols
+        ]
+        disk_mb = round(data_store.disk_usage_bytes() / (1024 * 1024), 2)
+        return {
+            "disk_usage_mb": disk_mb,
+            "total_series": len(items),
+            "total_bars": sum(x["bar_count"] for x in items),
+            "items": items,
+            "universe_symbols": uni_symbols,
+        }
+
+    @app.post("/api/sync")
+    async def sync_data(req: SyncRequest) -> dict[str, Any]:
+        """Cache-first incremental sync over Longbridge HTTP transport (never disrupts monitor WS)."""
+        target_list: list[tuple[str, TradeSessionFilter]] = []
+        if req.symbols:
+            for raw_sym in req.symbols:
+                sym = raw_sym.strip().upper()
+                if not sym:
+                    continue
+                try:
+                    Market.from_symbol(sym)
+                except ValueError as exc:
+                    raise HTTPException(status_code=400, detail=str(exc)) from exc
+                target_list.append((sym, req.session))
+        else:
+            uni = _safe_load_universe(universe_path)
+            for sym, _, sym_sess, _ in uni.all_symbols():
+                target_list.append((sym, sym_sess))
+
+        if not target_list:
+            raise HTTPException(status_code=400, detail="没有指定同步标的，且 config/universe.yaml 为空")
+
+        start_dt, end_dt = _parse_date_bounds(req.start, req.end, req.days, latest_cached_iso=None)
+        reports: list[dict[str, Any]] = []
+        try:
+            syncer = await _get_syncer()
+            try:
+                await syncer.sync_static_info([s for s, _ in target_list])
+            except Exception:
+                pass
+            for sym, sym_sess in target_list:
+                rep = await _sync_symbol_now(
+                    symbol=sym,
+                    period=req.period,
+                    session=sym_sess,
+                    start_dt=start_dt,
+                    end_dt=end_dt,
+                    force_refresh=req.force_refresh,
+                )
+                reports.append(
+                    {
+                        "symbol": rep.symbol,
+                        "period": rep.period.value,
+                        "session": rep.session.value,
+                        "fetched_bars": rep.fetched_bars,
+                        "total_cached_bars": rep.total_cached_bars,
+                        "api_calls": rep.api_calls,
+                        "cache_hit_only": rep.cache_hit_only,
+                        "new_quota_consumed": rep.new_quota_consumed,
+                        "history_floor_date": rep.history_floor_date,
+                        "note": rep.note,
+                    }
+                )
+        except CairnDomainError:
+            raise
+        except QuotaBudgetExceededError as exc:
+            raise HTTPException(status_code=429, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail=f"同步失败：{exc}") from exc
+
+        return {
+            "synced_count": len(reports),
+            "total_fetched_bars": sum(r["fetched_bars"] for r in reports),
+            "total_api_calls": sum(r["api_calls"] for r in reports),
+            "reports": reports,
+        }
+
+    @app.get("/api/quota")
+    async def get_quota(month: str | None = Query(default=None)) -> dict[str, Any]:
+        m = month or db.current_month_key()
+        rows = db.get_month_symbols(m)
+        return {
+            "month": m,
+            "used": len(rows),
+            "budget": auth_svc.settings.cairn_monthly_quota_budget,
+            "official_cap": 400,
+            "symbols": rows,
+        }
+
+    @app.post("/api/quota/seed")
+    async def seed_quota(req: QuotaSeedRequest) -> dict[str, Any]:
+        syms = [s.strip().upper() for s in req.symbols if s.strip()]
+        added = db.seed_month_symbols(syms)
+        rows = db.get_month_symbols()
+        return {
+            "added": added,
+            "month": db.current_month_key(),
+            "used": len(rows),
+            "budget": auth_svc.settings.cairn_monthly_quota_budget,
+        }
+
+    @app.get("/api/bars")
+    async def get_bars(
+        symbol: str = Query(..., min_length=3),
+        period: Period = Query(default=Period.MIN_1),
+        session: TradeSessionFilter = Query(default=TradeSessionFilter.INTRADAY),
+        adjust: AdjustMode = Query(default=AdjustMode.FORWARD),
+        start: str | None = Query(default=None),
+        end: str | None = Query(default=None),
+        days: int | None = Query(default=None, ge=1, le=3650),
+        limit: int = Query(default=10000, ge=10, le=50000),
+    ) -> dict[str, Any]:
+        sym = symbol.upper()
+        try:
+            market = Market.from_symbol(sym)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        cov = db.get_sync_coverage(sym, period.value, session.value)
+        start_dt, end_dt = _parse_date_bounds(
+            start, end, days, latest_cached_iso=cov["latest_ts"] if cov else None
+        )
+        bars = await asyncio.to_thread(
+            data_store.load_bars,
+            sym,
+            period,
+            start_dt,
+            end_dt,
+            session,
+            adjust,
+        )
+        truncated = False
+        if len(bars) > limit:
+            bars = bars[-limit:]
+            truncated = True
+        return {
+            "symbol": sym,
+            "market": market.value,
+            "timezone": str(MARKET_TIMEZONES[market]),
+            "period": period.value,
+            "session": session.value,
+            "adjust": adjust.value,
+            "count": len(bars),
+            "truncated": truncated,
+            "bars": [_serialize_bar(b) for b in bars],
+        }
+
+    @app.get("/api/strategies")
+    async def get_strategies() -> dict[str, Any]:
+        strat_cfg = _safe_load_strategies(strategies_path)
+        return {
+            "builtins": list_strategy_metadata(),
+            "objectives": sorted(SUPPORTED_OBJECTIVES),
+            "configured": [
+                {
+                    "name": s.name,
+                    "type": s.type,
+                    "enabled": s.enabled,
+                    "period": s.period.value,
+                    "symbols": s.symbols,
+                    "params": s.params,
+                }
+                for s in strat_cfg.strategies
+            ],
+        }
+
+    @app.post("/api/backtest/run")
+    async def run_backtest(req: BacktestRunRequest) -> dict[str, Any]:
+        sym = req.symbol.upper()
+        try:
+            Market.from_symbol(sym)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        strat_key = req.strategy_type.lower().strip()
+        if strat_key not in STRATEGY_REGISTRY:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Unknown strategy_type '{req.strategy_type}'. Available: {sorted(STRATEGY_REGISTRY)}",
+            )
+
+        strat_cls = STRATEGY_REGISTRY[strat_key]
+        merged_params = {**strat_cls.default_params(), **req.params}
+        if not strat_cls.validate_params(merged_params):
+            raise HTTPException(status_code=400, detail=f"策略参数不合法: {merged_params}")
+
+        bars, sync_info = await _load_or_auto_sync_bars(
+            symbol=sym,
+            period=req.period,
+            session=req.session,
+            adjust=req.adjust,
+            start=req.start,
+            end=req.end,
+            days=req.days,
+            auto_sync=req.auto_sync,
+        )
+
+        def _exec() -> dict[str, Any]:
+            st = db.get_static(sym)
+            strategy = create_strategy(req.strategy_type, name=req.strategy_type, params=merged_params)
+            engine = BacktestEngine(
+                initial_capital=req.capital,
+                slippage_bps=req.slippage_bps,
+                lot_size=st.lot_size if st else None,
+            )
+            res = engine.run(sym, req.period, bars, strategy, record_indicators=req.include_indicators)
+            payload = _serialize_backtest_result(
+                res,
+                bars=bars if req.include_bars else None,
+                params=merged_params,
+                include_series=True,
+            )
+            if sync_info is not None:
+                payload["sync_info"] = sync_info
+            return payload
+
+        return await asyncio.to_thread(_exec)
+
+    @app.post("/api/backtest/batch")
+    async def run_backtest_batch(req: BacktestBatchRequest) -> dict[str, Any]:
+        strat_key = req.strategy_type.lower().strip()
+        if strat_key not in STRATEGY_REGISTRY:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Unknown strategy_type '{req.strategy_type}'",
+            )
+
+        strat_cls = STRATEGY_REGISTRY[strat_key]
+        merged_params = {**strat_cls.default_params(), **req.params}
+        if not strat_cls.validate_params(merged_params):
+            raise HTTPException(status_code=400, detail=f"策略参数不合法: {merged_params}")
+
+        summaries: list[dict[str, Any]] = []
+        missing: list[str] = []
+        synced_symbols: list[str] = []
+
+        for raw_sym in req.symbols:
+            sym = raw_sym.strip().upper()
+            if not sym:
+                continue
+            try:
+                Market.from_symbol(sym)
+            except ValueError:
+                missing.append(sym)
+                continue
+            try:
+                bars, sync_info = await _load_or_auto_sync_bars(
+                    symbol=sym,
+                    period=req.period,
+                    session=req.session,
+                    adjust=req.adjust,
+                    start=req.start,
+                    end=req.end,
+                    days=req.days,
+                    auto_sync=req.auto_sync,
+                )
+                if sync_info is not None:
+                    synced_symbols.append(sym)
+            except HTTPException:
+                missing.append(sym)
+                continue
+
+            def _run_one(target_sym: str = sym, target_bars: list[Bar] = bars) -> dict[str, Any]:
+                st = db.get_static(target_sym)
+                strategy = create_strategy(req.strategy_type, name=req.strategy_type, params=merged_params)
+                engine = BacktestEngine(
+                    initial_capital=req.capital,
+                    slippage_bps=req.slippage_bps,
+                    lot_size=st.lot_size if st else None,
+                )
+                res = engine.run(target_sym, req.period, target_bars, strategy, record_indicators=False)
+                return _serialize_backtest_result(res, params=merged_params, include_series=False)
+
+            summaries.append(await asyncio.to_thread(_run_one))
+
+        summaries.sort(key=lambda x: x["sharpe_ratio"], reverse=True)
+        return {
+            "strategy_type": req.strategy_type,
+            "params": merged_params,
+            "results": summaries,
+            "missing_symbols": missing,
+            "synced_symbols": synced_symbols,
+        }
+
+    @app.post("/api/backtest/grid")
+    async def run_grid(req: GridSearchRequest) -> dict[str, Any]:
+        sym = req.symbol.upper()
+        try:
+            Market.from_symbol(sym)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        bars, sync_info = await _load_or_auto_sync_bars(
+            symbol=sym,
+            period=req.period,
+            session=req.session,
+            adjust=req.adjust,
+            start=req.start,
+            end=req.end,
+            days=req.days,
+            auto_sync=req.auto_sync,
+        )
+
+        def _exec() -> dict[str, Any]:
+            st = db.get_static(sym)
+            try:
+                grid_res = run_parameter_grid(
+                    symbol=sym,
+                    period=req.period,
+                    bars=bars,
+                    strategy_type=req.strategy_type,
+                    base_params=req.base_params,
+                    x_param=req.x_param,
+                    x_values=req.x_values,
+                    y_param=req.y_param,
+                    y_values=req.y_values,
+                    metric=req.metric,
+                    initial_capital=req.capital,
+                    slippage_bps=req.slippage_bps,
+                    lot_size=st.lot_size if st else None,
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+            payload = {
+                "symbol": grid_res.symbol,
+                "market": grid_res.market.value,
+                "period": grid_res.period.value,
+                "strategy_type": grid_res.strategy_type,
+                "metric": grid_res.metric,
+                "x_param": grid_res.x_param,
+                "x_values": grid_res.x_values,
+                "y_param": grid_res.y_param,
+                "y_values": grid_res.y_values,
+                "bars_count": grid_res.bars_count,
+                "total_combinations": grid_res.total_combinations,
+                "evaluated_combinations": grid_res.evaluated_combinations,
+                "skipped_combinations": grid_res.skipped_combinations,
+                "elapsed_ms": grid_res.elapsed_ms,
+                "best": asdict(grid_res.best) if grid_res.best else None,
+                "cells": [asdict(c) for c in grid_res.cells],
+            }
+            if sync_info is not None:
+                payload["sync_info"] = sync_info
+            return payload
+
+        return await asyncio.to_thread(_exec)
+
+    @app.get("/api/monitor/snapshot")
+    async def monitor_snapshot(
+        signal_limit: int = Query(default=100, ge=1, le=500),
+        order_limit: int = Query(default=100, ge=1, le=500),
+    ) -> dict[str, Any]:
+        return await asyncio.to_thread(_build_monitor_snapshot, signal_limit, order_limit)
+
+    @app.post("/api/monitor/start")
+    async def monitor_start(req: MonitorStartRequest) -> dict[str, Any]:
+        """Start single-WS QuoteHub monitor in safe SIGNAL_ONLY mode (never places live orders from Web)."""
+        try:
+            return await runtime_mgr.start_monitor(
+                mode=ExecutionMode.SIGNAL_ONLY,
+                start_feishu_ws=req.start_feishu_ws,
+                source="web",
+                allow_interactive_oauth=False,
+            )
+        except CairnDomainError:
+            raise
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"启动实时监控失败：{exc}") from exc
+
+    @app.post("/api/monitor/stop")
+    async def monitor_stop() -> dict[str, Any]:
+        return await runtime_mgr.stop_monitor(stop_feishu_ws=True)
+
+    @app.post("/api/monitor/bot/start")
+    async def monitor_bot_start() -> dict[str, Any]:
+        try:
+            return await runtime_mgr.start_feishu_bot(allow_interactive_oauth=False)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"启动飞书机器人失败：{exc}") from exc
+
+    @app.post("/api/monitor/bot/stop")
+    async def monitor_bot_stop() -> dict[str, Any]:
+        return await runtime_mgr.stop_feishu_bot()
+
+    @app.post("/api/monitor/notify-test")
+    async def monitor_notify_test(req: NotifyTestRequest) -> dict[str, Any]:
+        try:
+            return await runtime_mgr.send_test_signal(symbol=req.symbol)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/monitor/stream")
+    async def monitor_stream(request: Request, interval: float = Query(default=3.0, ge=1.0, le=30.0)) -> StreamingResponse:
+        async def _event_gen():
+            while True:
+                if await request.is_disconnected():
+                    break
+                snap = await asyncio.to_thread(_build_monitor_snapshot, 100, 100)
+                payload = json.dumps(snap, ensure_ascii=False)
+                yield f"event: snapshot\ndata: {payload}\n\n"
+                await asyncio.sleep(interval)
+
+        return StreamingResponse(
+            _event_gen(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
+    # --- Static Frontend Hosting (SPA) ---
+    index_html = static_dist / "index.html"
+    assets_dir = static_dist / "assets"
+    if assets_dir.exists():
+        app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
+
+    @app.get("/{full_path:path}", include_in_schema=False)
+    async def serve_spa(full_path: str):
+        if full_path.startswith("api/"):
+            raise HTTPException(status_code=404, detail="API endpoint not found")
+        if index_html.exists():
+            candidate = (static_dist / full_path).resolve()
+            if full_path and candidate.is_file() and static_dist.resolve() in candidate.parents:
+                return FileResponse(str(candidate))
+            return FileResponse(str(index_html))
+        return HTMLResponse(
+            status_code=200,
+            content="""<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8" /><title>Cairn Web UI 未构建</title></head>
+<body style="background:#090d16;color:#e2e8f0;font-family:-apple-system,sans-serif;padding:48px;max-width:680px;margin:0 auto;">
+  <h2>Cairn Web 前端尚未构建</h2>
+  <p style="color:#94a3b8;">后端 FastAPI 已就绪（<a href="/api/docs" style="color:#38bdf8;">/api/docs</a>）。请先在项目根目录构建前端：</p>
+  <pre style="background:#0f1623;padding:16px;border-radius:8px;border:1px solid #1e293b;">pnpm --dir web install && pnpm --dir web build</pre>
+  <p style="color:#94a3b8;">或开启前端开发热更新服务器：<code>pnpm --dir web dev</code></p>
+</body>
+</html>""",
+        )
+
+    return app

@@ -2,12 +2,25 @@
 
 from __future__ import annotations
 
+from typing import Any, ClassVar
+
 from cairn.core.models import Bar, Signal, SignalSide
 from cairn.data.storage import MARKET_TIMEZONES
-from cairn.strategy.base import BaseStrategy, StrategyContext, calc_sma
+from cairn.strategy.base import BaseStrategy, StrategyContext, StrategyParamSpec, calc_sma
 
 
 class OrbBreakoutStrategy(BaseStrategy):
+    DISPLAY_NAME: ClassVar[str] = "ORB 开盘区间突破"
+    DESCRIPTION: ClassVar[str] = "锁定每日开盘前 N 根 K 线高低点，放量突破高点买入、跌破低点止损。"
+    PARAM_SPECS: ClassVar[list[StrategyParamSpec]] = [
+        StrategyParamSpec("opening_minutes", "开盘观察 K 线数", "int", 15, 3, 90, 1, "用于确立开盘高低区间的 K 线根数"),
+        StrategyParamSpec("vol_multiplier", "突破量比倍数", "float", 1.2, 0.0, 5.0, 0.1, "突破时成交量相对 20 均量的倍数"),
+    ]
+
+    @classmethod
+    def validate_params(cls, params: dict[str, Any]) -> bool:
+        return int(params.get("opening_minutes", 15)) >= 1
+
     def on_bar(self, bar: Bar, ctx: StrategyContext) -> list[Signal]:
         opening_minutes = int(self.params.get("opening_minutes", 15))
         vol_mult = float(self.params.get("vol_multiplier", 1.2))
@@ -49,6 +62,7 @@ class OrbBreakoutStrategy(BaseStrategy):
             "orb_low": round(orb["low"], 4),
             "vol_ratio": round(vol_ratio, 2),
         }
+        ctx.record_indicator_snapshot(bar.timestamp, indicators)
 
         qty = ctx.position_qty(bar.symbol)
         if qty == 0 and not orb["triggered_today"] and bar.close > orb["high"] and vol_ratio >= vol_mult:

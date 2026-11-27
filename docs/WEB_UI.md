@@ -1,0 +1,110 @@
+# Cairn Web 量化可视化工作台使用指南
+
+`Cairn Web` 是与 `cairn` CLI、飞书 WebSocket 机器人并列的第三套交互表现层，采用 **FastAPI + React (Vite/TypeScript) + Tailwind CSS + TradingView Lightweight Charts v5 + Apache ECharts**，面向港股（HK）、美股（US）、A 股（CN）提供专业暗色金融终端体验。
+
+---
+
+## 1. 技术选型与架构定位
+
+| 层级 | 技术栈 | 职责 |
+| :--- | :--- | :--- |
+| **后端 API 与静态托管** | `FastAPI` + `Uvicorn` (`src/cairn/web/`) | 复用 `MarketDataStore`（DuckDB 零锁读 Parquet）、`StateDatabase`（SQLite WAL）、`BacktestEngine` 与 `run_parameter_grid`，提供 REST + SSE 接口并托管 `web/dist/` 静态产物 |
+| **前端应用** | `React 19` + `Vite` + `TypeScript` + `Tailwind CSS v4` (`web/`) | 纯展示与交互工作台，**零策略/指标计算逻辑分叉**，所有指标序列与回测结果均由 Python 内核统一产出 |
+| **金融 K 线主图** | `TradingView Lightweight Charts v5` | Canvas 渲染，支持多副图（主图 K 线 + EMA/布林带/ORB 叠加 + 买卖点箭头 Marker；副图成交量 + RSI/量比），自动折叠非交易时段空隙 |
+| **绩效与寻优分析图** | `Apache ECharts` | 净值 vs 基准与水下回撤双图联动、单笔回合盈亏分布、日收益柱状图、2D 参数寻优热力图 |
+
+> **与实时监控共存**：得益于 Parquet 不可变分片 + DuckDB 内存读 + SQLite WAL，你可以在终端运行 `uv run cairn monitor` 持续收实时 K 线与发飞书卡片的同时，在浏览器里打开 `uv run cairn web` 进行回测、网格寻优和实时看板监控，互不锁库且不抢占 Longbridge 唯一行情 WebSocket。
+
+---
+
+## 2. 快速启动
+
+### 方式一：单进程生产模式（推荐日常使用）
+
+```bash
+# 1. 首次构建前端静态产物（需 Node.js + pnpm）
+pnpm --dir web install
+pnpm --dir web build
+
+# 2. 单命令启动 Cairn Web 工作台（默认监听 127.0.0.1:8787 并自动打开浏览器）
+uv run cairn web
+```
+
+常用参数：
+
+```bash
+uv run cairn web --port 8787 --no-open
+uv run cairn web --host 127.0.0.1 --port 9000
+```
+
+### 方式二：前后端热更新开发模式
+
+在两个终端中分别运行：
+
+```bash
+# 终端 1：启动 FastAPI 后端 API
+uv run cairn web --port 8787 --no-open
+
+# 终端 2：启动 Vite 前端热更新（自动代理 /api 到 127.0.0.1:8787）
+pnpm --dir web dev
+```
+
+访问 `http://localhost:5173`，后端 OpenAPI 交互文档位于 `http://127.0.0.1:8787/api/docs`。
+
+---
+
+## 3. 五大核心工作区（与 CLI 能力全面共通）
+
+> **零终端闭环体验**：任意需要联网拉取或启动监控的操作若检测到尚未认证，后端返回结构化 `AUTH_REQUIRED`，前端会自动弹出 **Longbridge 一键连接弹窗**（自动完成 OAuth 客户端注册、写 `.env` 热生效并打开浏览器授权，或直接填写 Token 凭证），全程无需回终端敲命令或重启服务。
+
+1. **回测工作台（Backtest Workbench）**
+   - **缓存优先 + 缺失自动拉取**：本地有缓存时直接走 DuckDB 零 API 消耗；本地无缓存且开启「缓存缺失时自动拉取」（默认开启）时，后端自动通过 Longbridge HTTP 通道（`HistorySyncer`，严格受配额账本与 55/30s 限流保护，不抢占实盘 WS）拉取落盘并无缝完成回测。
+   - 支持动态前复权 / 原始不复权切换、日期窗口裁剪与滑点/初始资金配置。
+   - 策略参数表单根据 `STRATEGY_REGISTRY` 的 `PARAM_SPECS` 自动生成。
+   - **联动体验**：K 线主图自动叠加 Python 策略实际计算出的指标线与买卖点箭头；点击底部「完整回合」或「成交流水」的任意一行，K 线图会**平滑定位到该笔成交对应的 K 线**。
+   - 支持**多标的横向对比**（一键对同一周期的全部观察标的运行同套策略并按夏普排行）。
+2. **参数网格寻优（Grid Optimizer）**
+   - 支持一维（柱状图）或二维（ECharts 热力图）参数扫描，内置安全上限（单次最多 200 组）并自动跳过非法组合（如 `fast_period >= slow_period`、`oversold >= overbought`）。
+   - 支持按夏普比率、总收益率、索提诺、卡玛、盈亏比、胜率或最小最大回撤排序。
+   - **点击热力图任意格子或排行榜行**，可一键载入该参数组合并跳转回测工作台展开完整 K 线复盘。
+3. **缓存与配额（Cache & Quota）**
+   - 内置「在线增量同步」工具条，可直接在网页一键回补全部 `universe.yaml` 或指定标的的历史 K 线。
+   - 展示 `sync_coverage` 本地确定性缓存水位线、Parquet Zstd 磁盘占用、以及本月免费独立标的配额账本（`used / 380`，官方上限 400）。
+   - 内置交互式历史 K 线浏览器，支持实时切换前复权/不复权查看分红除权前后价格曲线。
+4. **实时监控看板（Live Monitor）**
+   - 支持**网页一键启动 / 停止 `QuoteHub` 实时监控**（安全锁定 `SIGNAL_ONLY`）与**飞书 WS 机器人**，内置 `data/.monitor.lock` 跨进程单 WebSocket 防冲突锁（如终端已跑 `cairn monitor`，自动切换为只读实时观测）。
+   - 通过 SSE（`/api/monitor/stream`，默认 3 秒间隔）持续推送最新快照、三地观察池最新价与**实时确认 K 线 / 系统事件流**。
+   - 支持一键发送测试通知，实时查看 `signals_log` 信号审计流与 `orders_log` 风控流水，点击任意历史信号可一键跳转 K 线复盘。
+5. **连接与体检（System & Doctor）**
+   - 管理 Longbridge 连接状态（OAuth 2.0 一键注册授权 / Token 凭证切换 / `cn|hk|global` 节点热切换）。
+   - 一键运行全链路 **Doctor 系统体检**（Member ID、Quote Level、账户资产、已激活 OpenAPI 行情权限包、港/美/A 三地实时探针）。
+   - 内置推送通道联调（`notify-test`）与外部已查标的月度配额补登（`quota seed`）。
+
+---
+
+## 4. API 接口概览
+
+| 方法与路径 | 说明 |
+| :--- | :--- |
+| `GET /api/health` | 健康检查、执行模式、认证就绪状态与 A 股只读护栏 |
+| `GET /api/overview` | 顶部全局摘要（认证状态、监控运行态、缓存、配额、策略、信号） |
+| `GET /api/auth/status` | Longbridge 认证状态与 OAuth 授权流状态机（绝不回传明文密钥） |
+| `POST /api/auth/oauth/start` | 自动注册 OAuth Client（若缺失）并启动浏览器授权流，返回 `auth_url` |
+| `POST /api/auth/oauth/cancel` | 取消进行中的 OAuth 授权流程 |
+| `POST /api/auth/token` | 保存 API Token 模式凭证至 `.env` 并热生效 |
+| `POST /api/auth/prefs` | 热更新接入节点（`auto|cn|hk|global`）与夜盘开关 |
+| `POST /api/auth/doctor` | 运行全链路系统体检（等价于 `cairn doctor`） |
+| `GET /api/cache` | 本地 Parquet 缓存水位线、静态元数据与观察池标的列表 |
+| `POST /api/sync` | 缓存优先增量同步指定标的或观察池行情（HTTP 通道） |
+| `GET /api/quota` / `POST /api/quota/seed` | 查询或手动补登当月独立标的配额账本 |
+| `GET /api/bars` | 按标的/周期/时段/复权口径查询本地历史 K 线 |
+| `GET /api/strategies` | 已注册策略模板（含参数 Schema）与 `strategies.yaml` 实例 |
+| `POST /api/backtest/run` | 单标的完整回测（支持 `auto_sync=true` 缺失自动拉取） |
+| `POST /api/backtest/batch` | 多标的同策略横向回测对比（支持 `auto_sync=true`） |
+| `POST /api/backtest/grid` | 1D/2D 参数网格寻优与热力图数据（支持 `auto_sync=true`） |
+| `GET /api/monitor/snapshot` / `GET /api/monitor/stream` | 实时监控看板快照与 SSE 推送流（含运行态与实时日志流） |
+| `POST /api/monitor/start` / `POST /api/monitor/stop` | 启停 `QuoteHub` 单长连接监控（Web 强制锁定 `SIGNAL_ONLY`） |
+| `POST /api/monitor/bot/start` / `POST /api/monitor/bot/stop` | 独立启停飞书 WebSocket 长连接机器人 |
+| `POST /api/monitor/notify-test` | 发送测试信号验证全推送通道并返回回执 |
+
+> **安全边界**：所有 Web API 默认仅监听 `127.0.0.1`，且**绝不返回**任何 Token、App Secret、Member ID 或 Webhook 密钥，也不暴露直接下单接口。

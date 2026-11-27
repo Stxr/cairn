@@ -1,0 +1,102 @@
+"""Pydantic request and response schemas for the Cairn Web API."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from pydantic import BaseModel, Field
+
+from cairn.core.models import AdjustMode, Period, TradeSessionFilter
+
+
+class BacktestRunRequest(BaseModel):
+    symbol: str = Field(..., min_length=3, description="如 700.HK / AAPL.US / 600519.SH")
+    period: Period = Period.MIN_1
+    strategy_type: str = "ema_cross"
+    params: dict[str, Any] = Field(default_factory=dict)
+    start: str | None = Field(default=None, description="ISO 日期 YYYY-MM-DD")
+    end: str | None = Field(default=None, description="ISO 日期 YYYY-MM-DD")
+    days: int | None = Field(default=None, ge=1, le=3650, description="未传 start 时向前回溯天数；留空表示使用全部本地缓存")
+    capital: float = Field(default=100_000.0, gt=0)
+    slippage_bps: float = Field(default=2.0, ge=0.0, le=500.0)
+    adjust: AdjustMode = AdjustMode.FORWARD
+    session: TradeSessionFilter = TradeSessionFilter.INTRADAY
+    include_bars: bool = True
+    include_indicators: bool = True
+    auto_sync: bool = Field(default=True, description="本地缓存缺失时自动通过 Longbridge HTTP 增量拉取")
+
+
+class BacktestBatchRequest(BaseModel):
+    symbols: list[str] = Field(..., min_length=1, max_length=30)
+    period: Period = Period.MIN_1
+    strategy_type: str = "ema_cross"
+    params: dict[str, Any] = Field(default_factory=dict)
+    start: str | None = None
+    end: str | None = None
+    days: int | None = Field(default=None, ge=1, le=3650)
+    capital: float = Field(default=100_000.0, gt=0)
+    slippage_bps: float = Field(default=2.0, ge=0.0, le=500.0)
+    adjust: AdjustMode = AdjustMode.FORWARD
+    session: TradeSessionFilter = TradeSessionFilter.INTRADAY
+    auto_sync: bool = True
+
+
+class GridSearchRequest(BaseModel):
+    symbol: str = Field(..., min_length=3)
+    period: Period = Period.MIN_1
+    strategy_type: str = "ema_cross"
+    base_params: dict[str, Any] = Field(default_factory=dict)
+    x_param: str
+    x_values: list[int | float] = Field(..., min_length=1, max_length=50)
+    y_param: str | None = None
+    y_values: list[int | float] | None = None
+    metric: str = "sharpe_ratio"
+    start: str | None = None
+    end: str | None = None
+    days: int | None = Field(default=None, ge=1, le=3650)
+    capital: float = Field(default=100_000.0, gt=0)
+    slippage_bps: float = Field(default=2.0, ge=0.0, le=500.0)
+    adjust: AdjustMode = AdjustMode.FORWARD
+    session: TradeSessionFilter = TradeSessionFilter.INTRADAY
+    auto_sync: bool = True
+
+
+class SyncRequest(BaseModel):
+    symbols: list[str] | None = Field(default=None, description="留空则同步 config/universe.yaml 全部观察标的")
+    period: Period = Period.MIN_1
+    days: int = Field(default=15, ge=1, le=3650)
+    start: str | None = None
+    end: str | None = None
+    session: TradeSessionFilter = TradeSessionFilter.INTRADAY
+    force_refresh: bool = False
+
+
+class OAuthStartRequest(BaseModel):
+    region: str = Field(default="global", description="注册/接入节点: global | cn | hk")
+    client_name: str = Field(default="Cairn Quant", min_length=1, max_length=64)
+    force_reauth: bool = False
+
+
+class TokenConfigRequest(BaseModel):
+    app_key: str = Field(..., min_length=1)
+    app_secret: str = Field(..., min_length=1)
+    access_token: str = Field(..., min_length=1)
+    region: str = ""
+    enable_overnight: bool = True
+
+
+class ConnectionPrefsRequest(BaseModel):
+    region: str | None = None
+    enable_overnight: bool | None = None
+
+
+class QuotaSeedRequest(BaseModel):
+    symbols: list[str] = Field(..., min_length=1, max_length=100)
+
+
+class MonitorStartRequest(BaseModel):
+    start_feishu_ws: bool = True
+
+
+class NotifyTestRequest(BaseModel):
+    symbol: str = Field(default="600519.SH", min_length=3)

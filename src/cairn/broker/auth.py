@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import webbrowser
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -23,6 +24,7 @@ from longbridge.openapi import (
 )
 
 from cairn.core.config import CairnSettings
+from cairn.core.errors import AuthRequiredError
 from cairn.core.models import Bar, ExecutionMode, Market, Period, TradeSessionFilter
 from cairn.data.storage import normalize_volume
 
@@ -110,25 +112,51 @@ async def register_oauth_client(
     return client_id
 
 
-def persist_env_var(env_path: Path, key: str, value: str) -> None:
-    """Safely insert or update a single KEY=VALUE line in a .env file."""
+def persist_env_vars(env_path: Path, updates: dict[str, str]) -> None:
+    """Safely insert or update multiple KEY=VALUE lines in a .env file atomically."""
     lines: list[str] = []
     if env_path.exists():
         lines = env_path.read_text(encoding="utf-8").splitlines()
 
-    prefix = f"{key}="
-    replaced = False
+    remaining = dict(updates)
     new_lines: list[str] = []
     for line in lines:
-        if line.startswith(prefix):
-            new_lines.append(f"{key}={value}")
-            replaced = True
+        matched_key: str | None = None
+        for key in list(remaining):
+            if line.startswith(f"{key}="):
+                matched_key = key
+                break
+        if matched_key is not None:
+            new_lines.append(f"{matched_key}={remaining.pop(matched_key)}")
         else:
             new_lines.append(line)
-    if not replaced:
+
+    for key, value in remaining.items():
         new_lines.append(f"{key}={value}")
 
-    env_path.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+    env_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = env_path.with_name(f".{env_path.name}.tmp")
+    tmp_path.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+    os.replace(tmp_path, env_path)
+
+
+def persist_env_var(env_path: Path, key: str, value: str) -> None:
+    """Safely insert or update a single KEY=VALUE line in a .env file."""
+    persist_env_vars(env_path, {key: value})
+
+
+def oauth_token_cache_path(client_id: str) -> Path:
+    """Return Longbridge SDK 5.5.0 local OAuth token cache file path for a client_id."""
+    return Path.home() / ".longbridge" / "openapi" / "tokens" / client_id.strip()
+
+
+def has_cached_oauth_token(client_id: str) -> bool:
+    """Return True if a local cached OAuth token exists for `client_id`."""
+    cid = client_id.strip()
+    if not cid:
+        return False
+    p = oauth_token_cache_path(cid)
+    return p.is_file() and p.stat().st_size > 0
 
 
 def validate_execution_auth_safety(settings: CairnSettings, mode: ExecutionMode) -> None:
@@ -163,11 +191,15 @@ async def build_sdk_config_and_http(
     push_confirmed: bool = True,
     enable_print_packages: bool = False,
     execution_mode: ExecutionMode | None = None,
+    allow_interactive_oauth: bool = True,
+    on_auth_url: Callable[[str], None] | None = None,
 ) -> tuple[Config, HttpClient]:
     """Build Longbridge SDK Config and raw HttpClient using OAuth or API-Key mode.
 
     When `use_http_pull=True`, pull commands (sync/doctor) use `QuoteTransport.Http`
     so they never open or disrupt a running `cairn monitor` WebSocket connection.
+    When `allow_interactive_oauth=False`, raises `AuthRequiredError` instead of
+    blocking for an interactive browser OAuth flow.
     """
     mode = execution_mode or settings.cairn_execution_mode
     validate_execution_auth_safety(settings, mode)
@@ -183,9 +215,9 @@ async def build_sdk_config_and_http(
             and settings.longbridge_app_secret
             and settings.longbridge_access_token
         ):
-            raise RuntimeError(
-                "CAIRN_AUTH_MODE=token 需要完整填写 LONGBRIDGE_APP_KEY / "
-                "LONGBRIDGE_APP_SECRET / LONGBRIDGE_ACCESS_TOKEN。"
+            raise AuthRequiredError(
+                "Token 认证模式缺少 App Key / App Secret / Access Token，请先完成 Longbridge 凭证配置。",
+                reason="missing_token_credentials",
             )
         cfg = Config.from_apikey(
             app_key=settings.longbridge_app_key,
@@ -208,18 +240,26 @@ async def build_sdk_config_and_http(
     # Default: OAuth 2.0
     client_id = settings.cairn_oauth_client_id.strip()
     if not client_id:
-        raise RuntimeError(
-            "未配置 CAIRN_OAUTH_CLIENT_ID。请先运行 `uv run cairn auth register` 注册客户端并自动写入 .env。"
+        raise AuthRequiredError(
+            "尚未注册 Longbridge OAuth 客户端，请先完成一键授权连接。",
+            reason="missing_oauth_client_id",
         )
 
-    def _on_auth_url(url: str) -> None:
+    if not allow_interactive_oauth and not has_cached_oauth_token(client_id):
+        raise AuthRequiredError(
+            "Longbridge OAuth 尚未完成浏览器授权或令牌已失效，请点击授权连接。",
+            reason="oauth_authorization_required",
+        )
+
+    def _default_on_auth_url(url: str) -> None:
         print(f"\n[Cairn OAuth] 请在浏览器打开以下链接完成授权：\n  {url}\n")
         try:
             webbrowser.open(url)
         except Exception:
             pass
 
-    oauth = await OAuthBuilder(client_id).build_async(_on_auth_url)
+    cb = on_auth_url or _default_on_auth_url
+    oauth = await OAuthBuilder(client_id).build_async(cb)
     cfg = Config.from_oauth(
         oauth,
         language=Language.ZH_CN,
@@ -234,9 +274,13 @@ async def build_sdk_config_and_http(
 
 __all__ = [
     "AdjustType",
+    "AuthRequiredError",
     "build_sdk_config_and_http",
     "from_lb_candlestick",
+    "has_cached_oauth_token",
+    "oauth_token_cache_path",
     "persist_env_var",
+    "persist_env_vars",
     "register_oauth_client",
     "to_lb_period",
     "to_lb_session",

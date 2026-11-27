@@ -1,0 +1,524 @@
+import { useEffect, useMemo, useState } from "react";
+import { AlertTriangle, ArrowUpRight, CloudDownload, Flame, Grid3X3, Loader2, Sparkles } from "lucide-react";
+import { GridHeatmapChart } from "../components/charts/GridHeatmapChart";
+import { api, formatSignedPct } from "../lib/api";
+import type {
+  AdjustMode,
+  CacheItem,
+  GridCell,
+  GridSearchResponse,
+  Period,
+  StrategyMeta,
+  SyncInfo,
+  TradeSessionFilter,
+  UniverseSymbolItem,
+  WorkbenchPreset,
+} from "../types/api";
+
+interface GridOptimizerProps {
+  cacheItems: CacheItem[];
+  universeSymbols: UniverseSymbolItem[];
+  strategies: StrategyMeta[];
+  onLoadPreset: (preset: WorkbenchPreset) => void;
+  onDataChanged?: () => void;
+}
+
+const OBJECTIVE_LABELS: Record<string, string> = {
+  sharpe_ratio: "夏普比率 (Sharpe)",
+  total_return_pct: "总收益率 (%)",
+  sortino_ratio: "索提诺比率 (Sortino)",
+  calmar_ratio: "卡玛比率 (Calmar)",
+  profit_factor: "盈亏比 (Profit Factor)",
+  win_rate_pct: "胜率 (%)",
+  max_drawdown_pct: "最小最大回撤 (%)",
+};
+
+function parseNumberList(raw: string): number[] {
+  return raw
+    .split(/[,\s]+/)
+    .map((s) => Number(s.trim()))
+    .filter((n) => Number.isFinite(n));
+}
+
+function defaultAxisValues(strategyType: string, paramName: string): string {
+  const presets: Record<string, Record<string, string>> = {
+    ema_cross: {
+      fast_period: "5, 7, 9, 12, 15, 18",
+      slow_period: "15, 21, 26, 34, 45, 60",
+      min_vol_ratio: "0, 0.8, 1.0, 1.2, 1.5",
+      vol_ma_period: "10, 15, 20, 30",
+    },
+    rsi_reversion: {
+      oversold: "20, 25, 30, 35, 40",
+      overbought: "60, 65, 70, 75, 80",
+      rsi_period: "7, 10, 14, 21",
+      bb_std: "1.5, 1.8, 2.0, 2.2, 2.5",
+      bb_period: "15, 20, 25, 30",
+    },
+    orb_breakout: {
+      opening_minutes: "5, 10, 15, 20, 30, 45",
+      vol_multiplier: "0.8, 1.0, 1.2, 1.5, 2.0",
+    },
+  };
+  return presets[strategyType]?.[paramName] ?? "10, 15, 20, 25";
+}
+
+export function GridOptimizer({
+  cacheItems,
+  universeSymbols,
+  strategies,
+  onLoadPreset,
+  onDataChanged,
+}: GridOptimizerProps) {
+  const [symbol, setSymbol] = useState<string>(() => cacheItems[0]?.symbol ?? universeSymbols[0]?.symbol ?? "700.HK");
+  const [period, setPeriod] = useState<Period>(() => cacheItems[0]?.period ?? "1m");
+  const [adjust, setAdjust] = useState<AdjustMode>("forward");
+  const [session] = useState<TradeSessionFilter>("intraday");
+  const [daysPreset, setDaysPreset] = useState<string>("all");
+  const [strategyType, setStrategyType] = useState<string>("ema_cross");
+  const [metric, setMetric] = useState<string>("sharpe_ratio");
+  const [capital, setCapital] = useState<number>(100000);
+  const [slippageBps, setSlippageBps] = useState<number>(2);
+  const [autoSync, setAutoSync] = useState<boolean>(true);
+
+  const activeStrategy = useMemo(
+    () => strategies.find((s) => s.type === strategyType) ?? strategies[0],
+    [strategies, strategyType]
+  );
+
+  const [xParam, setXParam] = useState<string>("fast_period");
+  const [yParam, setYParam] = useState<string>("slow_period");
+  const [xValuesRaw, setXValuesRaw] = useState<string>("5, 7, 9, 12, 15, 18");
+  const [yValuesRaw, setYValuesRaw] = useState<string>("15, 21, 26, 34, 45, 60");
+  const [baseParams, setBaseParams] = useState<Record<string, number>>({});
+
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [syncNotice, setSyncNotice] = useState<SyncInfo | null>(null);
+  const [result, setResult] = useState<GridSearchResponse | null>(null);
+
+  const handleRunGrid = async () => {
+    if (!symbol || !xParam || xVals.length === 0) return;
+    setLoading(true);
+    setError(null);
+    setSyncNotice(null);
+    try {
+      const daysVal = daysPreset === "all" ? null : Number(daysPreset);
+      const res = await api.runGridSearch({
+        symbol,
+        period,
+        strategy_type: strategyType,
+        base_params: baseParams,
+        x_param: xParam,
+        x_values: xVals,
+        y_param: yParam || null,
+        y_values: yParam ? yVals : null,
+        metric,
+        days: daysVal,
+        capital,
+        slippage_bps: slippageBps,
+        adjust,
+        session,
+        auto_sync: autoSync,
+      });
+      setResult(res);
+      if (res.sync_info?.synced) {
+        setSyncNotice(res.sync_info);
+        onDataChanged?.();
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const xVals = useMemo(() => parseNumberList(xValuesRaw), [xValuesRaw]);
+  const yVals = useMemo(() => (yParam ? parseNumberList(yValuesRaw) : []), [yParam, yValuesRaw]);
+  const totalCombos = xVals.length * (yParam && yVals.length > 0 ? yVals.length : 1);
+
+  useEffect(() => {
+    if (!activeStrategy) return;
+    const p0 = activeStrategy.params[0]?.name ?? "";
+    const p1 = activeStrategy.params[1]?.name ?? "";
+    setXParam(p0);
+    setYParam(p1);
+    setXValuesRaw(defaultAxisValues(activeStrategy.type, p0));
+    setYValuesRaw(p1 ? defaultAxisValues(activeStrategy.type, p1) : "");
+    const defs: Record<string, number> = {};
+    for (const spec of activeStrategy.params) defs[spec.name] = spec.default;
+    setBaseParams(defs);
+  }, [activeStrategy?.type]);
+
+  const jumpToWorkbench = (cell: GridCell) => {
+    onLoadPreset({
+      symbol: result?.symbol ?? symbol,
+      period: (result?.period ?? period) as Period,
+      strategyType: result?.strategy_type ?? strategyType,
+      params: cell.params,
+    });
+  };
+
+  return (
+    <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
+      {/* Left Grid Builder Panel */}
+      <aside className="xl:col-span-4 rounded-xl border border-slate-800/80 bg-[#0d1424]/95 p-4 space-y-4">
+        <div className="flex items-center justify-between border-b border-slate-800/80 pb-3">
+          <div className="flex items-center gap-2">
+            <span className="inline-flex h-6 w-6 items-center justify-center rounded-md bg-amber-500/15 text-amber-300">
+              <Grid3X3 className="w-3.5 h-3.5" />
+            </span>
+            <h2 className="text-sm font-semibold text-slate-100">参数网格寻优配置</h2>
+          </div>
+          <span
+            className={`text-[11px] font-mono-num px-2 py-0.5 rounded-full border ${
+              totalCombos > 200
+                ? "bg-rose-500/15 text-rose-300 border-rose-500/30"
+                : "bg-slate-800 text-cyan-300 border-slate-700"
+            }`}
+          >
+            {totalCombos} / 200 组合
+          </span>
+        </div>
+
+        <div className="space-y-3">
+          <div>
+            <label className="block text-[11px] text-slate-400 mb-1">标的与周期（支持直接输入或点选）</label>
+            <div className="grid grid-cols-3 gap-2">
+              <input
+                list="cairn-grid-symbols"
+                value={symbol}
+                onChange={(e) => setSymbol(e.target.value.toUpperCase())}
+                placeholder="如 700.HK"
+                className="col-span-2 rounded-lg border border-slate-700/80 bg-slate-900/90 px-3 py-2 text-xs text-slate-100 font-mono-num"
+              />
+              <select
+                value={period}
+                onChange={(e) => setPeriod(e.target.value as Period)}
+                className="rounded-lg border border-slate-700/80 bg-slate-900/90 px-2 py-2 text-xs text-slate-100 font-mono-num"
+              >
+                {(["1m", "5m", "15m", "30m", "1h", "day"] as Period[]).map((p) => (
+                  <option key={p} value={p}>
+                    {p}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <datalist id="cairn-grid-symbols">
+              {Array.from(
+                new Set([
+                  ...cacheItems.map((c) => c.symbol),
+                  ...universeSymbols.map((u) => u.symbol),
+                ])
+              ).map((sym) => (
+                <option key={sym} value={sym} />
+              ))}
+            </datalist>
+          </div>
+
+          <div className="grid grid-cols-2 gap-2">
+            <div>
+              <label className="block text-[11px] text-slate-400 mb-1">策略模板</label>
+              <select
+                value={strategyType}
+                onChange={(e) => setStrategyType(e.target.value)}
+                className="w-full rounded-lg border border-slate-700/80 bg-slate-900/90 px-2.5 py-1.5 text-xs text-slate-100"
+              >
+                {strategies.map((s) => (
+                  <option key={s.type} value={s.type}>
+                    {s.display_name}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="block text-[11px] text-slate-400 mb-1">优化目标</label>
+              <select
+                value={metric}
+                onChange={(e) => setMetric(e.target.value)}
+                className="w-full rounded-lg border border-slate-700/80 bg-slate-900/90 px-2.5 py-1.5 text-xs text-slate-100"
+              >
+                {Object.entries(OBJECTIVE_LABELS).map(([k, label]) => (
+                  <option key={k} value={k}>
+                    {label}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 gap-2">
+            <div>
+              <label className="block text-[11px] text-slate-400 mb-1">时间窗口</label>
+              <select
+                value={daysPreset}
+                onChange={(e) => setDaysPreset(e.target.value)}
+                className="w-full rounded-lg border border-slate-700/80 bg-slate-900/90 px-2.5 py-1.5 text-xs text-slate-100"
+              >
+                <option value="all">全部本地缓存</option>
+                <option value="7">近 7 天</option>
+                <option value="15">近 15 天</option>
+                <option value="30">近 30 天</option>
+              </select>
+            </div>
+            <div>
+              <label className="block text-[11px] text-slate-400 mb-1">复权方式</label>
+              <select
+                value={adjust}
+                onChange={(e) => setAdjust(e.target.value as AdjustMode)}
+                className="w-full rounded-lg border border-slate-700/80 bg-slate-900/90 px-2.5 py-1.5 text-xs text-slate-100"
+              >
+                <option value="forward">动态前复权</option>
+                <option value="none">原始不复权</option>
+              </select>
+            </div>
+          </div>
+
+          {/* X Axis */}
+          {activeStrategy && (
+            <div className="rounded-lg border border-slate-800 bg-slate-900/50 p-3 space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-semibold text-cyan-300">X 轴扫描参数</span>
+                <span className="text-[11px] text-slate-500 font-mono-num">{xVals.length} 个候选值</span>
+              </div>
+              <select
+                value={xParam}
+                onChange={(e) => {
+                  setXParam(e.target.value);
+                  setXValuesRaw(defaultAxisValues(activeStrategy.type, e.target.value));
+                }}
+                className="w-full rounded-md border border-slate-700/80 bg-slate-950/80 px-2.5 py-1.5 text-xs text-slate-100"
+              >
+                {activeStrategy.params.map((spec) => (
+                  <option key={spec.name} value={spec.name}>
+                    {spec.label} ({spec.name})
+                  </option>
+                ))}
+              </select>
+              <input
+                value={xValuesRaw}
+                onChange={(e) => setXValuesRaw(e.target.value)}
+                placeholder="逗号分隔，例如 5, 7, 9, 12, 15"
+                className="w-full rounded-md border border-slate-700/80 bg-slate-950/80 px-2.5 py-1.5 text-xs text-slate-100 font-mono-num"
+              />
+            </div>
+          )}
+
+          {/* Y Axis */}
+          {activeStrategy && (
+            <div className="rounded-lg border border-slate-800 bg-slate-900/50 p-3 space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-semibold text-amber-300">Y 轴扫描参数（可选 2D 热力图）</span>
+                <span className="text-[11px] text-slate-500 font-mono-num">{yParam ? `${yVals.length} 个` : "关闭"}</span>
+              </div>
+              <select
+                value={yParam}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setYParam(val);
+                  if (val) setYValuesRaw(defaultAxisValues(activeStrategy.type, val));
+                }}
+                className="w-full rounded-md border border-slate-700/80 bg-slate-950/80 px-2.5 py-1.5 text-xs text-slate-100"
+              >
+                <option value="">（无 — 仅一维扫描）</option>
+                {activeStrategy.params
+                  .filter((p) => p.name !== xParam)
+                  .map((spec) => (
+                    <option key={spec.name} value={spec.name}>
+                      {spec.label} ({spec.name})
+                    </option>
+                  ))}
+              </select>
+              {yParam && (
+                <input
+                  value={yValuesRaw}
+                  onChange={(e) => setYValuesRaw(e.target.value)}
+                  placeholder="逗号分隔，例如 15, 21, 26, 34, 45"
+                  className="w-full rounded-md border border-slate-700/80 bg-slate-950/80 px-2.5 py-1.5 text-xs text-slate-100 font-mono-num"
+                />
+              )}
+            </div>
+          )}
+
+          <div className="grid grid-cols-2 gap-2">
+            <div>
+              <label className="block text-[11px] text-slate-400 mb-1">初始资金</label>
+              <input
+                type="number"
+                value={capital}
+                onChange={(e) => setCapital(Math.max(1000, Number(e.target.value) || 100000))}
+                className="w-full rounded-lg border border-slate-700/80 bg-slate-900/90 px-2.5 py-1.5 text-xs text-slate-100 font-mono-num"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] text-slate-400 mb-1">双边滑点 (bps)</label>
+              <input
+                type="number"
+                step={0.5}
+                value={slippageBps}
+                onChange={(e) => setSlippageBps(Math.max(0, Number(e.target.value) || 0))}
+                className="w-full rounded-lg border border-slate-700/80 bg-slate-900/90 px-2.5 py-1.5 text-xs text-slate-100 font-mono-num"
+              />
+            </div>
+          </div>
+
+          <label className="flex items-center justify-between gap-2 rounded-lg border border-slate-800/80 bg-slate-900/50 px-3 py-2 cursor-pointer select-none">
+            <span className="text-[11px] font-medium text-slate-200">缓存缺失时自动通过 HTTP 拉取</span>
+            <input
+              type="checkbox"
+              checked={autoSync}
+              onChange={(e) => setAutoSync(e.target.checked)}
+              className="h-4 w-4 accent-cyan-400 rounded cursor-pointer"
+            />
+          </label>
+
+          <button
+            type="button"
+            disabled={loading || totalCombos === 0 || totalCombos > 200}
+            onClick={() => void handleRunGrid()}
+            className="w-full inline-flex items-center justify-center gap-2 rounded-lg bg-gradient-to-r from-amber-400 to-cyan-400 px-4 py-2.5 text-xs font-semibold text-slate-950 shadow-lg shadow-amber-500/15 hover:brightness-110 disabled:opacity-50 transition cursor-pointer"
+          >
+            {loading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Flame className="w-3.5 h-3.5" />}
+            {loading ? "同步 / 网格计算中..." : "启动参数网格寻优"}
+          </button>
+        </div>
+      </aside>
+
+      {/* Right Visualization & Ranking Area */}
+      <div className="xl:col-span-8 space-y-5 min-w-0">
+        {syncNotice && (
+          <div className="flex items-start gap-2.5 rounded-xl border border-emerald-500/35 bg-emerald-500/10 px-4 py-3 text-xs text-emerald-200">
+            <CloudDownload className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+            <span>
+              已自动同步 <strong className="font-mono-num">{syncNotice.fetched_bars.toLocaleString()}</strong> 根 K 线并完成网格寻优。
+            </span>
+          </div>
+        )}
+
+        {error && (
+          <div className="flex items-start gap-2.5 rounded-xl border border-rose-500/35 bg-rose-500/10 px-4 py-3 text-xs text-rose-200">
+            <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+            <span>{error}</span>
+          </div>
+        )}
+
+        {result ? (
+          <>
+            {/* Best Parameter Highlight Card */}
+            {result.best && (
+              <div className="rounded-xl border border-cyan-500/30 bg-gradient-to-r from-cyan-500/10 via-[#0d1424] to-emerald-500/10 p-4 flex flex-wrap items-center justify-between gap-4">
+                <div className="space-y-1">
+                  <div className="inline-flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-cyan-300">
+                    <Sparkles className="w-3.5 h-3.5" />
+                    最优参数组合（按 {OBJECTIVE_LABELS[result.metric] ?? result.metric}）
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                    {Object.entries(result.best.params).map(([k, v]) => (
+                      <span
+                        key={k}
+                        className="px-2 py-0.5 rounded-md bg-slate-900/90 border border-slate-700/80 text-xs font-mono-num text-slate-100"
+                      >
+                        {k}=<strong className="text-cyan-300">{v}</strong>
+                      </span>
+                    ))}
+                  </div>
+                  <div className="text-xs text-slate-400 font-mono-num pt-1">
+                    收益{" "}
+                    <strong className={result.best.total_return_pct >= 0 ? "text-emerald-400" : "text-rose-400"}>
+                      {formatSignedPct(result.best.total_return_pct)}
+                    </strong>{" "}
+                    · 夏普 <strong className="text-cyan-300">{result.best.sharpe_ratio.toFixed(2)}</strong> · 最大回撤{" "}
+                    <strong className="text-rose-400">-{result.best.max_drawdown_pct.toFixed(2)}%</strong> · 胜率{" "}
+                    <strong className="text-slate-200">{result.best.win_rate_pct.toFixed(1)}%</strong> (
+                    {result.best.closed_round_trips} 笔)
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => result.best && jumpToWorkbench(result.best)}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-cyan-500/20 border border-cyan-400/40 px-3.5 py-2 text-xs font-semibold text-cyan-200 hover:bg-cyan-500/30 transition cursor-pointer"
+                >
+                  载入回测工作台复盘
+                  <ArrowUpRight className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
+
+            {/* Heatmap / 1D Bar */}
+            <GridHeatmapChart
+              result={result}
+              metricLabel={OBJECTIVE_LABELS[result.metric] ?? result.metric}
+              onSelectCell={jumpToWorkbench}
+              height={390}
+            />
+
+            {/* Ranked Table */}
+            <div className="rounded-xl border border-slate-800/80 bg-[#0d1424] overflow-hidden">
+              <div className="flex items-center justify-between px-4 py-3 border-b border-slate-800/80 bg-slate-900/40">
+                <h3 className="text-sm font-semibold text-slate-100">
+                  参数组合排行榜（共 {result.cells.length} 组有效，跳过 {result.skipped_combinations} 组无效）
+                </h3>
+                <span className="text-[11px] text-slate-500 font-mono-num">
+                  {result.symbol} · {result.period} · {result.bars_count.toLocaleString()} bars
+                </span>
+              </div>
+              <div className="overflow-x-auto max-h-[380px]">
+                <table className="w-full text-left text-xs">
+                  <thead className="sticky top-0 bg-slate-900/95 text-[11px] uppercase tracking-wider text-slate-400 border-b border-slate-800">
+                    <tr>
+                      <th className="px-4 py-2.5">排名</th>
+                      <th className="px-4 py-2.5">{result.x_param}</th>
+                      {result.y_param && <th className="px-4 py-2.5">{result.y_param}</th>}
+                      <th className="px-4 py-2.5 text-right">总收益</th>
+                      <th className="px-4 py-2.5 text-right">夏普</th>
+                      <th className="px-4 py-2.5 text-right">最大回撤</th>
+                      <th className="px-4 py-2.5 text-right">胜率</th>
+                      <th className="px-4 py-2.5 text-right">盈亏比</th>
+                      <th className="px-4 py-2.5 text-right">回合数</th>
+                      <th className="px-4 py-2.5 text-right">操作</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-800/60 font-mono-num">
+                    {result.cells.slice(0, 60).map((cell, idx) => (
+                      <tr key={idx} className="hover:bg-slate-800/45 transition">
+                        <td className="px-4 py-2.5 text-slate-500">#{idx + 1}</td>
+                        <td className="px-4 py-2.5 text-cyan-300 font-semibold">{cell.x_value}</td>
+                        {result.y_param && <td className="px-4 py-2.5 text-amber-300 font-semibold">{cell.y_value}</td>}
+                        <td className={`px-4 py-2.5 text-right font-semibold ${cell.total_return_pct >= 0 ? "text-emerald-400" : "text-rose-400"}`}>
+                          {formatSignedPct(cell.total_return_pct)}
+                        </td>
+                        <td className="px-4 py-2.5 text-right text-slate-100">{cell.sharpe_ratio.toFixed(2)}</td>
+                        <td className="px-4 py-2.5 text-right text-rose-400">-{cell.max_drawdown_pct.toFixed(2)}%</td>
+                        <td className="px-4 py-2.5 text-right text-slate-300">{cell.win_rate_pct.toFixed(1)}%</td>
+                        <td className="px-4 py-2.5 text-right text-slate-300">{cell.profit_factor.toFixed(2)}</td>
+                        <td className="px-4 py-2.5 text-right text-slate-400">{cell.closed_round_trips}</td>
+                        <td className="px-4 py-2.5 text-right font-sans">
+                          <button
+                            type="button"
+                            onClick={() => jumpToWorkbench(cell)}
+                            className="text-cyan-400 hover:text-cyan-300 font-medium cursor-pointer"
+                          >
+                            展开回测 →
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </>
+        ) : (
+          <div className="rounded-xl border border-dashed border-slate-800 bg-[#0d1424]/60 p-14 text-center space-y-2">
+            <p className="text-sm font-medium text-slate-200">
+              设置 X / Y 参数候选集合，点击「启动参数网格寻优」生成参数平原热力图
+            </p>
+            <p className="text-xs text-slate-500">
+              自动过滤无效参数组合（如快线 ≥ 慢线、超卖 ≥ 超买），避免过拟合孤岛，点击热力图格子一键跳转 K 线复盘。
+            </p>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

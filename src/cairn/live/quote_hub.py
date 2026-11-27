@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from datetime import datetime, timezone
+from typing import Any
 
 from longbridge.openapi import AdjustType, AsyncQuoteContext, Config, PushCandlestick
 from rich.console import Console
@@ -31,6 +33,7 @@ class QuoteHub:
         order_manager: OrderManager | None = None,
         warmup_bars: int = 200,
         console: Console | None = None,
+        on_event: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         self.sdk_config = sdk_config
         self.store = store
@@ -40,12 +43,28 @@ class QuoteHub:
         self.order_manager = order_manager
         self.warmup_bars = warmup_bars
         self.console = console or Console()
+        self._on_event = on_event
 
         self.ctx = StrategyContext(max_history=max(warmup_bars + 100, 400))
         self._quote_ctx: AsyncQuoteContext | None = None
         self._cn_delay_warned: set[str] = set()
         self._stop_event = asyncio.Event()
         self.bars_received: int = 0
+
+    def _emit_event(self, kind: str, message: str, **extra: Any) -> None:
+        if self._on_event is None:
+            return
+        try:
+            self._on_event(
+                {
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                    "kind": kind,
+                    "message": message,
+                    **extra,
+                }
+            )
+        except Exception:
+            pass
 
     def _collect_subscriptions(self) -> list[tuple[str, Period, TradeSessionFilter]]:
         pairs: dict[tuple[str, Period], TradeSessionFilter] = {}
@@ -115,10 +134,12 @@ class QuoteHub:
             lag_sec = (datetime.now(timezone.utc) - bar.timestamp).total_seconds()
             if lag_sec > 180:
                 self._cn_delay_warned.add(sym)
-                self.console.print(
-                    f"[bold yellow]⚠ A 股延迟告警：{sym} 推送延迟约 {lag_sec / 60:.1f} 分钟。"
-                    f"若你在国内网络，请在 .env 设置 LONGBRIDGE_REGION=cn 并将长桥域名加入代理直连规则。[/bold yellow]"
+                warn_msg = (
+                    f"A 股延迟告警：{sym} 推送延迟约 {lag_sec / 60:.1f} 分钟。"
+                    f"若在国内网络建议在连接设置中将节点切换为 cn。"
                 )
+                self.console.print(f"[bold yellow]⚠ {warn_msg}[/bold yellow]")
+                self._emit_event("warning", warn_msg, symbol=sym, lag_minutes=round(lag_sec / 60, 1))
 
         # Persist confirmed live bar into local deterministic Parquet cache
         sess = self.symbol_sessions.get(sym, TradeSessionFilter.INTRADAY)
@@ -131,6 +152,14 @@ class QuoteHub:
             f"O={bar.open:.3f} H={bar.high:.3f} L={bar.low:.3f} C=[bold]{bar.close:.3f}[/bold] "
             f"V={bar.volume:,}"
         )
+        self._emit_event(
+            "bar",
+            f"{sym} ({matched_period.value}) 收盘定型 C={bar.close:.3f} V={bar.volume:,}",
+            symbol=sym,
+            period=matched_period.value,
+            close=bar.close,
+            volume=bar.volume,
+        )
 
         # Evaluate matching strategies
         for strat, period, syms in self.strategies:
@@ -139,6 +168,13 @@ class QuoteHub:
             signals = strat.on_bar(bar, self.ctx)
             for sig in signals:
                 await self.dispatcher.dispatch(sig)
+                self._emit_event(
+                    "signal",
+                    f"{sig.side.value} {sig.symbol} @ {sig.price:.3f} ({sig.strategy}): {sig.reason}",
+                    symbol=sig.symbol,
+                    side=sig.side.value,
+                    strategy=sig.strategy,
+                )
                 if (
                     self.order_manager is not None
                     and self.order_manager.mode != ExecutionMode.SIGNAL_ONLY

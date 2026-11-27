@@ -7,19 +7,47 @@ import uuid
 from abc import ABC, abstractmethod
 from collections import deque
 from dataclasses import dataclass, field
-from typing import Any
+from datetime import datetime
+from typing import Any, ClassVar
 
 from cairn.core.models import Bar, Position, Signal, SignalSide
+
+
+@dataclass(frozen=True)
+class StrategyParamSpec:
+    """Declarative parameter metadata exposed to CLI, Web UI, and grid search."""
+
+    name: str
+    label: str
+    param_type: str  # "int" | "float"
+    default: int | float
+    min_value: float
+    max_value: float
+    step: float
+    description: str = ""
 
 
 class StrategyContext:
     """Shared context exposed identically in backtesting and live monitoring."""
 
-    def __init__(self, max_history: int = 500) -> None:
+    def __init__(self, max_history: int = 500, record_indicators: bool = False) -> None:
         self.max_history = max_history
+        self.record_indicators = record_indicators
         self._bars: dict[str, deque[Bar]] = {}
         self.positions: dict[str, Position] = {}
         self.state: dict[str, Any] = {}
+        self._indicator_series: dict[str, list[tuple[datetime, float]]] = {}
+
+    def record_indicator_snapshot(self, timestamp: datetime, values: dict[str, float | int]) -> None:
+        """Record per-bar indicator values when enabled (zero overhead in live / grid runs)."""
+        if not self.record_indicators:
+            return
+        for key, val in values.items():
+            if isinstance(val, (int, float)) and math.isfinite(val):
+                self._indicator_series.setdefault(key, []).append((timestamp, float(val)))
+
+    def get_indicator_series(self) -> dict[str, list[tuple[datetime, float]]]:
+        return self._indicator_series
 
     def push_bar(self, bar: Bar) -> None:
         sym = bar.symbol.upper()
@@ -114,6 +142,27 @@ def calc_bollinger(values: list[float], period: int = 20, num_std: float = 2.0) 
 class BaseStrategy(ABC):
     name: str
     params: dict[str, Any] = field(default_factory=dict)
+
+    DISPLAY_NAME: ClassVar[str] = ""
+    DESCRIPTION: ClassVar[str] = ""
+    PARAM_SPECS: ClassVar[list[StrategyParamSpec]] = []
+
+    @classmethod
+    def default_params(cls) -> dict[str, Any]:
+        return {spec.name: spec.default for spec in cls.PARAM_SPECS}
+
+    @classmethod
+    def validate_params(cls, params: dict[str, Any]) -> bool:
+        """Return False to skip semantically invalid parameter combinations in grid search."""
+        return True
+
+    @classmethod
+    def indicator_pane(cls, indicator_name: str) -> str:
+        """Classify an indicator series as 'main' (price overlay) or 'sub' (separate pane)."""
+        lower = indicator_name.lower()
+        if lower.startswith(("ema_", "sma_", "bb_", "orb_")):
+            return "main"
+        return "sub"
 
     def on_init(self, ctx: StrategyContext) -> None:
         pass

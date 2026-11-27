@@ -1,0 +1,870 @@
+import { useEffect, useMemo, useState } from "react";
+import {
+  Activity,
+  AlertTriangle,
+  ArrowDownRight,
+  ArrowUpRight,
+  BarChart3,
+  CloudDownload,
+  Layers,
+  Loader2,
+  Play,
+  ShieldAlert,
+  TrendingUp,
+} from "lucide-react";
+import { EquityDrawdownChart } from "../components/charts/EquityDrawdownChart";
+import { KlineChart } from "../components/charts/KlineChart";
+import { PnlDistributionChart } from "../components/charts/PnlDistributionChart";
+import { KpiCard } from "../components/ui/KpiCard";
+import { api, formatIsoShort, formatMoney, formatSignedPct, marketBadgeStyle } from "../lib/api";
+import type {
+  AdjustMode,
+  BacktestBatchResponse,
+  BacktestRunResponse,
+  CacheItem,
+  Period,
+  StrategyMeta,
+  SyncInfo,
+  TradeSessionFilter,
+  UniverseSymbolItem,
+  WorkbenchPreset,
+} from "../types/api";
+
+interface BacktestWorkbenchProps {
+  cacheItems: CacheItem[];
+  universeSymbols: UniverseSymbolItem[];
+  strategies: StrategyMeta[];
+  preset?: WorkbenchPreset | null;
+  onPresetConsumed?: () => void;
+  onDataChanged?: () => void;
+}
+
+const PERIODS: Period[] = ["1m", "5m", "15m", "30m", "1h", "day", "week", "month"];
+
+export function BacktestWorkbench({
+  cacheItems,
+  universeSymbols,
+  strategies,
+  preset,
+  onPresetConsumed,
+  onDataChanged,
+}: BacktestWorkbenchProps) {
+  const [symbol, setSymbol] = useState<string>(() => cacheItems[0]?.symbol ?? universeSymbols[0]?.symbol ?? "700.HK");
+  const [period, setPeriod] = useState<Period>(() => cacheItems[0]?.period ?? "1m");
+  const [adjust, setAdjust] = useState<AdjustMode>("forward");
+  const [session, setSession] = useState<TradeSessionFilter>("intraday");
+  const [daysPreset, setDaysPreset] = useState<string>("all");
+  const [startDate, setStartDate] = useState<string>("");
+  const [endDate, setEndDate] = useState<string>("");
+  const [strategyType, setStrategyType] = useState<string>("ema_cross");
+  const [params, setParams] = useState<Record<string, number>>({});
+  const [capital, setCapital] = useState<number>(100000);
+  const [slippageBps, setSlippageBps] = useState<number>(2);
+  const [autoSync, setAutoSync] = useState<boolean>(true);
+
+  const [loading, setLoading] = useState(false);
+  const [batchLoading, setBatchLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [syncNotice, setSyncNotice] = useState<SyncInfo | null>(null);
+  const [result, setResult] = useState<BacktestRunResponse | null>(null);
+  const [batchResult, setBatchResult] = useState<BacktestBatchResponse | null>(null);
+  const [tableTab, setTableTab] = useState<"roundtrips" | "fills" | "batch">("roundtrips");
+  const [sideFilter, setSideFilter] = useState<"ALL" | "BUY" | "SELL">("ALL");
+  const [focusTime, setFocusTime] = useState<number | null>(null);
+  const [selectedRowKey, setSelectedRowKey] = useState<string | null>(null);
+
+  const activeStrategy = useMemo(
+    () => strategies.find((s) => s.type === strategyType) ?? strategies[0],
+    [strategies, strategyType]
+  );
+
+  const quickSymbolChoices = useMemo(() => {
+    const map = new Map<string, { symbol: string; name: string; cachedBars: number; period: Period }>();
+    for (const c of cacheItems) {
+      const prev = map.get(c.symbol);
+      if (!prev || c.period === period) {
+        map.set(c.symbol, { symbol: c.symbol, name: c.name, cachedBars: c.bar_count, period: c.period });
+      }
+    }
+    for (const u of universeSymbols) {
+      if (!map.has(u.symbol)) {
+        map.set(u.symbol, { symbol: u.symbol, name: u.name, cachedBars: 0, period: "1m" });
+      }
+    }
+    return Array.from(map.values());
+  }, [cacheItems, universeSymbols, period]);
+
+  const executeBacktest = async (override?: {
+    symbol?: string;
+    period?: Period;
+    strategyType?: string;
+    params?: Record<string, number>;
+    focusTime?: number;
+  }) => {
+    const sym = (override?.symbol ?? symbol).trim().toUpperCase();
+    const per = override?.period ?? period;
+    const stType = override?.strategyType ?? strategyType;
+    const stParams = override?.params ?? params;
+
+    if (!sym) return;
+    setLoading(true);
+    setError(null);
+    setSyncNotice(null);
+    try {
+      const daysVal =
+        daysPreset === "all" || daysPreset === "custom" ? null : Number(daysPreset);
+      const data = await api.runBacktest({
+        symbol: sym,
+        period: per,
+        strategy_type: stType,
+        params: stParams,
+        start: daysPreset === "custom" && startDate ? startDate : null,
+        end: daysPreset === "custom" && endDate ? endDate : null,
+        days: daysVal,
+        capital,
+        slippage_bps: slippageBps,
+        adjust,
+        session,
+        auto_sync: autoSync,
+      });
+      setResult(data);
+      if (data.sync_info?.synced) {
+        setSyncNotice(data.sync_info);
+        onDataChanged?.();
+      }
+      if (override?.focusTime) {
+        setFocusTime(override.focusTime);
+      } else {
+        setFocusTime(null);
+      }
+      if (tableTab === "batch") setTableTab("roundtrips");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  // Sync default strategy params when switching strategy type
+  useEffect(() => {
+    if (!activeStrategy) return;
+    setParams((prev) => {
+      const next: Record<string, number> = {};
+      for (const spec of activeStrategy.params) {
+        next[spec.name] = prev[spec.name] !== undefined ? prev[spec.name] : spec.default;
+      }
+      return next;
+    });
+  }, [activeStrategy?.type]);
+
+  // Handle incoming cross-page preset (e.g. from Grid Optimizer or Live Monitor)
+  useEffect(() => {
+    if (!preset) return;
+    setSymbol(preset.symbol);
+    setPeriod(preset.period);
+    if (preset.strategyType) setStrategyType(preset.strategyType);
+    if (preset.params) setParams(preset.params);
+    void executeBacktest({
+      symbol: preset.symbol,
+      period: preset.period,
+      strategyType: preset.strategyType ?? strategyType,
+      params: preset.params ?? params,
+      focusTime: preset.focusTime,
+    });
+    onPresetConsumed?.();
+  }, [preset]);
+
+  // Auto-run once on initial load if cache has data and no result yet
+  const [autoRan, setAutoRan] = useState(false);
+  useEffect(() => {
+    if (!autoRan && !preset && cacheItems.length > 0 && strategies.length > 0) {
+      setAutoRan(true);
+      const first = cacheItems[0];
+      const strat = strategies[0];
+      const defParams: Record<string, number> = {};
+      for (const p of strat.params) defParams[p.name] = p.default;
+      setSymbol(first.symbol);
+      setPeriod(first.period);
+      setStrategyType(strat.type);
+      setParams(defParams);
+      void executeBacktest({
+        symbol: first.symbol,
+        period: first.period,
+        strategyType: strat.type,
+        params: defParams,
+      });
+    }
+  }, [autoRan, preset, cacheItems, strategies]);
+
+  const executeBatchCompare = async () => {
+    const cachedSyms = Array.from(
+      new Set(cacheItems.filter((c) => c.period === period).map((c) => c.symbol))
+    );
+    const uniSyms = universeSymbols.map((u) => u.symbol);
+    const targets = cachedSyms.length > 0 ? cachedSyms : uniSyms.length > 0 ? uniSyms : [symbol];
+    setBatchLoading(true);
+    setError(null);
+    try {
+      const daysVal =
+        daysPreset === "all" || daysPreset === "custom" ? null : Number(daysPreset);
+      const res = await api.runBacktestBatch({
+        symbols: targets,
+        period,
+        strategy_type: strategyType,
+        params,
+        start: daysPreset === "custom" && startDate ? startDate : null,
+        end: daysPreset === "custom" && endDate ? endDate : null,
+        days: daysVal,
+        capital,
+        slippage_bps: slippageBps,
+        adjust,
+        session,
+        auto_sync: autoSync,
+      });
+      setBatchResult(res);
+      if (res.synced_symbols && res.synced_symbols.length > 0) {
+        onDataChanged?.();
+      }
+      setTableTab("batch");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBatchLoading(false);
+    }
+  };
+
+  const filteredFills = useMemo(() => {
+    if (!result) return [];
+    if (sideFilter === "ALL") return result.fills;
+    return result.fills.filter((f) => f.side === sideFilter);
+  }, [result, sideFilter]);
+
+  const summary = result?.summary;
+
+  return (
+    <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
+      {/* Left Control Rail */}
+      <aside className="xl:col-span-3 rounded-xl border border-slate-800/80 bg-[#0d1424]/95 p-4 space-y-4 xl:sticky xl:top-20">
+        <div className="flex items-center justify-between border-b border-slate-800/80 pb-3">
+          <div className="flex items-center gap-2">
+            <SlidersIcon />
+            <h2 className="text-sm font-semibold text-slate-100">回测参数配置</h2>
+          </div>
+          <span className="text-[11px] text-slate-500">本地 DuckDB 零请求</span>
+        </div>
+
+        {/* Symbol & Period */}
+        <div className="space-y-2.5">
+          <div>
+            <label className="block text-[11px] font-medium text-slate-400 mb-1">标的（支持直接输入或点选观察池）</label>
+            <input
+              list="cairn-workbench-symbols"
+              value={symbol}
+              onChange={(e) => setSymbol(e.target.value.toUpperCase())}
+              placeholder="如 700.HK / AAPL.US / 600519.SH"
+              className="w-full rounded-lg border border-slate-700/80 bg-slate-900/90 px-3 py-2 text-xs text-slate-100 font-mono-num focus:border-cyan-500 focus:outline-none"
+            />
+            <datalist id="cairn-workbench-symbols">
+              {quickSymbolChoices.map((item) => (
+                <option key={item.symbol} value={item.symbol}>
+                  {item.name} {item.cachedBars > 0 ? `(已缓存 ${item.cachedBars.toLocaleString()} 条)` : "(点击回测自动拉取)"}
+                </option>
+              ))}
+            </datalist>
+            {quickSymbolChoices.length > 0 && (
+              <div className="flex flex-wrap gap-1 mt-1.5">
+                {quickSymbolChoices.slice(0, 6).map((item) => (
+                  <button
+                    key={item.symbol}
+                    type="button"
+                    onClick={() => {
+                      setSymbol(item.symbol);
+                      if (item.cachedBars > 0) setPeriod(item.period);
+                    }}
+                    className={`px-1.5 py-0.5 rounded text-[10px] font-mono-num border transition cursor-pointer ${
+                      symbol === item.symbol
+                        ? "bg-cyan-500/20 text-cyan-200 border-cyan-500/40"
+                        : "bg-slate-900/70 text-slate-400 border-slate-800 hover:text-slate-200"
+                    }`}
+                  >
+                    {item.symbol}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <div className="grid grid-cols-2 gap-2">
+            <div>
+              <label className="block text-[11px] font-medium text-slate-400 mb-1">K 线周期</label>
+              <select
+                value={period}
+                onChange={(e) => setPeriod(e.target.value as Period)}
+                className="w-full rounded-lg border border-slate-700/80 bg-slate-900/90 px-2.5 py-1.5 text-xs text-slate-100 font-mono-num focus:border-cyan-500 focus:outline-none"
+              >
+                {PERIODS.map((p) => (
+                  <option key={p} value={p}>
+                    {p}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="block text-[11px] font-medium text-slate-400 mb-1">复权口径</label>
+              <select
+                value={adjust}
+                onChange={(e) => setAdjust(e.target.value as AdjustMode)}
+                className="w-full rounded-lg border border-slate-700/80 bg-slate-900/90 px-2.5 py-1.5 text-xs text-slate-100 focus:border-cyan-500 focus:outline-none"
+              >
+                <option value="forward">动态前复权</option>
+                <option value="none">原始不复权</option>
+              </select>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 gap-2">
+            <div>
+              <label className="block text-[11px] font-medium text-slate-400 mb-1">回测窗口</label>
+              <select
+                value={daysPreset}
+                onChange={(e) => setDaysPreset(e.target.value)}
+                className="w-full rounded-lg border border-slate-700/80 bg-slate-900/90 px-2.5 py-1.5 text-xs text-slate-100 focus:border-cyan-500 focus:outline-none"
+              >
+                <option value="all">全部本地缓存</option>
+                <option value="7">最近 7 天</option>
+                <option value="15">最近 15 天</option>
+                <option value="30">最近 30 天</option>
+                <option value="90">最近 90 天</option>
+                <option value="custom">自定义起止日期</option>
+              </select>
+            </div>
+            <div>
+              <label className="block text-[11px] font-medium text-slate-400 mb-1">交易时段</label>
+              <select
+                value={session}
+                onChange={(e) => setSession(e.target.value as TradeSessionFilter)}
+                className="w-full rounded-lg border border-slate-700/80 bg-slate-900/90 px-2.5 py-1.5 text-xs text-slate-100 focus:border-cyan-500 focus:outline-none"
+              >
+                <option value="intraday">常规盘 (Intraday)</option>
+                <option value="all">全时段 (含盘前盘后)</option>
+              </select>
+            </div>
+          </div>
+
+          {daysPreset === "custom" && (
+            <div className="grid grid-cols-2 gap-2">
+              <div>
+                <label className="block text-[11px] text-slate-400 mb-1">起始日期</label>
+                <input
+                  type="date"
+                  value={startDate}
+                  onChange={(e) => setStartDate(e.target.value)}
+                  className="w-full rounded-lg border border-slate-700/80 bg-slate-900/90 px-2 py-1.5 text-xs text-slate-100 font-mono-num"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] text-slate-400 mb-1">结束日期</label>
+                <input
+                  type="date"
+                  value={endDate}
+                  onChange={(e) => setEndDate(e.target.value)}
+                  className="w-full rounded-lg border border-slate-700/80 bg-slate-900/90 px-2 py-1.5 text-xs text-slate-100 font-mono-num"
+                />
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* Strategy & Dynamic Params */}
+        <div className="border-t border-slate-800/80 pt-3.5 space-y-2.5">
+          <div>
+            <label className="block text-[11px] font-medium text-slate-400 mb-1">策略模板</label>
+            <select
+              value={strategyType}
+              onChange={(e) => {
+                const nextType = e.target.value;
+                setStrategyType(nextType);
+                const meta = strategies.find((s) => s.type === nextType);
+                if (meta) {
+                  const defaults: Record<string, number> = {};
+                  for (const spec of meta.params) defaults[spec.name] = spec.default;
+                  setParams(defaults);
+                }
+              }}
+              className="w-full rounded-lg border border-slate-700/80 bg-slate-900/90 px-3 py-2 text-xs text-slate-100 focus:border-cyan-500 focus:outline-none"
+            >
+              {strategies.map((s) => (
+                <option key={s.type} value={s.type}>
+                  {s.display_name} ({s.type})
+                </option>
+              ))}
+            </select>
+            {activeStrategy?.description && (
+              <p className="mt-1.5 text-[11px] leading-relaxed text-slate-500">
+                {activeStrategy.description}
+              </p>
+            )}
+          </div>
+
+          {activeStrategy && (
+            <div className="grid grid-cols-2 gap-2.5 pt-1">
+              {activeStrategy.params.map((spec) => (
+                <div key={spec.name}>
+                  <label
+                    className="block text-[11px] text-slate-400 mb-1 truncate"
+                    title={spec.description}
+                  >
+                    {spec.label}
+                  </label>
+                  <input
+                    type="number"
+                    min={spec.min}
+                    max={spec.max}
+                    step={spec.step}
+                    value={params[spec.name] ?? spec.default}
+                    onChange={(e) => {
+                      const v = spec.type === "int" ? parseInt(e.target.value, 10) : parseFloat(e.target.value);
+                      setParams((prev) => ({ ...prev, [spec.name]: Number.isFinite(v) ? v : spec.default }));
+                    }}
+                    className="w-full rounded-lg border border-slate-700/80 bg-slate-900/90 px-2.5 py-1.5 text-xs text-slate-100 font-mono-num focus:border-cyan-500 focus:outline-none"
+                  />
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+
+        {/* Capital & Slippage */}
+        <div className="border-t border-slate-800/80 pt-3.5 grid grid-cols-2 gap-2.5">
+          <div>
+            <label className="block text-[11px] text-slate-400 mb-1">初始资金 (本币)</label>
+            <input
+              type="number"
+              min={1000}
+              step={10000}
+              value={capital}
+              onChange={(e) => setCapital(Math.max(1000, Number(e.target.value) || 100000))}
+              className="w-full rounded-lg border border-slate-700/80 bg-slate-900/90 px-2.5 py-1.5 text-xs text-slate-100 font-mono-num focus:border-cyan-500 focus:outline-none"
+            />
+          </div>
+          <div>
+            <label className="block text-[11px] text-slate-400 mb-1">双边滑点 (bps)</label>
+            <input
+              type="number"
+              min={0}
+              max={100}
+              step={0.5}
+              value={slippageBps}
+              onChange={(e) => setSlippageBps(Math.max(0, Number(e.target.value) || 0))}
+              className="w-full rounded-lg border border-slate-700/80 bg-slate-900/90 px-2.5 py-1.5 text-xs text-slate-100 font-mono-num focus:border-cyan-500 focus:outline-none"
+            />
+          </div>
+        </div>
+
+        {/* Auto-sync Toggle */}
+        <label className="flex items-center justify-between gap-2 rounded-lg border border-slate-800/80 bg-slate-900/50 px-3 py-2 cursor-pointer select-none">
+          <div>
+            <div className="text-[11px] font-medium text-slate-200">缓存缺失时自动拉取</div>
+            <div className="text-[10px] text-slate-500">走 HTTP 通道，自动落盘并受配额保护</div>
+          </div>
+          <input
+            type="checkbox"
+            checked={autoSync}
+            onChange={(e) => setAutoSync(e.target.checked)}
+            className="h-4 w-4 accent-cyan-400 rounded cursor-pointer"
+          />
+        </label>
+
+        {/* Action Buttons */}
+        <div className="pt-1 space-y-2">
+          <button
+            type="button"
+            disabled={loading}
+            onClick={() => void executeBacktest()}
+            className="w-full inline-flex items-center justify-center gap-2 rounded-lg bg-gradient-to-r from-cyan-500 to-emerald-500 px-4 py-2.5 text-xs font-semibold text-slate-950 shadow-lg shadow-cyan-500/20 hover:brightness-110 disabled:opacity-60 transition cursor-pointer"
+          >
+            {loading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Play className="w-3.5 h-3.5 fill-current" />}
+            {loading ? "同步 / 回测计算中..." : "运行单标的回测"}
+          </button>
+
+          <button
+            type="button"
+            disabled={batchLoading || (cacheItems.length === 0 && universeSymbols.length === 0)}
+            onClick={() => void executeBatchCompare()}
+            className="w-full inline-flex items-center justify-center gap-2 rounded-lg border border-slate-700/80 bg-slate-900/80 px-4 py-2 text-xs font-medium text-slate-200 hover:bg-slate-800/80 disabled:opacity-50 transition cursor-pointer"
+          >
+            {batchLoading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Layers className="w-3.5 h-3.5" />}
+            横向对比全部观察标的
+          </button>
+        </div>
+      </aside>
+
+      {/* Main Research Workspace */}
+      <div className="xl:col-span-9 space-y-5 min-w-0">
+        {syncNotice && (
+          <div className="flex items-start gap-2.5 rounded-xl border border-emerald-500/35 bg-emerald-500/10 px-4 py-3 text-xs text-emerald-200">
+            <CloudDownload className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+            <span>
+              本地原无缓存，已自动通过 Longbridge HTTP 同步{" "}
+              <strong className="font-mono-num">{syncNotice.fetched_bars.toLocaleString()}</strong> 根 K 线（
+              <strong className="font-mono-num">{syncNotice.api_calls}</strong> 次 API，
+              {syncNotice.new_quota_consumed ? "新占 1 个月度标的配额" : "复用本月配额"}
+              ）并写入本地 Parquet 缓存，后续回测零请求。
+            </span>
+          </div>
+        )}
+
+        {error && (
+          <div className="flex items-start gap-2.5 rounded-xl border border-rose-500/35 bg-rose-500/10 px-4 py-3 text-xs text-rose-200">
+            <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+            <span>{error}</span>
+          </div>
+        )}
+
+        {/* KPI Row */}
+        {summary && (
+          <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3">
+            <KpiCard
+              label="策略总收益"
+              value={formatSignedPct(summary.total_return_pct)}
+              sublabel={`B&H ${formatSignedPct(summary.buy_hold_return_pct)} · α ${formatSignedPct(summary.alpha_pct)}`}
+              tone={summary.total_return_pct >= 0 ? "positive" : "negative"}
+              icon={summary.total_return_pct >= 0 ? <ArrowUpRight className="w-3.5 h-3.5 text-emerald-400" /> : <ArrowDownRight className="w-3.5 h-3.5 text-rose-400" />}
+            />
+            <KpiCard
+              label="夏普比率"
+              value={summary.sharpe_ratio.toFixed(2)}
+              sublabel={`Sortino ${summary.sortino_ratio.toFixed(2)} · Calmar ${summary.calmar_ratio.toFixed(2)}`}
+              tone={summary.sharpe_ratio >= 1 ? "positive" : summary.sharpe_ratio < 0 ? "negative" : "accent"}
+              icon={<TrendingUp className="w-3.5 h-3.5" />}
+            />
+            <KpiCard
+              label="最大回撤"
+              value={`-${summary.max_drawdown_pct.toFixed(2)}%`}
+              sublabel={`年化 ${formatSignedPct(summary.annualized_return_pct, 1)}`}
+              tone="negative"
+              icon={<Activity className="w-3.5 h-3.5" />}
+            />
+            <KpiCard
+              label="胜率 / 盈亏比"
+              value={`${summary.win_rate_pct.toFixed(1)}%`}
+              sublabel={`PF ${summary.profit_factor.toFixed(2)} · ${summary.closed_round_trips} 回合`}
+              tone={summary.win_rate_pct >= 50 ? "positive" : "neutral"}
+              icon={<BarChart3 className="w-3.5 h-3.5" />}
+            />
+            <KpiCard
+              label="最终净值"
+              value={formatMoney(summary.final_equity, 0)}
+              sublabel={`成交 ${summary.total_trades} 笔 · 拒单 ${summary.rejected_orders}`}
+              tone={summary.final_equity >= summary.initial_capital ? "positive" : "negative"}
+            />
+            <KpiCard
+              label="摩擦成本"
+              value={formatMoney(summary.total_fees + summary.total_slippage)}
+              sublabel={`佣${summary.total_commission.toFixed(0)} 税${summary.total_stamp_duty.toFixed(0)} 滑${summary.total_slippage.toFixed(0)}`}
+              tone="warning"
+              icon={<ShieldAlert className="w-3.5 h-3.5" />}
+            />
+          </div>
+        )}
+
+        {/* TradingView K-Line + Multi-Pane Indicators + Trade Markers */}
+        {result ? (
+          <>
+            <KlineChart
+              symbol={result.summary.symbol}
+              period={result.summary.period}
+              timezone={result.summary.timezone}
+              bars={result.bars ?? []}
+              fills={result.fills}
+              indicators={result.indicators}
+              focusTime={focusTime}
+              height={500}
+            />
+
+            {/* Equity + Underwater Drawdown & PnL Distribution */}
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+              <div className="lg:col-span-7">
+                <EquityDrawdownChart
+                  equityCurve={result.equity_curve}
+                  initialCapital={result.summary.initial_capital}
+                  height={320}
+                />
+              </div>
+              <div className="lg:col-span-5">
+                <PnlDistributionChart
+                  roundTrips={result.round_trips}
+                  dailyReturns={result.daily_returns}
+                  height={320}
+                />
+              </div>
+            </div>
+
+            {/* Interactive Trade Ledger & Batch Comparison */}
+            <div className="rounded-xl border border-slate-800/80 bg-[#0d1424] overflow-hidden">
+              <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 border-b border-slate-800/80 bg-slate-900/40">
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setTableTab("roundtrips")}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-medium transition ${
+                      tableTab === "roundtrips"
+                        ? "bg-slate-800 text-cyan-300"
+                        : "text-slate-400 hover:text-slate-200"
+                    }`}
+                  >
+                    完整回合 ({result.round_trips.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setTableTab("fills")}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-medium transition ${
+                      tableTab === "fills"
+                        ? "bg-slate-800 text-cyan-300"
+                        : "text-slate-400 hover:text-slate-200"
+                    }`}
+                  >
+                    成交流水 ({result.fills.length})
+                  </button>
+                  {batchResult && (
+                    <button
+                      type="button"
+                      onClick={() => setTableTab("batch")}
+                      className={`px-3 py-1.5 rounded-lg text-xs font-medium transition ${
+                        tableTab === "batch"
+                          ? "bg-slate-800 text-cyan-300"
+                          : "text-slate-400 hover:text-slate-200"
+                      }`}
+                    >
+                      多标的横向对比 ({batchResult.results.length})
+                    </button>
+                  )}
+                </div>
+
+                {tableTab === "fills" && (
+                  <div className="flex items-center gap-1">
+                    {(["ALL", "BUY", "SELL"] as const).map((s) => (
+                      <button
+                        key={s}
+                        type="button"
+                        onClick={() => setSideFilter(s)}
+                        className={`px-2 py-1 rounded text-[11px] font-medium transition ${
+                          sideFilter === s
+                            ? "bg-cyan-500/20 text-cyan-300"
+                            : "text-slate-400 hover:text-slate-200"
+                        }`}
+                      >
+                        {s}
+                      </button>
+                    ))}
+                  </div>
+                )}
+
+                {tableTab !== "batch" && (
+                  <span className="text-[11px] text-slate-500">
+                    点击任意行可将上方 K 线图瞬间定位至该成交位置
+                  </span>
+                )}
+              </div>
+
+              <div className="overflow-x-auto max-h-[360px]">
+                {tableTab === "roundtrips" && (
+                  <table className="w-full text-left text-xs">
+                    <thead className="sticky top-0 bg-slate-900/95 text-[11px] uppercase tracking-wider text-slate-400 border-b border-slate-800">
+                      <tr>
+                        <th className="px-4 py-2.5">#</th>
+                        <th className="px-4 py-2.5">入场时间</th>
+                        <th className="px-4 py-2.5">出场时间</th>
+                        <th className="px-4 py-2.5 text-right">股数</th>
+                        <th className="px-4 py-2.5 text-right">入场价 → 出场价</th>
+                        <th className="px-4 py-2.5 text-right">持仓时长</th>
+                        <th className="px-4 py-2.5 text-right">净盈亏</th>
+                        <th className="px-4 py-2.5 text-right">收益率</th>
+                        <th className="px-4 py-2.5 text-right">费用</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-800/60 font-mono-num">
+                      {result.round_trips.length === 0 ? (
+                        <tr>
+                          <td colSpan={9} className="px-4 py-8 text-center text-slate-500 font-sans">
+                            当前参数与区间内暂无已平仓回合
+                          </td>
+                        </tr>
+                      ) : (
+                        result.round_trips.map((rt, idx) => {
+                          const rowKey = `rt-${idx}`;
+                          const isSelected = selectedRowKey === rowKey;
+                          return (
+                            <tr
+                              key={rowKey}
+                              onClick={() => {
+                                setSelectedRowKey(rowKey);
+                                setFocusTime(rt.entry_time);
+                              }}
+                              className={`cursor-pointer transition ${
+                                isSelected ? "bg-cyan-500/12" : "hover:bg-slate-800/45"
+                              }`}
+                            >
+                              <td className="px-4 py-2.5 text-slate-500">#{idx + 1}</td>
+                              <td className="px-4 py-2.5 text-slate-300">{formatIsoShort(rt.entry_ts, result.summary.timezone)}</td>
+                              <td className="px-4 py-2.5 text-slate-300">{formatIsoShort(rt.exit_ts, result.summary.timezone)}</td>
+                              <td className="px-4 py-2.5 text-right text-slate-200">{rt.quantity.toLocaleString()}</td>
+                              <td className="px-4 py-2.5 text-right text-slate-200">
+                                {rt.entry_price.toFixed(3)} → {rt.exit_price.toFixed(3)}
+                              </td>
+                              <td className="px-4 py-2.5 text-right text-slate-400">
+                                {rt.holding_minutes >= 60
+                                  ? `${(rt.holding_minutes / 60).toFixed(1)}h`
+                                  : `${rt.holding_minutes.toFixed(0)}m`}
+                              </td>
+                              <td className={`px-4 py-2.5 text-right font-semibold ${rt.pnl >= 0 ? "text-emerald-400" : "text-rose-400"}`}>
+                                {rt.pnl >= 0 ? "+" : ""}
+                                {formatMoney(rt.pnl)}
+                              </td>
+                              <td className={`px-4 py-2.5 text-right ${rt.return_pct >= 0 ? "text-emerald-400" : "text-rose-400"}`}>
+                                {formatSignedPct(rt.return_pct)}
+                              </td>
+                              <td className="px-4 py-2.5 text-right text-slate-400">{rt.fees.toFixed(2)}</td>
+                            </tr>
+                          );
+                        })
+                      )}
+                    </tbody>
+                  </table>
+                )}
+
+                {tableTab === "fills" && (
+                  <table className="w-full text-left text-xs">
+                    <thead className="sticky top-0 bg-slate-900/95 text-[11px] uppercase tracking-wider text-slate-400 border-b border-slate-800">
+                      <tr>
+                        <th className="px-4 py-2.5">成交时间</th>
+                        <th className="px-4 py-2.5">方向</th>
+                        <th className="px-4 py-2.5 text-right">股数</th>
+                        <th className="px-4 py-2.5 text-right">成交价</th>
+                        <th className="px-4 py-2.5 text-right">佣金 + 印花税</th>
+                        <th className="px-4 py-2.5">信号原因</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-800/60 font-mono-num">
+                      {filteredFills.length === 0 ? (
+                        <tr>
+                          <td colSpan={6} className="px-4 py-8 text-center text-slate-500 font-sans">
+                            无匹配成交记录
+                          </td>
+                        </tr>
+                      ) : (
+                        filteredFills.map((f) => {
+                          const isSelected = selectedRowKey === f.fill_id;
+                          return (
+                            <tr
+                              key={f.fill_id}
+                              onClick={() => {
+                                setSelectedRowKey(f.fill_id);
+                                setFocusTime(f.time);
+                              }}
+                              className={`cursor-pointer transition ${
+                                isSelected ? "bg-cyan-500/12" : "hover:bg-slate-800/45"
+                              }`}
+                            >
+                              <td className="px-4 py-2.5 text-slate-300">{formatIsoShort(f.timestamp, result.summary.timezone)}</td>
+                              <td className="px-4 py-2.5">
+                                <span
+                                  className={`inline-flex px-2 py-0.5 rounded text-[10px] font-semibold ${
+                                    f.side === "BUY"
+                                      ? "bg-emerald-500/15 text-emerald-300 border border-emerald-500/30"
+                                      : "bg-rose-500/15 text-rose-300 border border-rose-500/30"
+                                  }`}
+                                >
+                                  {f.side}
+                                </span>
+                              </td>
+                              <td className="px-4 py-2.5 text-right text-slate-200">{f.quantity.toLocaleString()}</td>
+                              <td className="px-4 py-2.5 text-right text-slate-100">{f.price.toFixed(4)}</td>
+                              <td className="px-4 py-2.5 text-right text-slate-400">
+                                {f.commission.toFixed(2)} / {f.stamp_duty.toFixed(2)}
+                              </td>
+                              <td className="px-4 py-2.5 text-slate-300 font-sans">{f.reason}</td>
+                            </tr>
+                          );
+                        })
+                      )}
+                    </tbody>
+                  </table>
+                )}
+
+                {tableTab === "batch" && batchResult && (
+                  <table className="w-full text-left text-xs">
+                    <thead className="sticky top-0 bg-slate-900/95 text-[11px] uppercase tracking-wider text-slate-400 border-b border-slate-800">
+                      <tr>
+                        <th className="px-4 py-2.5">标的</th>
+                        <th className="px-4 py-2.5">市场</th>
+                        <th className="px-4 py-2.5 text-right">K 线数</th>
+                        <th className="px-4 py-2.5 text-right">策略收益</th>
+                        <th className="px-4 py-2.5 text-right">买入持有</th>
+                        <th className="px-4 py-2.5 text-right">夏普</th>
+                        <th className="px-4 py-2.5 text-right">最大回撤</th>
+                        <th className="px-4 py-2.5 text-right">胜率 (笔数)</th>
+                        <th className="px-4 py-2.5 text-right">操作</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-800/60 font-mono-num">
+                      {batchResult.results.map((r) => (
+                        <tr key={r.symbol} className="hover:bg-slate-800/45">
+                          <td className="px-4 py-2.5 font-semibold text-slate-100">{r.symbol}</td>
+                          <td className="px-4 py-2.5">
+                            <span className={`px-1.5 py-0.5 rounded border text-[10px] ${marketBadgeStyle(r.market)}`}>
+                              {r.market}
+                            </span>
+                          </td>
+                          <td className="px-4 py-2.5 text-right text-slate-400">{r.bars_count.toLocaleString()}</td>
+                          <td className={`px-4 py-2.5 text-right font-semibold ${r.total_return_pct >= 0 ? "text-emerald-400" : "text-rose-400"}`}>
+                            {formatSignedPct(r.total_return_pct)}
+                          </td>
+                          <td className="px-4 py-2.5 text-right text-slate-300">{formatSignedPct(r.buy_hold_return_pct)}</td>
+                          <td className="px-4 py-2.5 text-right text-cyan-300">{r.sharpe_ratio.toFixed(2)}</td>
+                          <td className="px-4 py-2.5 text-right text-rose-400">-{r.max_drawdown_pct.toFixed(2)}%</td>
+                          <td className="px-4 py-2.5 text-right text-slate-300">
+                            {r.win_rate_pct.toFixed(1)}% ({r.closed_round_trips})
+                          </td>
+                          <td className="px-4 py-2.5 text-right font-sans">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setSymbol(r.symbol);
+                                void executeBacktest({ symbol: r.symbol });
+                              }}
+                              className="text-cyan-400 hover:text-cyan-300 text-xs font-medium cursor-pointer"
+                            >
+                              查看 K 线 →
+                            </button>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                )}
+              </div>
+            </div>
+          </>
+        ) : (
+          <div className="rounded-xl border border-dashed border-slate-800 bg-[#0d1424]/60 p-14 text-center space-y-2">
+            <p className="text-sm font-medium text-slate-200">
+              {loading ? "正在加载本地 Parquet 数据并执行回测..." : "选择左侧标的与策略参数，点击「运行单标的回测」开始研究"}
+            </p>
+            <p className="text-xs text-slate-500">
+              已开启「缓存缺失时自动拉取」：若本地尚无该标的缓存，点击运行将自动通过 Longbridge 同步并出图（如未授权将自动弹窗引导连接）。
+            </p>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function SlidersIcon() {
+  return (
+    <span className="inline-flex h-6 w-6 items-center justify-center rounded-md bg-cyan-500/15 text-cyan-400">
+      <Activity className="w-3.5 h-3.5" />
+    </span>
+  );
+}

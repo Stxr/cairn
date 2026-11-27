@@ -1,0 +1,276 @@
+import type {
+  AdjustMode,
+  AuthStatus,
+  BacktestBatchResponse,
+  BacktestRunResponse,
+  BarsResponse,
+  CacheResponse,
+  DoctorReport,
+  GridSearchResponse,
+  MonitorSnapshot,
+  NotifyTestResponse,
+  OverviewResponse,
+  Period,
+  QuotaResponse,
+  RuntimeStatus,
+  StrategiesResponse,
+  SyncResponse,
+  TradeSessionFilter,
+} from "../types/api";
+
+export class ApiError extends Error {
+  status: number;
+  code?: string;
+  action?: string;
+  details?: Record<string, unknown>;
+
+  constructor(
+    message: string,
+    status: number,
+    code?: string,
+    action?: string,
+    details?: Record<string, unknown>
+  ) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+    this.code = code;
+    this.action = action;
+    this.details = details;
+  }
+}
+
+let authRequiredListener: ((err: ApiError) => void) | null = null;
+
+export function setAuthRequiredHandler(fn: ((err: ApiError) => void) | null): void {
+  authRequiredListener = fn;
+}
+
+async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(url, {
+    headers: { "Content-Type": "application/json", ...(init?.headers ?? {}) },
+    ...init,
+  });
+  if (!res.ok) {
+    let detail = `HTTP ${res.status}`;
+    let code: string | undefined;
+    let action: string | undefined;
+    let details: Record<string, unknown> | undefined;
+    try {
+      const data = (await res.json()) as {
+        detail?: string;
+        message?: string;
+        code?: string;
+        action?: string;
+        details?: Record<string, unknown>;
+      };
+      if (data?.message) detail = data.message;
+      else if (data?.detail) detail = data.detail;
+      code = data?.code;
+      action = data?.action;
+      details = data?.details;
+    } catch {
+      // ignore non-json error body
+    }
+    const err = new ApiError(detail, res.status, code, action, details);
+    if (code === "AUTH_REQUIRED" && authRequiredListener) {
+      authRequiredListener(err);
+    }
+    throw err;
+  }
+  return (await res.json()) as T;
+}
+
+export const api = {
+  getOverview: () => requestJson<OverviewResponse>("/api/overview"),
+  getCache: () => requestJson<CacheResponse>("/api/cache"),
+  getQuota: () => requestJson<QuotaResponse>("/api/quota"),
+  seedQuota: (symbols: string[]) =>
+    requestJson<{ added: number; month: string; used: number; budget: number }>("/api/quota/seed", {
+      method: "POST",
+      body: JSON.stringify({ symbols }),
+    }),
+  getStrategies: () => requestJson<StrategiesResponse>("/api/strategies"),
+  getAuthStatus: () => requestJson<AuthStatus>("/api/auth/status"),
+  startOAuth: (body: { region?: string; client_name?: string; force_reauth?: boolean } = {}) =>
+    requestJson<AuthStatus>("/api/auth/oauth/start", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  cancelOAuth: () =>
+    requestJson<AuthStatus>("/api/auth/oauth/cancel", {
+      method: "POST",
+    }),
+  configureToken: (body: {
+    app_key: string;
+    app_secret: string;
+    access_token: string;
+    region?: string;
+    enable_overnight?: boolean;
+  }) =>
+    requestJson<AuthStatus>("/api/auth/token", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  updateConnectionPrefs: (body: { region?: string; enable_overnight?: boolean }) =>
+    requestJson<AuthStatus>("/api/auth/prefs", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  runDoctor: () =>
+    requestJson<DoctorReport>("/api/auth/doctor", {
+      method: "POST",
+    }),
+  getMonitorSnapshot: () => requestJson<MonitorSnapshot>("/api/monitor/snapshot"),
+  startMonitor: (startFeishuWs = true) =>
+    requestJson<RuntimeStatus>("/api/monitor/start", {
+      method: "POST",
+      body: JSON.stringify({ start_feishu_ws: startFeishuWs }),
+    }),
+  stopMonitor: () =>
+    requestJson<RuntimeStatus>("/api/monitor/stop", {
+      method: "POST",
+    }),
+  startFeishuBot: () =>
+    requestJson<RuntimeStatus>("/api/monitor/bot/start", {
+      method: "POST",
+    }),
+  stopFeishuBot: () =>
+    requestJson<RuntimeStatus>("/api/monitor/bot/stop", {
+      method: "POST",
+    }),
+  sendTestNotification: (symbol = "600519.SH") =>
+    requestJson<NotifyTestResponse>("/api/monitor/notify-test", {
+      method: "POST",
+      body: JSON.stringify({ symbol }),
+    }),
+  getBars: (params: {
+    symbol: string;
+    period: Period;
+    session?: TradeSessionFilter;
+    adjust?: AdjustMode;
+    start?: string;
+    end?: string;
+    days?: number;
+    limit?: number;
+  }) => {
+    const q = new URLSearchParams({
+      symbol: params.symbol,
+      period: params.period,
+      session: params.session ?? "intraday",
+      adjust: params.adjust ?? "forward",
+      limit: String(params.limit ?? 8000),
+    });
+    if (params.start) q.set("start", params.start);
+    if (params.end) q.set("end", params.end);
+    if (params.days) q.set("days", String(params.days));
+    return requestJson<BarsResponse>(`/api/bars?${q.toString()}`);
+  },
+  runBacktest: (body: {
+    symbol: string;
+    period: Period;
+    strategy_type: string;
+    params: Record<string, number>;
+    start?: string | null;
+    end?: string | null;
+    days?: number | null;
+    capital: number;
+    slippage_bps: number;
+    adjust: AdjustMode;
+    session: TradeSessionFilter;
+    auto_sync?: boolean;
+  }) =>
+    requestJson<BacktestRunResponse>("/api/backtest/run", {
+      method: "POST",
+      body: JSON.stringify({ ...body, include_bars: true, include_indicators: true }),
+    }),
+  runBacktestBatch: (body: {
+    symbols: string[];
+    period: Period;
+    strategy_type: string;
+    params: Record<string, number>;
+    start?: string | null;
+    end?: string | null;
+    days?: number | null;
+    capital: number;
+    slippage_bps: number;
+    adjust: AdjustMode;
+    session: TradeSessionFilter;
+    auto_sync?: boolean;
+  }) =>
+    requestJson<BacktestBatchResponse>("/api/backtest/batch", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  runGridSearch: (body: {
+    symbol: string;
+    period: Period;
+    strategy_type: string;
+    base_params: Record<string, number>;
+    x_param: string;
+    x_values: number[];
+    y_param?: string | null;
+    y_values?: number[] | null;
+    metric: string;
+    start?: string | null;
+    end?: string | null;
+    days?: number | null;
+    capital: number;
+    slippage_bps: number;
+    adjust: AdjustMode;
+    session: TradeSessionFilter;
+    auto_sync?: boolean;
+  }) =>
+    requestJson<GridSearchResponse>("/api/backtest/grid", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  syncData: (body: {
+    symbols?: string[] | null;
+    period: Period;
+    days: number;
+    session?: TradeSessionFilter;
+    force_refresh?: boolean;
+  }) =>
+    requestJson<SyncResponse>("/api/sync", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+};
+
+export function formatIsoShort(iso: string | null | undefined, tz?: string): string {
+  if (!iso) return "—";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  try {
+    return new Intl.DateTimeFormat("zh-CN", {
+      timeZone: tz,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false,
+    }).format(d);
+  } catch {
+    return iso.slice(0, 16).replace("T", " ");
+  }
+}
+
+export function formatSignedPct(v: number, digits = 2): string {
+  return `${v >= 0 ? "+" : ""}${v.toFixed(digits)}%`;
+}
+
+export function formatMoney(v: number, digits = 2): string {
+  return v.toLocaleString("en-US", {
+    minimumFractionDigits: digits,
+    maximumFractionDigits: digits,
+  });
+}
+
+export function marketBadgeStyle(market: string): string {
+  if (market === "HK") return "bg-cyan-500/15 text-cyan-300 border-cyan-500/30";
+  if (market === "US") return "bg-indigo-500/15 text-indigo-300 border-indigo-500/30";
+  if (market === "CN") return "bg-amber-500/15 text-amber-300 border-amber-500/30";
+  return "bg-slate-500/15 text-slate-300 border-slate-500/30";
+}

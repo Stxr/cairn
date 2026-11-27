@@ -37,13 +37,15 @@ class BacktestEngine:
         period: Period,
         bars: list[Bar],
         strategy: BaseStrategy,
+        *,
+        record_indicators: bool = False,
     ) -> BacktestResult:
         sym = symbol.upper()
         market = Market.from_symbol(sym)
         rule: MarketRule = get_market_rule(market, sym, slippage_bps=self.slippage_bps)
         tz = MARKET_TIMEZONES[market]
 
-        ctx = StrategyContext(max_history=600)
+        ctx = StrategyContext(max_history=600, record_indicators=record_indicators)
         pos = Position(symbol=sym, market=market, quantity=0, available_quantity=0)
         ctx.positions[sym] = pos
         strategy.on_init(ctx)
@@ -179,6 +181,9 @@ class BacktestEngine:
             if emitted:
                 pending_signals.extend(emitted)
 
+        ind_series = ctx.get_indicator_series() if record_indicators else {}
+        ind_panes = {k: strategy.indicator_pane(k) for k in ind_series}
+
         return compute_metrics(
             symbol=sym,
             market=market,
@@ -188,4 +193,6 @@ class BacktestEngine:
             equity_curve=equity_curve,
             fills=fills,
             rejected_orders=rejected_orders,
+            indicator_series=ind_series,
+            indicator_panes=ind_panes,
         )

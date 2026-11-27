@@ -5,8 +5,8 @@
 `Cairn` 面向港股（HK）、美股（US）、A 股（CN）三地市场，在 **Longbridge OpenAPI 免费账户配额** 约束下提供：
 
 1. **确定性本地分钟线缓存库**：历史原始分钟线一次拉取、永久本地复用、按需增量补齐；
-2. **高保真三地回测引擎**：零未来函数，还原 A 股 T+1/整手/涨跌停、港股 `lot_size`/双边印花税、美股 T+0/平台费；
-3. **单一 WebSocket 实时监控与双向飞书机器人**：毫秒级接收收盘定型（`Confirmed`）1m K 线，自动写缓存、触发策略、通过飞书自建应用交互卡片 + 终端 + macOS 系统通知送达，并支持通过飞书 WebSocket 长连接远程查询与控制；
+2. **高保真三地回测与参数寻优引擎**：零未来函数，还原 A 股 T+1/整手/涨跌停、港股 `lot_size`/双边印花税、美股 T+0/平台费；支持完整开平仓回合拆解、策略指标序列录制与 1D/2D 参数网格寻优；
+3. **单一 WebSocket 实时监控、双向飞书机器人与 Web 可视化工作台**：毫秒级接收收盘定型（`Confirmed`）1m K 线，自动写缓存、触发策略、通过飞书自建应用交互卡片 + 终端 + macOS 系统通知送达，并支持通过飞书 WebSocket 长连接远程查询控制，以及通过本地 `cairn web`（FastAPI + React + TradingView Lightweight Charts v5 + ECharts）进行交互式 K 线回测、热力图寻优、缓存配额管理与实时看板监控；
 4. **严格隔离的交易风控护栏**：默认 `SIGNAL_ONLY`，A 股硬禁止下单，港美股预留带风控与幂等保护的 OMS。
 
 ---
@@ -32,16 +32,26 @@ flowchart TB
         SYNC["data/syncer.py<br/>(缓存优先增量同步器)"]
         STORE[("data/storage.py<br/>Parquet 原始不复权分区<br/>+ DuckDB 零拷贝 SQL")]
         STRAT["strategy/<br/>(统一 BaseStrategy.on_bar)"]
-        BT["backtest/<br/>(三地规则回测 + SVG HTML报告)"]
+        BT["backtest/<br/>(三地规则回测 / 网格寻优 / HTML报告)"]
+        SVC["service/<br/>(AuthService + RuntimeManager<br/>统一认证/体检/监控/飞书启停 + 单WS锁)"]
+        WEB["web/<br/>(FastAPI REST+SSE + 静态 SPA 托管)"]
         HUB["live/quote_hub.py<br/>(Confirmed 1m Bar 实时中心)"]
         DISP["notify/dispatcher.py + lark_bot.py<br/>(飞书 / 终端 / macOS + 冷却/静默)"]
         OMS["execution/risk.py + oms.py<br/>(A股硬拦截 + 港美股事前风控)"]
     end
 
+    UI["浏览器前端 (web/)<br/>React + TradingView v5 + ECharts"]
+
     HTTP_Q --> QUOTA --> SYNC --> STORE
     WS_Q --> HUB --> STORE
     HUB --> STRAT
     STORE --> BT --> STRAT
+    SVC --> HUB
+    SVC --> DISP
+    SVC --> WEB
+    STORE --> WEB
+    BT --> WEB
+    WEB <--> UI
     STRAT --> DISP
     DISP --> FS_API
     FS_WS <--> DISP
@@ -67,17 +77,23 @@ cairn/
 ├── docs/
 │   ├── ARCHITECTURE.md         # 本文档
 │   ├── LONGBRIDGE_RESEARCH.md  # Longbridge 限频、配额与 SDK 实测参考
-│   └── FEISHU_BOT_SETUP.md     # 飞书自建应用 + WS 长连接配置手册
+│   ├── FEISHU_BOT_SETUP.md     # 飞书自建应用 + WS 长连接配置手册
+│   └── WEB_UI.md               # Web 量化工作台架构、开发与 API 文档
+├── web/                        # React + Vite + TS + Tailwind + TradingView v5 + ECharts 前端工程
+│   ├── package.json
+│   └── src/                    # pages/ (回测工作台/参数寻优/缓存配额/实时监控) + components/charts/
 ├── src/cairn/
-│   ├── core/                   # models.py (Bar/Signal/OrderIntent), config.py
+│   ├── core/                   # models.py (Bar/Signal/OrderIntent), config.py, errors.py (领域异常)
 │   ├── broker/                 # auth.py (OAuth/Token, 双向时区转换, 模拟盘守卫)
 │   ├── data/                   # quota.py (SQLite WAL + 双限流), storage.py (Parquet+DuckDB), syncer.py
 │   ├── strategy/               # base.py + builtins/{ema_cross, rsi_reversion, orb_breakout}.py
-│   ├── backtest/               # market_rules.py, engine.py, metrics.py (含 HTML SVG 报告)
+│   ├── backtest/               # market_rules.py, engine.py, metrics.py, grid.py (参数网格寻优)
 │   ├── notify/                 # dispatcher.py (Console/macOS/Webhook), lark_bot.py (lark-oapi + WS)
 │   ├── execution/              # risk.py (A股硬禁/美股合规), oms.py (幂等下单/TradePush)
 │   ├── live/                   # quote_hub.py (单 WS 预热/实盘落盘/A股延迟告警)
-│   └── cli/                    # main.py (cairn 命令入口)
+│   ├── service/                # auth_service.py (OAuth/Token热重载+Doctor), runtime_manager.py (单WS锁+监控/Bot托管)
+│   ├── web/                    # app.py, schemas.py (FastAPI REST+SSE 与 web/dist 托管)
+│   └── cli/                    # main.py (cairn 命令入口，与 Web 共享 service/)
 └── tests/                      # 全链路离线单元测试（零外部网络依赖）
 ```
 

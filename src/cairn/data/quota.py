@@ -327,6 +327,25 @@ class StateDatabase:
             updated_at=datetime.fromisoformat(row["updated_at"]),
         )
 
+    def list_all_statics(self) -> list[SecurityStatic]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM security_static ORDER BY symbol ASC"
+            ).fetchall()
+        return [
+            SecurityStatic(
+                symbol=row["symbol"],
+                market=row["market"],
+                name_zh=row["name_zh"],
+                name_en=row["name_en"],
+                currency=row["currency"],
+                lot_size=int(row["lot_size"]),
+                exchange=row["exchange"],
+                updated_at=datetime.fromisoformat(row["updated_at"]),
+            )
+            for row in rows
+        ]
+
     # --- Corporate Actions ---
 
     def upsert_corp_actions(self, actions: list[CorpAction]) -> int:
@@ -434,6 +453,107 @@ class StateDatabase:
                     datetime.now(timezone.utc).isoformat(),
                 ),
             )
+
+    def list_signals(
+        self,
+        *,
+        limit: int = 200,
+        symbol: str | None = None,
+        strategy: str | None = None,
+        market: str | None = None,
+        side: str | None = None,
+    ) -> list[dict[str, Any]]:
+        clauses = ["1=1"]
+        params: list[Any] = []
+        if symbol:
+            clauses.append("symbol = ?")
+            params.append(symbol.upper())
+        if strategy:
+            clauses.append("strategy = ?")
+            params.append(strategy)
+        if market:
+            clauses.append("market = ?")
+            params.append(market.upper())
+        if side:
+            clauses.append("side = ?")
+            params.append(side.upper())
+        params.append(max(1, min(limit, 1000)))
+
+        sql = f"""
+            SELECT signal_id, strategy, symbol, market, period, side, price,
+                   reason, indicators_json, bar_ts, created_at
+            FROM signals_log
+            WHERE {' AND '.join(clauses)}
+            ORDER BY created_at DESC
+            LIMIT ?
+        """
+        with self._connect() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            item = dict(r)
+            try:
+                item["indicators"] = json.loads(item.pop("indicators_json", "{}") or "{}")
+            except json.JSONDecodeError:
+                item["indicators"] = {}
+            out.append(item)
+        return out
+
+    def list_orders(
+        self,
+        *,
+        limit: int = 200,
+        symbol: str | None = None,
+        status: str | None = None,
+    ) -> list[dict[str, Any]]:
+        clauses = ["1=1"]
+        params: list[Any] = []
+        if symbol:
+            clauses.append("symbol = ?")
+            params.append(symbol.upper())
+        if status:
+            clauses.append("status = ?")
+            params.append(status)
+        params.append(max(1, min(limit, 1000)))
+
+        sql = f"""
+            SELECT client_request_id, order_id, mode, symbol, market, side,
+                   quantity, price, order_type, status, message, created_at
+            FROM orders_log
+            WHERE {' AND '.join(clauses)}
+            ORDER BY created_at DESC
+            LIMIT ?
+        """
+        with self._connect() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_signal_summary(self) -> dict[str, Any]:
+        with self._connect() as conn:
+            total = int(conn.execute("SELECT COUNT(*) FROM signals_log").fetchone()[0])
+            by_market = {
+                r["market"]: int(r["cnt"])
+                for r in conn.execute(
+                    "SELECT market, COUNT(*) AS cnt FROM signals_log GROUP BY market"
+                ).fetchall()
+            }
+            by_side = {
+                r["side"]: int(r["cnt"])
+                for r in conn.execute(
+                    "SELECT side, COUNT(*) AS cnt FROM signals_log GROUP BY side"
+                ).fetchall()
+            }
+            latest_row = conn.execute(
+                "SELECT created_at FROM signals_log ORDER BY created_at DESC LIMIT 1"
+            ).fetchone()
+            orders_total = int(conn.execute("SELECT COUNT(*) FROM orders_log").fetchone()[0])
+        return {
+            "total_signals": total,
+            "total_orders": orders_total,
+            "by_market": by_market,
+            "by_side": by_side,
+            "latest_signal_at": latest_row["created_at"] if latest_row else None,
+        }
 
 
 class AsyncSlidingWindowLimiter:

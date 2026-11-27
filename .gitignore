@@ -9,3 +9,5 @@ __pycache__/
 *.duckdb*
 *.sqlite*
 .DS_Store
+web/node_modules/
+web/dist/

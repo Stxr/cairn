@@ -20,6 +20,28 @@ class EquityPoint:
 
 
 @dataclass
+class RoundTrip:
+    entry_ts: datetime
+    exit_ts: datetime
+    entry_price: float
+    exit_price: float
+    quantity: int
+    pnl: float
+    return_pct: float
+    holding_minutes: float
+    fees: float
+    entry_reason: str = ""
+    exit_reason: str = ""
+
+
+@dataclass
+class DailyReturn:
+    date: str
+    equity: float
+    return_pct: float
+
+
+@dataclass
 class BacktestResult:
     symbol: str
     market: Market
@@ -44,6 +66,14 @@ class BacktestResult:
     fills: list[Fill] = field(default_factory=list)
     equity_curve: list[EquityPoint] = field(default_factory=list)
     rejected_orders: int = 0
+    calmar_ratio: float = 0.0
+    total_commission: float = 0.0
+    total_stamp_duty: float = 0.0
+    total_slippage: float = 0.0
+    round_trips: list[RoundTrip] = field(default_factory=list)
+    daily_returns: list[DailyReturn] = field(default_factory=list)
+    indicator_series: dict[str, list[tuple[datetime, float]]] = field(default_factory=dict)
+    indicator_panes: dict[str, str] = field(default_factory=dict)
 
 
 def compute_metrics(
@@ -56,7 +86,12 @@ def compute_metrics(
     equity_curve: list[EquityPoint],
     fills: list[Fill],
     rejected_orders: int = 0,
+    indicator_series: dict[str, list[tuple[datetime, float]]] | None = None,
+    indicator_panes: dict[str, str] | None = None,
 ) -> BacktestResult:
+    total_comm = sum(f.commission for f in fills)
+    total_stamp = sum(f.stamp_duty for f in fills)
+    total_slip = sum(f.slippage_cost for f in fills)
     if not equity_curve:
         return BacktestResult(
             symbol=symbol,
@@ -75,13 +110,21 @@ def compute_metrics(
             closed_round_trips=0,
             win_rate_pct=0.0,
             profit_factor=0.0,
-            total_fees=sum(f.total_fee for f in fills),
+            total_fees=round(total_comm + total_stamp, 2),
             bars_count=0,
             start_ts=None,
             end_ts=None,
             fills=fills,
             equity_curve=[],
             rejected_orders=rejected_orders,
+            calmar_ratio=0.0,
+            total_commission=round(total_comm, 2),
+            total_stamp_duty=round(total_stamp, 2),
+            total_slippage=round(total_slip, 2),
+            round_trips=[],
+            daily_returns=[],
+            indicator_series=indicator_series or {},
+            indicator_panes=indicator_panes or {},
         )
 
     final_eq = equity_curve[-1].equity
@@ -93,12 +136,20 @@ def compute_metrics(
     daily_eq: dict[str, float] = {}
     for pt in equity_curve:
         daily_eq[pt.timestamp.strftime("%Y-%m-%d")] = pt.equity
-    daily_vals = list(daily_eq.values())
+    daily_items = list(daily_eq.items())
+    daily_vals = [v for _, v in daily_items]
     daily_rets = [
         (daily_vals[i] / daily_vals[i - 1] - 1.0)
         for i in range(1, len(daily_vals))
         if daily_vals[i - 1] > 0
     ]
+    daily_return_rows: list[DailyReturn] = []
+    for idx, (day_str, eq_val) in enumerate(daily_items):
+        prev_eq = initial_capital if idx == 0 else daily_items[idx - 1][1]
+        ret_pct = ((eq_val / prev_eq - 1.0) * 100.0) if prev_eq > 0 else 0.0
+        daily_return_rows.append(
+            DailyReturn(date=day_str, equity=round(eq_val, 2), return_pct=round(ret_pct, 3))
+        )
 
     sharpe = 0.0
     sortino = 0.0
@@ -116,24 +167,60 @@ def compute_metrics(
 
     days_span = max((equity_curve[-1].timestamp - equity_curve[0].timestamp).total_seconds() / 86400.0, 1.0)
     ann_ret = ((final_eq / initial_capital) ** (365.0 / days_span) - 1.0) * 100.0 if final_eq > 0 else -100.0
+    calmar = (ann_ret / max_dd) if max_dd > 1e-9 else 0.0
 
     # Round-trip PnL via FIFO buy/sell pairing
-    round_trip_pnls: list[float] = []
-    open_cost = 0.0
-    open_qty = 0
+    round_trips: list[RoundTrip] = []
+    open_lots: list[dict[str, object]] = []
     for f in fills:
-        if f.side == SignalSide.BUY:
-            open_cost += f.quantity * f.price + f.total_fee
-            open_qty += f.quantity
-        elif f.side == SignalSide.SELL and open_qty > 0:
-            sell_qty = min(f.quantity, open_qty)
-            unit_cost = open_cost / open_qty
-            proceeds = sell_qty * f.price - f.total_fee
-            pnl = proceeds - unit_cost * sell_qty
-            round_trip_pnls.append(pnl)
-            open_cost -= unit_cost * sell_qty
-            open_qty -= sell_qty
+        if f.side == SignalSide.BUY and f.quantity > 0:
+            open_lots.append(
+                {
+                    "qty": f.quantity,
+                    "price": f.price,
+                    "fee_per_share": f.total_fee / f.quantity,
+                    "ts": f.timestamp,
+                    "reason": f.reason,
+                }
+            )
+        elif f.side == SignalSide.SELL and f.quantity > 0 and open_lots:
+            rem_sell = f.quantity
+            exit_fee_per_share = f.total_fee / f.quantity
+            while rem_sell > 0 and open_lots:
+                lot = open_lots[0]
+                lot_qty = int(lot["qty"])  # type: ignore[arg-type]
+                matched = min(rem_sell, lot_qty)
+                entry_price = float(lot["price"])  # type: ignore[arg-type]
+                entry_fee = float(lot["fee_per_share"]) * matched  # type: ignore[arg-type]
+                exit_fee = exit_fee_per_share * matched
+                entry_cost = matched * entry_price + entry_fee
+                proceeds = matched * f.price - exit_fee
+                pnl = proceeds - entry_cost
+                ret_pct = (pnl / entry_cost * 100.0) if entry_cost > 0 else 0.0
+                entry_ts: datetime = lot["ts"]  # type: ignore[assignment]
+                hold_min = max((f.timestamp - entry_ts).total_seconds() / 60.0, 0.0)
+                round_trips.append(
+                    RoundTrip(
+                        entry_ts=entry_ts,
+                        exit_ts=f.timestamp,
+                        entry_price=round(entry_price, 4),
+                        exit_price=round(f.price, 4),
+                        quantity=matched,
+                        pnl=round(pnl, 2),
+                        return_pct=round(ret_pct, 3),
+                        holding_minutes=round(hold_min, 1),
+                        fees=round(entry_fee + exit_fee, 2),
+                        entry_reason=str(lot["reason"]),
+                        exit_reason=f.reason,
+                    )
+                )
+                rem_sell -= matched
+                if matched >= lot_qty:
+                    open_lots.pop(0)
+                else:
+                    lot["qty"] = lot_qty - matched
 
+    round_trip_pnls = [rt.pnl for rt in round_trips]
     wins = [p for p in round_trip_pnls if p > 0]
     losses = [p for p in round_trip_pnls if p < 0]
     win_rate = (len(wins) / len(round_trip_pnls) * 100.0) if round_trip_pnls else 0.0
@@ -157,16 +244,24 @@ def compute_metrics(
         sortino_ratio=round(sortino, 2),
         max_drawdown_pct=round(max_dd, 2),
         total_trades=len(fills),
-        closed_round_trips=len(round_trip_pnls),
+        closed_round_trips=len(round_trips),
         win_rate_pct=round(win_rate, 2),
         profit_factor=round(profit_factor, 2),
-        total_fees=round(sum(f.total_fee for f in fills), 2),
+        total_fees=round(total_comm + total_stamp, 2),
         bars_count=len(equity_curve),
         start_ts=equity_curve[0].timestamp,
         end_ts=equity_curve[-1].timestamp,
         fills=fills,
         equity_curve=equity_curve,
         rejected_orders=rejected_orders,
+        calmar_ratio=round(calmar, 2),
+        total_commission=round(total_comm, 2),
+        total_stamp_duty=round(total_stamp, 2),
+        total_slippage=round(total_slip, 2),
+        round_trips=round_trips,
+        daily_returns=daily_return_rows,
+        indicator_series=indicator_series or {},
+        indicator_panes=indicator_panes or {},
     )
 
 
