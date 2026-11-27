@@ -3,8 +3,13 @@
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 
+from typer.testing import CliRunner
+
+from cairn.cli.main import app
 from cairn.core.config import (
+    find_repo_root,
     init_cairn_home,
     load_settings,
     load_strategies_config,
@@ -66,3 +71,35 @@ def test_absolute_data_dir_override_respected(tmp_path: Path, monkeypatch) -> No
 
     s = load_settings()
     assert s.cairn_data_dir == ext_data.resolve()
+
+
+def test_find_repo_root_and_upgrade_cli(tmp_path: Path, monkeypatch) -> None:
+    repo = find_repo_root()
+    assert repo is not None and (repo / "pyproject.toml").exists()
+
+    monkeypatch.setenv("CAIRN_HOME", str(tmp_path / "home"))
+    calls: list[list[str]] = []
+
+    monkeypatch.setattr("cairn.cli.main.shutil.which", lambda name: "/usr/local/bin/uv" if name == "uv" else None)
+
+    def _fake_run(cmd, check=False):
+        calls.append(list(cmd))
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr("cairn.cli.main.subprocess.run", _fake_run)
+
+    runner = CliRunner()
+    res = runner.invoke(app, ["upgrade", "--no-restart"])
+    assert res.exit_code == 0, res.output
+    assert len(calls) == 1
+    assert calls[0] == [
+        "/usr/local/bin/uv",
+        "tool",
+        "install",
+        "--editable",
+        str(repo),
+        "--python",
+        "3.12",
+        "--reinstall",
+    ]
+

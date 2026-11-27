@@ -130,10 +130,10 @@ def resolve_cairn_home(home: Path | str | None = None) -> Path:
     return (Path.home() / ".cairn").resolve()
 
 
-def _find_repo_root() -> Path | None:
+def find_repo_root() -> Path | None:
     """Locate source repository root when running from an editable checkout."""
     candidate = Path(__file__).resolve().parents[3]
-    if (candidate / "pyproject.toml").exists() and (candidate / "config").is_dir():
+    if (candidate / "pyproject.toml").exists() and (candidate / "src" / "cairn").is_dir():
         return candidate
     return None
 
@@ -161,7 +161,7 @@ def init_cairn_home(home: Path | str | None = None, *, overwrite: bool = False) 
     for sub in ("config", "data/cache/bars", "logs", "reports"):
         (root / sub).mkdir(parents=True, exist_ok=True)
 
-    repo = _find_repo_root()
+    repo = find_repo_root()
     statuses = {
         ".env": _seed_file(
             root / ".env",
@@ -270,7 +270,7 @@ class CairnSettings(BaseSettings):
         self.cairn_reports_dir.mkdir(parents=True, exist_ok=True)
 
         # Auto-seed default YAML templates if missing so commands work from any directory
-        repo = _find_repo_root()
+        repo = find_repo_root()
         if not self.universe_file.exists():
             _seed_file(
                 self.universe_file,

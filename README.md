@@ -23,6 +23,8 @@
 ```bash
 # 1. 全局安装可编辑 CLI（等价于 npm link，任意目录可直接运行 cairn）
 uv tool install --editable . --python 3.12
+# 后续增删 pyproject.toml 依赖后，在任意目录一行强制刷新（若后台 daemon 在跑会自动重启）：
+cairn upgrade
 
 # 2. 初始化 ~/.cairn/ 配置与数据主目录（可通过 CAIRN_HOME 环境变量自定义）
 cairn init

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import shutil
 import signal
+import subprocess
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -19,6 +21,7 @@ from cairn.backtest.metrics import BacktestResult, render_html_report
 from cairn.broker.auth import build_sdk_config_and_http, persist_env_var, register_oauth_client
 from cairn.core.config import (
     CairnSettings,
+    find_repo_root,
     init_cairn_home,
     load_settings,
     load_strategies_config,
@@ -166,6 +169,64 @@ def init_cmd(
         f"数据目录: [bold]{root / 'data'}[/bold] · 日志目录: [bold]{root / 'logs'}[/bold]\n"
         f"下一步：编辑 [cyan]{root / '.env'}[/cyan] 并运行 `cairn doctor` 验证连通。"
     )
+
+
+@app.command("upgrade")
+def upgrade_cmd(
+    source: Optional[Path] = typer.Option(None, help="源码仓库路径（留空自动定位当前 editable 工程目录）"),
+    python: str = typer.Option("3.12", help="uv tool 目标 Python 版本"),
+    restart_daemon: bool = typer.Option(True, "--restart/--no-restart", help="若后台 daemon 正在运行，更新后自动重启"),
+) -> None:
+    """强制刷新全局 cairn 可编辑安装（同步 pyproject.toml 依赖变更），并按需重启后台 daemon。"""
+    uv_bin = shutil.which("uv")
+    if not uv_bin:
+        console.print("[bold red]✗ 未找到 `uv` 命令，请先确认 uv 已安装并在 PATH 中。[/bold red]")
+        raise typer.Exit(code=1)
+
+    repo = source.expanduser().resolve() if source is not None else find_repo_root()
+    if repo is None or not (repo / "pyproject.toml").exists():
+        console.print(
+            "[bold red]✗ 无法自动定位 Cairn 源码仓库（未找到 pyproject.toml）。[/bold red]\n"
+            "请显式传入路径：`cairn upgrade --source /path/to/cairn`"
+        )
+        raise typer.Exit(code=1)
+
+    _, mgr = _build_daemon_manager()
+    st = mgr.status(clean_stale=True)
+    prev_state = st.state if (st.running and st.state is not None) else None
+
+    if prev_state is not None and restart_daemon:
+        console.print(f"[dim]检测到后台 daemon 运行中 (PID={prev_state.pid}, target={prev_state.target})，先优雅停止...[/dim]")
+        try:
+            mgr.stop(timeout=10.0)
+        except DaemonError as exc:
+            console.print(f"[bold red]✗ 停止旧 daemon 失败：{exc}[/bold red]")
+            raise typer.Exit(code=1)
+
+    cmd = [uv_bin, "tool", "install", "--editable", str(repo), "--python", python, "--reinstall"]
+    console.print(f"[cyan]正在刷新全局 cairn 命令：[/cyan][dim]{' '.join(cmd)}[/dim]")
+    res = subprocess.run(cmd, check=False)
+    if res.returncode != 0:
+        console.print(f"[bold red]✗ `uv tool install` 执行失败（exit_code={res.returncode}）。[/bold red]")
+        raise typer.Exit(code=res.returncode)
+
+    console.print(f"[bold green]✓ 全局 cairn 已强制刷新[/bold green]（源码: [dim]{repo}[/dim]）")
+
+    if prev_state is not None and restart_daemon:
+        try:
+            new_state = mgr.start(
+                prev_state.argv,
+                target=prev_state.target,
+                mode=prev_state.mode,
+                startup_wait=1.5,
+            )
+            console.print(
+                f"[bold green]✓ 已自动重启后台 daemon[/bold green] "
+                f"(PID=[bold cyan]{new_state.pid}[/bold cyan], target={new_state.target})"
+            )
+        except DaemonError as exc:
+            console.print(f"[bold red]✗ 全局命令已更新，但重启 daemon 失败：{exc}[/bold red]")
+            raise typer.Exit(code=1)
 
 
 @auth_app.command("register")
