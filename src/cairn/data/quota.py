@@ -106,6 +106,23 @@ class StateDatabase:
                     message TEXT NOT NULL DEFAULT '',
                     created_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS symbol_catalog (
+                    symbol TEXT PRIMARY KEY,
+                    code TEXT NOT NULL,
+                    market TEXT NOT NULL,
+                    name_zh TEXT NOT NULL DEFAULT '',
+                    name_en TEXT NOT NULL DEFAULT '',
+                    pinyin TEXT NOT NULL DEFAULT '',
+                    asset_type TEXT NOT NULL DEFAULT 'STOCK',
+                    source TEXT NOT NULL DEFAULT '',
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_symbol_catalog_market
+                    ON symbol_catalog(market);
+                CREATE INDEX IF NOT EXISTS idx_symbol_catalog_code
+                    ON symbol_catalog(code);
                 """
             )
 
@@ -344,6 +361,186 @@ class StateDatabase:
                 updated_at=datetime.fromisoformat(row["updated_at"]),
             )
             for row in rows
+        ]
+
+    # --- Symbol Directory Catalog (CN / HK / US Search & Autocomplete) ---
+
+    def upsert_catalog_entries(self, entries: list[dict[str, Any]]) -> int:
+        """Bulk upsert security directory rows while preserving non-empty zh/en/pinyin fields."""
+        if not entries:
+            return 0
+        now_iso = datetime.now(timezone.utc).isoformat()
+        rows: list[tuple[str, str, str, str, str, str, str, str, str]] = []
+        for item in entries:
+            sym = str(item.get("symbol") or "").strip().upper()
+            if not sym or "." not in sym:
+                continue
+            code = str(item.get("code") or sym.split(".", 1)[0]).strip().upper()
+            market = str(item.get("market") or "").strip().upper()
+            if not market:
+                continue
+            rows.append(
+                (
+                    sym,
+                    code,
+                    market,
+                    str(item.get("name_zh") or "").strip(),
+                    str(item.get("name_en") or "").strip(),
+                    str(item.get("pinyin") or "").strip().upper(),
+                    str(item.get("asset_type") or "STOCK").strip().upper(),
+                    str(item.get("source") or "").strip(),
+                    str(item.get("updated_at") or now_iso),
+                )
+            )
+        if not rows:
+            return 0
+        with self._connect() as conn:
+            conn.executemany(
+                """
+                INSERT INTO symbol_catalog
+                    (symbol, code, market, name_zh, name_en, pinyin, asset_type, source, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(symbol) DO UPDATE SET
+                    code = excluded.code,
+                    market = excluded.market,
+                    name_zh = CASE WHEN excluded.name_zh != '' THEN excluded.name_zh ELSE symbol_catalog.name_zh END,
+                    name_en = CASE WHEN excluded.name_en != '' THEN excluded.name_en ELSE symbol_catalog.name_en END,
+                    pinyin = CASE WHEN excluded.pinyin != '' THEN excluded.pinyin ELSE symbol_catalog.pinyin END,
+                    asset_type = CASE WHEN excluded.asset_type != '' THEN excluded.asset_type ELSE symbol_catalog.asset_type END,
+                    source = CASE WHEN excluded.source != '' THEN excluded.source ELSE symbol_catalog.source END,
+                    updated_at = excluded.updated_at
+                """,
+                rows,
+            )
+        return len(rows)
+
+    def get_catalog_stats(self) -> dict[str, Any]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT market, COUNT(*) AS cnt, MAX(updated_at) AS latest
+                FROM symbol_catalog
+                GROUP BY market
+                """
+            ).fetchall()
+        by_market: dict[str, int] = {}
+        total = 0
+        latest: str | None = None
+        for r in rows:
+            mkt = str(r["market"])
+            cnt = int(r["cnt"])
+            by_market[mkt] = cnt
+            total += cnt
+            ts = r["latest"]
+            if ts and (latest is None or str(ts) > latest):
+                latest = str(ts)
+        return {
+            "total": total,
+            "by_market": by_market,
+            "updated_at": latest,
+        }
+
+    def lookup_catalog_names(self, symbols: list[str]) -> dict[str, str]:
+        """Resolve display names for a specific list of symbols from symbol_catalog."""
+        clean = [s.strip().upper() for s in symbols if s and s.strip()]
+        if not clean:
+            return {}
+        placeholders = ",".join("?" for _ in clean)
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT symbol, name_zh, name_en
+                FROM symbol_catalog
+                WHERE symbol IN ({placeholders})
+                """,
+                clean,
+            ).fetchall()
+        out: dict[str, str] = {}
+        for r in rows:
+            name = (r["name_zh"] or r["name_en"] or "").strip()
+            if name:
+                out[str(r["symbol"]).upper()] = name
+        return out
+
+    def search_symbol_catalog(
+        self,
+        query: str,
+        *,
+        market: str | None = None,
+        limit: int = 20,
+    ) -> list[dict[str, Any]]:
+        """Search cached CN/HK/US symbols by code, symbol, Chinese/English name, or pinyin."""
+        q = query.strip()
+        if not q:
+            return []
+        q_upper = q.upper()
+        q_like = f"%{q}%"
+        q_upper_like = f"%{q_upper}%"
+        q_prefix = f"{q}%"
+        q_upper_prefix = f"{q_upper}%"
+        # For HK numeric queries like "00700" also match stripped code "700"
+        q_stripped = q_upper.lstrip("0") or q_upper
+
+        where_parts = [
+            "(symbol LIKE ? OR code LIKE ? OR code = ? OR name_zh LIKE ? OR UPPER(name_en) LIKE ? OR pinyin LIKE ?)"
+        ]
+        params: list[Any] = [q_upper_like, q_upper_like, q_stripped, q_like, q_upper_like, q_upper_like]
+        if market and market.upper() in ("CN", "HK", "US"):
+            where_parts.append("market = ?")
+            params.append(market.upper())
+
+        sql = f"""
+            SELECT symbol, code, market, name_zh, name_en, pinyin, asset_type, source
+            FROM symbol_catalog
+            WHERE {' AND '.join(where_parts)}
+            ORDER BY
+                CASE
+                    WHEN symbol = ? OR code = ? OR code = ? OR name_zh = ? THEN 0
+                    WHEN pinyin = ? THEN 1
+                    WHEN code LIKE ? OR symbol LIKE ? OR name_zh LIKE ? OR pinyin LIKE ? THEN 2
+                    WHEN UPPER(name_en) LIKE ? THEN 3
+                    ELSE 4
+                END ASC,
+                CASE asset_type
+                    WHEN 'STOCK' THEN 0
+                    WHEN 'ETF' THEN 1
+                    WHEN 'INDEX' THEN 2
+                    ELSE 3
+                END ASC,
+                LENGTH(symbol) ASC,
+                symbol ASC
+            LIMIT ?
+        """
+        params.extend(
+            [
+                q_upper,
+                q_upper,
+                q_stripped,
+                q,
+                q_upper,
+                q_upper_prefix,
+                q_upper_prefix,
+                q_prefix,
+                q_upper_prefix,
+                q_upper_prefix,
+                max(1, min(limit, 100)),
+            ]
+        )
+        with self._connect() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        return [
+            {
+                "symbol": str(r["symbol"]),
+                "code": str(r["code"]),
+                "market": str(r["market"]),
+                "name": (str(r["name_zh"]) or str(r["name_en"])).strip(),
+                "name_zh": str(r["name_zh"]),
+                "name_en": str(r["name_en"]),
+                "pinyin": str(r["pinyin"]),
+                "asset_type": str(r["asset_type"]),
+                "source": str(r["source"]),
+            }
+            for r in rows
         ]
 
     # --- Corporate Actions ---

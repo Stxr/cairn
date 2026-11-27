@@ -9,6 +9,7 @@ import {
   createChart,
   createSeriesMarkers,
   type IChartApi,
+  type LogicalRange,
   type SeriesMarker,
   type Time,
   type UTCTimestamp,
@@ -16,8 +17,12 @@ import {
 import { Eye, EyeOff, Maximize2 } from "lucide-react";
 import type { BarPoint, FillRecord, IndicatorSeriesData } from "../../types/api";
 
+const EMPTY_FILLS: FillRecord[] = [];
+const EMPTY_INDICATORS: Record<string, IndicatorSeriesData> = {};
+
 interface KlineChartProps {
   symbol: string;
+  symbolName?: string;
   period: string;
   timezone?: string;
   bars: BarPoint[];
@@ -54,19 +59,26 @@ function formatBarTime(epochSec: number, tz?: string): string {
 
 export function KlineChart({
   symbol,
+  symbolName,
   period,
   timezone,
   bars,
-  fills = [],
-  indicators = {},
+  fills = EMPTY_FILLS,
+  indicators = EMPTY_INDICATORS,
   focusTime = null,
   height = 500,
 }: KlineChartProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const chartRef = useRef<IChartApi | null>(null);
+  const lastSeriesKeyRef = useRef<string | null>(null);
+  const savedRangeRef = useRef<LogicalRange | null>(null);
   const [showMarkers, setShowMarkers] = useState(true);
   const [showIndicators, setShowIndicators] = useState(true);
   const [hoverBar, setHoverBar] = useState<BarPoint | null>(null);
+
+  const firstBarTime = bars.length > 0 ? bars[0].time : "";
+  const lastBarTime = bars.length > 0 ? bars[bars.length - 1].time : "";
+  const seriesKey = `${symbol}|${period}|${bars.length}|${firstBarTime}|${lastBarTime}`;
 
   const barMap = useMemo(() => {
     const map = new Map<number, BarPoint>();
@@ -308,23 +320,31 @@ export function KlineChart({
       panes[2].setHeight(110);
     }
 
-    // Default visible range: show last ~240 bars for intraday clarity, or fit all if smaller
-    if (bars.length > 260) {
-      chart.timeScale().setVisibleLogicalRange({
-        from: bars.length - 240,
-        to: bars.length + 6,
-      });
+    // Preserve user zoom/pan when rebuilding the same series (e.g. toggling indicators/markers or adjust mode);
+    // otherwise initialize to last ~240 bars for intraday clarity, or fit all if smaller.
+    const isSameSeries = lastSeriesKeyRef.current === seriesKey;
+    lastSeriesKeyRef.current = seriesKey;
+    if (isSameSeries && savedRangeRef.current) {
+      chart.timeScale().setVisibleLogicalRange(savedRangeRef.current);
     } else {
-      chart.timeScale().fitContent();
+      savedRangeRef.current = null;
+      if (bars.length > 260) {
+        chart.timeScale().setVisibleLogicalRange({
+          from: bars.length - 240,
+          to: bars.length + 6,
+        });
+      } else {
+        chart.timeScale().fitContent();
+      }
     }
 
     chart.subscribeCrosshairMove((param) => {
       if (!param.time || typeof param.time !== "number") {
-        setHoverBar(null);
+        setHoverBar((prev) => (prev === null ? prev : null));
         return;
       }
-      const found = barMap.get(param.time);
-      setHoverBar(found ?? null);
+      const found = barMap.get(param.time) ?? null;
+      setHoverBar((prev) => (prev?.time === found?.time ? prev : found));
     });
 
     const observer = new ResizeObserver((entries) => {
@@ -337,11 +357,15 @@ export function KlineChart({
     observer.observe(el);
 
     return () => {
+      const currentRange = chart.timeScale().getVisibleLogicalRange();
+      if (currentRange) {
+        savedRangeRef.current = currentRange;
+      }
       observer.disconnect();
       chart.remove();
       chartRef.current = null;
     };
-  }, [bars, fills, mainIndicators, subIndicators, showIndicators, showMarkers, timezone, height, barMap]);
+  }, [seriesKey, bars, fills, mainIndicators, subIndicators, showIndicators, showMarkers, timezone, height, barMap]);
 
   // Smooth jump to clicked trade/signal timestamp
   useEffect(() => {
@@ -366,7 +390,10 @@ export function KlineChart({
       <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 border-b border-slate-800/70 bg-slate-900/50">
         <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs">
           <div className="flex items-center gap-2">
-            <span className="font-semibold text-slate-100 tracking-wide">{symbol}</span>
+            <span className="font-semibold text-slate-100 tracking-wide font-mono-num">{symbol}</span>
+            {symbolName && (
+              <span className="text-slate-300 font-medium">{symbolName}</span>
+            )}
             <span className="px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 font-mono-num text-[11px]">
               {period}
             </span>

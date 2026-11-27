@@ -84,14 +84,15 @@ pnpm --dir web dev
    - 通过 Longbridge `AsyncContentContext` 与 `AsyncQuoteContext` 实时展示港/美/A 三地**市场温度计（温度/估值/情绪）**、个股**长桥实时资讯**与**社区热议**（带 180s TTL 缓存）。
    - 内置**可插拔 AI 深度研判**面板（通过 `LLMProvider` 抽象与具体厂商解耦，当前默认 Google Gemini，`CAIRN_AI_PROVIDER=gemini`），一键综合 K 线量价特征（VWAP/RVOL/CMF/MFI/OBV）+ 长桥资讯输出结构化方向评级、量价诊断、资讯催化、支撑/阻力位与风险提示，并支持**一键套用推荐策略跳转回测**。
 4. **缓存与配额（Cache & Quota）**
-   - 内置「在线增量同步」工具条，可直接在网页一键回补全部 `universe.yaml` 或指定标的的历史 K 线。
+   - 内置「在线增量同步」工具条，支持按中文简称 / 英文 / 代码多标的自动补全（如 `工业富联`、`中际旭创`、`AMD`），支持 7 天 / 15 天 / 30 天 / 90 天 / 1 年 / 3 年 / 8 年及自定义日期区间回补（长周期每 20,000 根自动分段落盘支持断点续传，3 年升档 8 年自动探测头部历史）。
+   - 内置「三地名称目录」一键同步（等价于 `cairn catalog sync` 或 `uv run python scripts/sync_symbol_catalog.py`），将港/美/A 全市场股票与 ETF 目录缓存到本地 SQLite `symbol_catalog`（零 Longbridge 配额消耗），并在未命中时自动走免费在线联想兜底并写回缓存。
    - 展示 `sync_coverage` 本地确定性缓存水位线、Parquet Zstd 磁盘占用、以及本月免费独立标的配额账本（`used / 380`，官方上限 400）。
    - 内置交互式历史 K 线浏览器，支持实时切换前复权/不复权查看分红除权前后价格曲线。
-4. **实时监控看板（Live Monitor）**
+5. **实时监控看板（Live Monitor）**
    - 支持**网页一键启动 / 停止 `QuoteHub` 实时监控**（安全锁定 `SIGNAL_ONLY`）与**飞书 WS 机器人**，内置 `data/.monitor.lock` 跨进程单 WebSocket 防冲突锁（如终端已跑 `cairn monitor`，自动切换为只读实时观测）。
    - 通过 SSE（`/api/monitor/stream`，默认 3 秒间隔）持续推送最新快照、三地观察池最新价与**实时确认 K 线 / 系统事件流**。
    - 支持一键发送测试通知，实时查看 `signals_log` 信号审计流与 `orders_log` 风控流水，点击任意历史信号可一键跳转 K 线复盘。
-5. **连接与体检（System & Doctor）**
+6. **连接与体检（System & Doctor）**
    - 管理 Longbridge 连接状态（OAuth 2.0 一键注册授权 / Token 凭证切换 / `cn|hk|global` 节点热切换）。
    - 一键运行全链路 **Doctor 系统体检**（Member ID、Quote Level、账户资产、已激活 OpenAPI 行情权限包、港/美/A 三地实时探针）。
    - 内置推送通道联调（`notify-test`）与外部已查标的月度配额补登（`quota seed`）。
@@ -110,7 +111,9 @@ pnpm --dir web dev
 | `POST /api/auth/token` | 保存 API Token 模式凭证至 `.env` 并热生效 |
 | `POST /api/auth/prefs` | 热更新接入节点（`auto|cn|hk|global`）与夜盘开关 |
 | `POST /api/auth/doctor` | 运行全链路系统体检（等价于 `cairn doctor`） |
-| `GET /api/cache` | 本地 Parquet 缓存水位线、静态元数据与观察池标的列表 |
+| `GET /api/cache` | 本地 Parquet 缓存水位线、静态元数据、名称映射、目录统计与观察池标的列表 |
+| `GET /api/symbols/search` | 三地标的自动补全检索（优先缓存/观察池 → 本地 SQLite `symbol_catalog` → 免费在线联想兜底并回写缓存） |
+| `GET /api/catalog/status` / `POST /api/catalog/sync` | 查询或同步港/美/A 全市场证券名称目录到本地 SQLite（零 Longbridge 配额消耗） |
 | `POST /api/sync` | 缓存优先增量同步指定标的或观察池行情（HTTP 通道） |
 | `GET /api/quota` / `POST /api/quota/seed` | 查询或手动补登当月独立标的配额账本 |
 | `GET /api/bars` | 按标的/周期/时段/复权口径查询本地历史 K 线 |

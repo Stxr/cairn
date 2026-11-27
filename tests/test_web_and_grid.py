@@ -331,3 +331,106 @@ def test_web_api_auto_sync_on_cache_miss_and_manual_sync(tmp_path: Path) -> None
     assert r_sync.status_code == 200
     assert r_sync.json()["total_fetched_bars"] == 120
     assert sync_calls == ["700.HK", "AAPL.US"]
+
+
+def test_symbol_catalog_normalization_and_search_api(tmp_path: Path) -> None:
+    from cairn.data.catalog import (
+        _map_suggest_row,
+        _parse_nasdaq_pipe_file,
+        normalize_cn_symbol,
+        normalize_hk_code,
+        normalize_us_symbol,
+    )
+
+    assert normalize_hk_code("00700") == "700"
+    assert normalize_hk_code("09988") == "9988"
+    assert normalize_cn_symbol("601138", 1) == ("601138.SH", "601138")
+    assert normalize_cn_symbol("300308", 0) == ("300308.SZ", "300308")
+    assert normalize_us_symbol("BRK/B") == ("BRK.B.US", "BRK.B")
+
+    nasdaq_sample = (
+        "Symbol|Security Name|Market Category|Test Issue|Financial Status|Round Lot Size|ETF|NextShares\n"
+        "AMD|Advanced Micro Devices, Inc. - Common Stock|Q|N|N|100|N|N\n"
+        "QQQ|Invesco QQQ Trust, Series 1|G|N|N|100|Y|N\n"
+        "ZVZZT|NASDAQ TEST STOCK|G|Y|N|100|N|N\n"
+        "File Creation Time: 1127202612:00|||||||\n"
+    )
+    parsed = _parse_nasdaq_pipe_file(nasdaq_sample, is_nasdaq=True)
+    assert [p["symbol"] for p in parsed] == ["AMD.US", "QQQ.US"]
+    assert parsed[0]["name_en"] == "Advanced Micro Devices, Inc."
+    assert parsed[1]["asset_type"] == "ETF"
+
+    mapped_cn = _map_suggest_row(
+        {"Code": "601138", "Name": "工业富联", "MktNum": "1", "Classify": "AStock", "PinYin": "GYFL"}
+    )
+    assert mapped_cn is not None and mapped_cn["symbol"] == "601138.SH" and mapped_cn["pinyin"] == "GYFL"
+    assert _map_suggest_row({"Code": "831969", "Name": "埃蒙迪", "MktNum": "0", "Classify": "NEEQ"}) is None
+
+    settings = CairnSettings(
+        CAIRN_HOME=tmp_path,
+        CAIRN_DATA_DIR=tmp_path / "data",
+        CAIRN_REPORTS_DIR=tmp_path / "reports",
+    )
+    settings.ensure_dirs()
+    state_db = StateDatabase(settings.cairn_data_dir / "cairn_state.sqlite")
+    store = MarketDataStore(settings.cairn_data_dir, state_db)
+    state_db.upsert_catalog_entries(
+        [
+            {
+                "symbol": "601138.SH",
+                "code": "601138",
+                "market": "CN",
+                "name_zh": "工业富联",
+                "pinyin": "GYFL",
+                "asset_type": "STOCK",
+                "source": "eastmoney",
+            },
+            {
+                "symbol": "300308.SZ",
+                "code": "300308",
+                "market": "CN",
+                "name_zh": "中际旭创",
+                "pinyin": "ZJXC",
+                "asset_type": "STOCK",
+                "source": "eastmoney",
+            },
+            {
+                "symbol": "AMD.US",
+                "code": "AMD",
+                "market": "US",
+                "name_zh": "超威半导体",
+                "name_en": "Advanced Micro Devices, Inc.",
+                "pinyin": "CWBDT",
+                "asset_type": "STOCK",
+                "source": "nasdaqtrader",
+            },
+        ]
+    )
+
+    app = create_app(
+        settings=settings,
+        state_db=state_db,
+        store=store,
+        universe_path=Path("config/universe.yaml"),
+        strategies_path=Path("config/strategies.yaml"),
+        dist_dir=tmp_path / "nonexistent_dist",
+    )
+    client = TestClient(app)
+
+    r_status = client.get("/api/catalog/status")
+    assert r_status.status_code == 200
+    assert r_status.json()["total"] == 3
+
+    # Search by Chinese name, ticker, and pinyin offline (allow_online=false)
+    r_cn = client.get("/api/symbols/search", params={"q": "工业富联", "allow_online": "false"})
+    assert r_cn.status_code == 200
+    assert r_cn.json()["items"][0]["symbol"] == "601138.SH"
+
+    r_cn2 = client.get("/api/symbols/search", params={"q": "中际旭创", "allow_online": "false"})
+    assert r_cn2.status_code == 200
+    assert r_cn2.json()["items"][0]["symbol"] == "300308.SZ"
+
+    r_us = client.get("/api/symbols/search", params={"q": "AMD", "allow_online": "false"})
+    assert r_us.status_code == 200
+    assert r_us.json()["items"][0]["symbol"] == "AMD.US"
+    assert r_us.json()["items"][0]["name"] == "超威半导体"

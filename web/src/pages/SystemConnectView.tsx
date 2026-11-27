@@ -14,20 +14,97 @@ import {
   Stethoscope,
 } from "lucide-react";
 import { KpiCard } from "../components/ui/KpiCard";
+import { Select, type SelectOption } from "../components/ui/Select";
+import { SymbolInput } from "../components/ui/SymbolInput";
 import { api, formatIsoShort } from "../lib/api";
 import type { AiStatus, AuthStatus, DoctorReport, NotifyTestResponse } from "../types/api";
 
 interface SystemConnectViewProps {
   authStatus: AuthStatus | null;
   aiStatus?: AiStatus | null;
+  symbolNames?: Record<string, string>;
   onOpenAuthModal: () => void;
+  onResolveSymbolName?: (symbol: string, name: string) => void;
   onDataChanged: () => void;
+}
+
+interface QuoteLevelEntry {
+  code: string;
+  level: string;
+  raw: string;
+}
+
+interface ParsedQuoteLevel {
+  summary: string;
+  entries: QuoteLevelEntry[];
+}
+
+const REGION_OPTIONS: SelectOption<string>[] = [
+  { value: "auto", label: "auto (自动)" },
+  { value: "cn", label: "cn (大陆直连)" },
+  { value: "hk", label: "hk (香港)" },
+  { value: "global", label: "global (全球)" },
+];
+
+const QUOTE_LEVEL_RANK: Record<string, number> = {
+  LV2: 4,
+  LV1: 3,
+  BMP: 2,
+  LV0: 1,
+};
+
+function parseQuoteLevel(raw: string): ParsedQuoteLevel {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { summary: "—", entries: [] };
+  }
+  if (!trimmed.includes(";") && !trimmed.includes("|")) {
+    return { summary: trimmed, entries: [] };
+  }
+
+  const entries: QuoteLevelEntry[] = trimmed
+    .split(";")
+    .map((seg) => seg.trim())
+    .filter(Boolean)
+    .map((seg) => {
+      const colonIdx = seg.indexOf(":");
+      const code = colonIdx >= 0 ? seg.slice(0, colonIdx).trim() : "";
+      const body = colonIdx >= 0 ? seg.slice(colonIdx + 1).trim() : seg;
+      const tokens = body
+        .split("|")
+        .map((t) => t.trim())
+        .filter(Boolean);
+      const level = tokens[tokens.length - 1] ?? body;
+      return {
+        code: code || tokens[0] || seg,
+        level,
+        raw: seg,
+      };
+    });
+
+  if (entries.length === 0) {
+    return { summary: trimmed, entries: [] };
+  }
+
+  let bestLevel = entries[0].level;
+  let bestRank = QUOTE_LEVEL_RANK[bestLevel.toUpperCase()] ?? 0;
+  for (const entry of entries) {
+    const rank = QUOTE_LEVEL_RANK[entry.level.toUpperCase()] ?? 0;
+    if (rank > bestRank) {
+      bestRank = rank;
+      bestLevel = entry.level;
+    }
+  }
+
+  return { summary: bestLevel, entries };
 }
 
 export function SystemConnectView({
   authStatus,
   aiStatus,
+  symbolNames,
   onOpenAuthModal,
+  onResolveSymbolName,
   onDataChanged,
 }: SystemConnectViewProps) {
   const [doctorLoading, setDoctorLoading] = useState(false);
@@ -172,17 +249,16 @@ export function SystemConnectView({
 
             <div className="flex items-center justify-between gap-2 pt-1">
               <span className="text-[11px] text-slate-400">接入区域节点</span>
-              <select
+              <Select
+                className="w-40"
+                align="right"
                 disabled={regionBusy}
                 value={authStatus?.region ?? "auto"}
-                onChange={(e) => void handleChangeRegion(e.target.value)}
-                className="rounded-md border border-slate-700/80 bg-slate-900 px-2.5 py-1 text-xs text-slate-100 font-mono-num"
-              >
-                <option value="auto">auto (自动)</option>
-                <option value="cn">cn (大陆直连)</option>
-                <option value="hk">hk (香港)</option>
-                <option value="global">global (全球)</option>
-              </select>
+                options={REGION_OPTIONS}
+                onChange={(val) => void handleChangeRegion(val)}
+                buttonClassName="px-2.5 py-1 font-mono-num"
+                ariaLabel="接入区域节点"
+              />
             </div>
           </div>
 
@@ -288,11 +364,17 @@ export function SystemConnectView({
               发送一条自检信号，同时验证终端日志、macOS 桌面通知与飞书自建应用交互卡片送达情况。
             </p>
             <div className="flex gap-2">
-              <input
+              <SymbolInput
+                className="flex-1 min-w-0"
+                inputClassName="py-1.5"
                 value={testSymbol}
-                onChange={(e) => setTestSymbol(e.target.value.toUpperCase())}
-                placeholder="测试标的如 600519.SH"
-                className="flex-1 rounded-lg border border-slate-700/80 bg-slate-900/90 px-3 py-1.5 text-xs text-slate-100 font-mono-num"
+                symbolName={symbolNames?.[testSymbol.trim().toUpperCase()]}
+                onChange={setTestSymbol}
+                onSelectItem={(item) => {
+                  if (item.name) onResolveSymbolName?.(item.symbol, item.name);
+                }}
+                onCatalogSynced={onDataChanged}
+                placeholder="测试标的如 贵州茅台 / 600519.SH"
               />
               <button
                 type="button"
@@ -398,22 +480,69 @@ export function SystemConnectView({
         )}
 
         {doctorReport ? (
-          <div className="space-y-4">
-            <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
-              <KpiCard label="Member ID" value={doctorReport.member_id} sublabel={`体检于 ${formatIsoShort(doctorReport.checked_at)}`} tone="accent" />
-              <KpiCard label="Quote Level" value={doctorReport.quote_level} sublabel={`认证: ${doctorReport.auth_mode}`} tone="positive" />
-              <KpiCard
-                label="月度配额账本"
-                value={`${doctorReport.quota.used} / ${doctorReport.quota.budget}`}
-                sublabel={`本地缓存 ${doctorReport.disk_usage_mb.toFixed(2)} MB`}
-              />
-              <KpiCard
-                label="安全执行模式"
-                value={doctorReport.execution_mode.toUpperCase()}
-                sublabel="A 股硬锁定只读"
-                tone="positive"
-              />
-            </div>
+          (() => {
+            const parsedQuoteLevel = parseQuoteLevel(doctorReport.quote_level);
+            return (
+              <div className="space-y-4">
+                <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+                  <KpiCard
+                    label="Member ID"
+                    value={doctorReport.member_id}
+                    sublabel={`体检于 ${formatIsoShort(doctorReport.checked_at)}`}
+                    tone="accent"
+                  />
+                  <KpiCard
+                    label="Quote Level"
+                    value={parsedQuoteLevel.summary}
+                    valueTitle={doctorReport.quote_level}
+                    sublabel={
+                      parsedQuoteLevel.entries.length > 0
+                        ? `认证: ${doctorReport.auth_mode} · ${parsedQuoteLevel.entries.length} 路档位`
+                        : `认证: ${doctorReport.auth_mode}`
+                    }
+                    tone="positive"
+                  />
+                  <KpiCard
+                    label="月度配额账本"
+                    value={`${doctorReport.quota.used} / ${doctorReport.quota.budget}`}
+                    sublabel={`本地缓存 ${doctorReport.disk_usage_mb.toFixed(2)} MB`}
+                  />
+                  <KpiCard
+                    label="安全执行模式"
+                    value={doctorReport.execution_mode.toUpperCase()}
+                    sublabel="A 股硬锁定只读"
+                    tone="positive"
+                  />
+                </div>
+
+                {parsedQuoteLevel.entries.length > 0 && (
+                  <div className="rounded-lg border border-slate-800/80 bg-slate-900/45 px-3.5 py-2.5 space-y-2">
+                    <div className="text-[11px] font-medium text-slate-400">
+                      行情档位明细 ({parsedQuoteLevel.entries.length})
+                    </div>
+                    <div className="flex flex-wrap gap-1.5 font-mono-num text-[11px]">
+                      {parsedQuoteLevel.entries.map((entry) => {
+                        const lv = entry.level.toUpperCase();
+                        const badgeCls =
+                          lv === "LV2" || lv === "LV1"
+                            ? "bg-emerald-500/12 text-emerald-300 border-emerald-500/30"
+                            : lv === "BMP"
+                            ? "bg-amber-500/12 text-amber-300 border-amber-500/30"
+                            : "bg-slate-800/80 text-slate-400 border-slate-700/80";
+                        return (
+                          <span
+                            key={`${entry.code}-${entry.raw}`}
+                            title={entry.raw}
+                            className={`inline-flex items-center gap-1.5 rounded-md border px-2 py-0.5 ${badgeCls}`}
+                          >
+                            <span className="text-slate-300">{entry.code}</span>
+                            <span className="font-semibold">{entry.level}</span>
+                          </span>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
 
             {doctorReport.balances.length > 0 && (
               <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
@@ -475,19 +604,29 @@ export function SystemConnectView({
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-800/60 font-mono-num">
-                    {doctorReport.probe_quotes.map((q) => (
-                      <tr key={q.symbol}>
-                        <td className="px-3 py-2 font-semibold text-slate-100">{q.symbol}</td>
-                        <td className="px-3 py-2 text-right text-emerald-400">{q.last_done}</td>
-                        <td className="px-3 py-2 text-right text-slate-300">{q.volume.toLocaleString()}</td>
-                        <td className="px-3 py-2 text-slate-400 text-[11px]">{q.timestamp}</td>
-                      </tr>
-                    ))}
+                    {doctorReport.probe_quotes.map((q) => {
+                      const qName = symbolNames?.[q.symbol.toUpperCase()];
+                      return (
+                        <tr key={q.symbol}>
+                          <td className="px-3 py-2">
+                            <span className="font-semibold text-slate-100">{q.symbol}</span>
+                            {qName && (
+                              <span className="ml-1.5 text-[11px] text-slate-400 font-sans">{qName}</span>
+                            )}
+                          </td>
+                          <td className="px-3 py-2 text-right text-emerald-400">{q.last_done}</td>
+                          <td className="px-3 py-2 text-right text-slate-300">{q.volume.toLocaleString()}</td>
+                          <td className="px-3 py-2 text-slate-400 text-[11px]">{q.timestamp}</td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>
             </div>
           </div>
+            );
+          })()
         ) : (
           <div className="rounded-lg border border-dashed border-slate-800 bg-slate-900/30 py-10 text-center text-xs text-slate-500">
             点击右上角「立即运行系统体检」检查 Longbridge 账户权限与港/美/A 三地行情连通状态

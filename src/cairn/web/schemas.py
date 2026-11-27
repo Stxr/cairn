@@ -120,3 +120,7 @@ class AiConfigUpdateRequest(BaseModel):
     provider: str | None = Field(default=None, description="AI Provider，如 gemini")
     model: str | None = Field(default=None, description="默认模型 ID，如 gemini-4-neon")
     thinking_level: str | None = Field(default=None, description="推理思考档位: low | medium | high | off")
+
+
+class CatalogSyncRequest(BaseModel):
+    markets: list[str] = Field(default_factory=lambda: ["CN", "HK", "US"])

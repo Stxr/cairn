@@ -1,10 +1,13 @@
 import { useEffect, useMemo, useState } from "react";
-import { AlertTriangle, ArrowUpRight, CloudDownload, Database, Gauge, HardDrive, Layers, Loader2, Search } from "lucide-react";
+import { AlertTriangle, ArrowUpRight, CloudDownload, Database, Gauge, HardDrive, Info, Layers, Loader2, RefreshCw, Search } from "lucide-react";
 import { KlineChart } from "../components/charts/KlineChart";
 import { KpiCard } from "../components/ui/KpiCard";
+import { Select, type SelectOption } from "../components/ui/Select";
+import { SymbolMultiInput } from "../components/ui/SymbolInput";
 import { api, formatIsoShort, marketBadgeStyle } from "../lib/api";
 import type {
   AdjustMode,
+  BarPoint,
   BarsResponse,
   CacheItem,
   CacheResponse,
@@ -14,14 +17,48 @@ import type {
   WorkbenchPreset,
 } from "../types/api";
 
+const EMPTY_BARS: BarPoint[] = [];
+
+const SYNC_PERIOD_OPTIONS: SelectOption<Period>[] = [
+  { value: "1m", label: "周期: 1m", hint: "1 分钟" },
+  { value: "5m", label: "周期: 5m", hint: "5 分钟" },
+  { value: "15m", label: "周期: 15m", hint: "15 分钟" },
+  { value: "30m", label: "周期: 30m", hint: "30 分钟" },
+  { value: "1h", label: "周期: 1h", hint: "1 小时" },
+  { value: "day", label: "周期: day", hint: "日线" },
+  { value: "week", label: "周期: week", hint: "周线" },
+];
+
+type SyncRangePreset = "7" | "15" | "30" | "90" | "365" | "1095" | "2920" | "custom";
+
+const SYNC_RANGE_OPTIONS: SelectOption<SyncRangePreset>[] = [
+  { value: "7", label: "回补 7 天", hint: "短期" },
+  { value: "15", label: "回补 15 天", hint: "默认" },
+  { value: "30", label: "回补 30 天", hint: "1 个月" },
+  { value: "90", label: "回补 90 天", hint: "1 季度" },
+  { value: "365", label: "回补 1 年", hint: "365 天" },
+  { value: "1095", label: "回补 3 年", hint: "免费/开户上限" },
+  { value: "2920", label: "回补 8 年", hint: "≥8万HKD档位" },
+  { value: "custom", label: "自定义区间…", hint: "按日期" },
+];
+
 interface CacheQuotaViewProps {
   cacheData: CacheResponse | null;
   quotaData: QuotaResponse | null;
+  symbolNames?: Record<string, string>;
   onJumpBacktest: (preset: WorkbenchPreset) => void;
+  onResolveSymbolName?: (symbol: string, name: string) => void;
   onDataChanged?: () => void;
 }
 
-export function CacheQuotaView({ cacheData, quotaData, onJumpBacktest, onDataChanged }: CacheQuotaViewProps) {
+export function CacheQuotaView({
+  cacheData,
+  quotaData,
+  symbolNames,
+  onJumpBacktest,
+  onResolveSymbolName,
+  onDataChanged,
+}: CacheQuotaViewProps) {
   const [search, setSearch] = useState("");
   const [selected, setSelected] = useState<CacheItem | null>(null);
   const [adjust, setAdjust] = useState<AdjustMode>("forward");
@@ -29,26 +66,52 @@ export function CacheQuotaView({ cacheData, quotaData, onJumpBacktest, onDataCha
   const [loadingBars, setLoadingBars] = useState(false);
 
   // Online sync toolbar state
-  const [syncSymbolsInput, setSyncSymbolsInput] = useState("");
+  const [syncSymbols, setSyncSymbols] = useState<string[]>([]);
   const [syncPeriod, setSyncPeriod] = useState<Period>("1m");
-  const [syncDays, setSyncDays] = useState<number>(15);
+  const [syncRange, setSyncRange] = useState<SyncRangePreset>("15");
+  const [syncStartDate, setSyncStartDate] = useState<string>("");
+  const [syncEndDate, setSyncEndDate] = useState<string>("");
   const [syncing, setSyncing] = useState(false);
   const [syncResult, setSyncResult] = useState<SyncResponse | null>(null);
   const [syncError, setSyncError] = useState<string | null>(null);
+  const [catalogSyncing, setCatalogSyncing] = useState(false);
+  const [catalogMsg, setCatalogMsg] = useState<string | null>(null);
+
+  const isMultiYearSync = syncRange === "1095" || syncRange === "2920" || syncRange === "custom";
+  const isIntradaySyncPeriod = ["1m", "5m", "15m", "30m", "1h"].includes(syncPeriod);
+
+  const handleSyncCatalog = async () => {
+    setCatalogSyncing(true);
+    setCatalogMsg(null);
+    try {
+      const res = await api.syncCatalog();
+      const parts = Object.entries(res.by_market)
+        .map(([k, v]) => `${k} ${v.toLocaleString()}`)
+        .join(" · ");
+      setCatalogMsg(`三地证券目录已更新：共 ${res.total_catalog_size.toLocaleString()} 只（${parts}）`);
+      onDataChanged?.();
+    } catch (err) {
+      setCatalogMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setCatalogSyncing(false);
+    }
+  };
 
   const handleSyncNow = async () => {
+    if (syncRange === "custom" && !syncStartDate) {
+      setSyncError("自定义区间请先选择起始日期");
+      return;
+    }
     setSyncing(true);
     setSyncError(null);
     setSyncResult(null);
     try {
-      const syms = syncSymbolsInput
-        .split(/[,\s]+/)
-        .map((s) => s.trim().toUpperCase())
-        .filter(Boolean);
       const res = await api.syncData({
-        symbols: syms.length > 0 ? syms : null,
+        symbols: syncSymbols.length > 0 ? syncSymbols : null,
         period: syncPeriod,
-        days: syncDays,
+        days: syncRange === "custom" ? 15 : Number(syncRange),
+        start: syncRange === "custom" ? syncStartDate : null,
+        end: syncRange === "custom" && syncEndDate ? syncEndDate : null,
       });
       setSyncResult(res);
       onDataChanged?.();
@@ -79,15 +142,19 @@ export function CacheQuotaView({ cacheData, quotaData, onJumpBacktest, onDataCha
     }
   }, [items, selected]);
 
+  const selectedSymbol = selected?.symbol;
+  const selectedPeriod = selected?.period;
+  const selectedSession = selected?.session;
+
   useEffect(() => {
-    if (!selected) return;
+    if (!selectedSymbol || !selectedPeriod || !selectedSession) return;
     let cancelled = false;
     setLoadingBars(true);
     api
       .getBars({
-        symbol: selected.symbol,
-        period: selected.period,
-        session: selected.session,
+        symbol: selectedSymbol,
+        period: selectedPeriod,
+        session: selectedSession,
         adjust,
         limit: 5000,
       })
@@ -103,7 +170,7 @@ export function CacheQuotaView({ cacheData, quotaData, onJumpBacktest, onDataCha
     return () => {
       cancelled = true;
     };
-  }, [selected, adjust]);
+  }, [selectedSymbol, selectedPeriod, selectedSession, adjust]);
 
   const quotaPct = quotaData
     ? Math.min(100, Math.round((quotaData.used / Math.max(quotaData.budget, 1)) * 100))
@@ -167,39 +234,57 @@ export function CacheQuotaView({ cacheData, quotaData, onJumpBacktest, onDataCha
             <CloudDownload className="w-4 h-4 text-cyan-400" />
             <h3 className="text-sm font-semibold text-slate-100">在线增量同步（HTTP 缓存优先）</h3>
           </div>
-          <span className="text-[11px] text-slate-500">
-            留空标的即同步 config/universe.yaml 全部观察池；已命中区间零 API 消耗
-          </span>
+          <div className="flex flex-wrap items-center gap-3">
+            <button
+              type="button"
+              disabled={catalogSyncing}
+              onClick={() => void handleSyncCatalog()}
+              className="inline-flex items-center gap-1.5 rounded-md border border-slate-700/80 bg-slate-900/80 px-2.5 py-1 text-[11px] text-slate-300 hover:border-cyan-500/50 hover:text-cyan-200 disabled:opacity-50 transition cursor-pointer"
+              title="从公开交易所/市场接口拉取港/美/A 三地全市场股票与 ETF 名称目录到本地 SQLite（零 Longbridge 配额）"
+            >
+              <RefreshCw className={`w-3 h-3 text-cyan-400 ${catalogSyncing ? "animate-spin" : ""}`} />
+              {catalogSyncing
+                ? "同步三地名称目录中..."
+                : (cacheData?.catalog?.total ?? 0) > 0
+                ? `三地名称目录 ${(cacheData?.catalog?.total ?? 0).toLocaleString()} 只 · 更新`
+                : "初始化三地名称目录（零配额）"}
+            </button>
+            <span className="text-[11px] text-slate-500">
+              留空标的即同步观察池；已命中区间零 API 消耗
+            </span>
+          </div>
         </div>
+        {catalogMsg && (
+          <div className="rounded-lg border border-cyan-500/25 bg-cyan-500/8 px-3 py-1.5 text-[11px] text-cyan-200">
+            {catalogMsg}
+          </div>
+        )}
         <div className="grid grid-cols-1 md:grid-cols-12 gap-2.5 items-center">
-          <input
-            value={syncSymbolsInput}
-            onChange={(e) => setSyncSymbolsInput(e.target.value.toUpperCase())}
-            placeholder="输入标的如 700.HK, AAPL.US, 600519.SH（留空同步观察池）"
-            className="md:col-span-6 rounded-lg border border-slate-700/80 bg-slate-900/90 px-3 py-2 text-xs text-slate-100 font-mono-num focus:border-cyan-500 focus:outline-none"
+          <SymbolMultiInput
+            className="md:col-span-6"
+            symbols={syncSymbols}
+            symbolNames={symbolNames}
+            onChange={setSyncSymbols}
+            onResolveName={onResolveSymbolName}
+            onCatalogSynced={onDataChanged}
+            placeholder="输入代码或名称如 工业富联、中际旭创、AMD（留空同步观察池）"
           />
-          <select
+          <Select
+            className="md:col-span-2"
+            buttonClassName="font-mono-num"
             value={syncPeriod}
-            onChange={(e) => setSyncPeriod(e.target.value as Period)}
-            className="md:col-span-2 rounded-lg border border-slate-700/80 bg-slate-900/90 px-2.5 py-2 text-xs text-slate-100 font-mono-num"
-          >
-            {(["1m", "5m", "15m", "30m", "1h", "day"] as Period[]).map((p) => (
-              <option key={p} value={p}>
-                周期: {p}
-              </option>
-            ))}
-          </select>
-          <select
-            value={syncDays}
-            onChange={(e) => setSyncDays(Number(e.target.value))}
-            className="md:col-span-2 rounded-lg border border-slate-700/80 bg-slate-900/90 px-2.5 py-2 text-xs text-slate-100 font-mono-num"
-          >
-            <option value={7}>回补 7 天</option>
-            <option value={15}>回补 15 天</option>
-            <option value={30}>回补 30 天</option>
-            <option value={90}>回补 90 天</option>
-            <option value={365}>回补 365 天</option>
-          </select>
+            options={SYNC_PERIOD_OPTIONS}
+            onChange={setSyncPeriod}
+            ariaLabel="同步 K 线周期"
+          />
+          <Select
+            className="md:col-span-2"
+            buttonClassName="font-mono-num"
+            value={syncRange}
+            options={SYNC_RANGE_OPTIONS}
+            onChange={setSyncRange}
+            ariaLabel="同步回补区间"
+          />
           <button
             type="button"
             disabled={syncing}
@@ -211,6 +296,48 @@ export function CacheQuotaView({ cacheData, quotaData, onJumpBacktest, onDataCha
           </button>
         </div>
 
+        {syncRange === "custom" && (
+          <div className="flex flex-wrap items-center gap-3 rounded-lg border border-slate-800 bg-slate-900/50 px-3 py-2 text-xs">
+            <span className="text-[11px] text-slate-400">自定义回补区间</span>
+            <div className="flex items-center gap-2">
+              <input
+                type="date"
+                value={syncStartDate}
+                onChange={(e) => setSyncStartDate(e.target.value)}
+                className="rounded-md border border-slate-700/80 bg-slate-950/80 px-2.5 py-1 text-xs text-slate-100 font-mono-num focus:border-cyan-500 focus:outline-none"
+              />
+              <span className="text-slate-500">→</span>
+              <input
+                type="date"
+                value={syncEndDate}
+                onChange={(e) => setSyncEndDate(e.target.value)}
+                className="rounded-md border border-slate-700/80 bg-slate-950/80 px-2.5 py-1 text-xs text-slate-100 font-mono-num focus:border-cyan-500 focus:outline-none"
+              />
+              <span className="text-[11px] text-slate-500">（结束日期留空默认至最新）</span>
+            </div>
+          </div>
+        )}
+
+        {isMultiYearSync && (
+          <div className="flex items-start gap-2 rounded-lg border border-cyan-500/20 bg-cyan-500/5 px-3 py-2 text-[11px] text-slate-300 leading-relaxed">
+            <Info className="w-3.5 h-3.5 text-cyan-400 shrink-0 mt-0.5" />
+            <span>
+              {isIntradaySyncPeriod ? (
+                <>
+                  长桥分钟线深度按账户档位分为 <strong className="text-slate-100">3 年</strong>（开户即可）与{" "}
+                  <strong className="text-slate-100">8 年</strong>（总资产 ≥ 8 万 HKD），触达边界（301600）会自动停靠并记录水位线；大跨度拉取每{" "}
+                  <span className="font-mono-num text-cyan-300">20,000</span> 根自动落盘支持断点续传。
+                  {syncPeriod === "1m" && "（1m 多年数据量较大，建议优先指定单标的或选择 5m / 15m / day）"}
+                </>
+              ) : (
+                <>
+                  日线 / 周线支持跨多年完整回补（港美 A 股历史库存均达 10 年以上），且单次 1,000 根仅需 1~3 次 API 请求。
+                </>
+              )}
+            </span>
+          </div>
+        )}
+
         {syncError && (
           <div className="flex items-start gap-2 rounded-lg border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
             <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
@@ -218,9 +345,20 @@ export function CacheQuotaView({ cacheData, quotaData, onJumpBacktest, onDataCha
           </div>
         )}
         {syncResult && (
-          <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-200 font-mono-num">
-            ✓ 同步完成：{syncResult.synced_count} 只标的 · 新拉取 {syncResult.total_fetched_bars.toLocaleString()} 条 K 线 · 共{" "}
-            {syncResult.total_api_calls} 次 API 调用
+          <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-200 font-mono-num space-y-1">
+            <div>
+              ✓ 同步完成：{syncResult.synced_count} 只标的 · 新拉取 {syncResult.total_fetched_bars.toLocaleString()} 条 K 线 · 共{" "}
+              {syncResult.total_api_calls} 次 API 调用
+            </div>
+            {syncResult.reports.some((r) => r.history_floor_date) && (
+              <div className="text-[11px] text-emerald-300/80 font-sans">
+                已探测账户历史下限：
+                {syncResult.reports
+                  .filter((r) => r.history_floor_date)
+                  .map((r) => `${r.symbol} (${r.history_floor_date})`)
+                  .join(" · ")}
+              </div>
+            )}
           </div>
         )}
       </div>
@@ -272,9 +410,10 @@ export function CacheQuotaView({ cacheData, quotaData, onJumpBacktest, onDataCha
 
           <KlineChart
             symbol={selected.symbol}
+            symbolName={selected.name || symbolNames?.[selected.symbol.toUpperCase()]}
             period={selected.period}
             timezone={barsResp?.timezone}
-            bars={barsResp?.bars ?? []}
+            bars={barsResp?.bars ?? EMPTY_BARS}
             height={400}
           />
         </div>
@@ -323,7 +462,9 @@ export function CacheQuotaView({ cacheData, quotaData, onJumpBacktest, onDataCha
                     return (
                       <tr
                         key={`${item.symbol}-${item.period}-${item.session}`}
-                        onClick={() => setSelected(item)}
+                        onClick={() => {
+                          if (!isSel) setSelected(item);
+                        }}
                         className={`cursor-pointer transition ${
                           isSel ? "bg-cyan-500/12" : "hover:bg-slate-800/45"
                         }`}
@@ -395,15 +536,23 @@ export function CacheQuotaView({ cacheData, quotaData, onJumpBacktest, onDataCha
                     </td>
                   </tr>
                 ) : (
-                  quotaData!.symbols.map((row) => (
-                    <tr key={row.symbol} className="hover:bg-slate-800/40">
-                      <td className="px-4 py-2 text-cyan-300 font-medium">{row.symbol}</td>
-                      <td className="px-4 py-2 text-slate-400 text-[11px]">
-                        {formatIsoShort(row.last_seen_at)}
-                      </td>
-                      <td className="px-4 py-2 text-right text-slate-200">{row.query_count}</td>
-                    </tr>
-                  ))
+                  quotaData!.symbols.map((row) => {
+                    const symName = symbolNames?.[row.symbol.toUpperCase()];
+                    return (
+                      <tr key={row.symbol} className="hover:bg-slate-800/40">
+                        <td className="px-4 py-2">
+                          <div className="text-cyan-300 font-medium">{row.symbol}</div>
+                          {symName && (
+                            <div className="text-[11px] text-slate-500 font-sans">{symName}</div>
+                          )}
+                        </td>
+                        <td className="px-4 py-2 text-slate-400 text-[11px]">
+                          {formatIsoShort(row.last_seen_at)}
+                        </td>
+                        <td className="px-4 py-2 text-right text-slate-200">{row.query_count}</td>
+                      </tr>
+                    );
+                  })
                 )}
               </tbody>
             </table>

@@ -7,6 +7,7 @@ import type {
   BacktestRunResponse,
   BarsResponse,
   CacheResponse,
+  CatalogSyncResponse,
   DoctorReport,
   GridSearchResponse,
   MonitorSnapshot,
@@ -16,7 +17,9 @@ import type {
   QuotaResponse,
   RuntimeStatus,
   StrategiesResponse,
+  SymbolCatalogStats,
   SymbolIntelResponse,
+  SymbolSearchResponse,
   SyncResponse,
   TradeSessionFilter,
 } from "../types/api";
@@ -87,6 +90,21 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
 export const api = {
   getOverview: () => requestJson<OverviewResponse>("/api/overview"),
   getCache: () => requestJson<CacheResponse>("/api/cache"),
+  getCatalogStatus: () => requestJson<SymbolCatalogStats>("/api/catalog/status"),
+  syncCatalog: (markets?: string[]) =>
+    requestJson<CatalogSyncResponse>("/api/catalog/sync", {
+      method: "POST",
+      body: JSON.stringify({ markets: markets ?? ["CN", "HK", "US"] }),
+    }),
+  searchSymbols: (params: { q: string; market?: string; limit?: number; allowOnline?: boolean }) => {
+    const q = new URLSearchParams({
+      q: params.q,
+      limit: String(params.limit ?? 15),
+      allow_online: String(params.allowOnline ?? true),
+    });
+    if (params.market) q.set("market", params.market);
+    return requestJson<SymbolSearchResponse>(`/api/symbols/search?${q.toString()}`);
+  },
   getQuota: () => requestJson<QuotaResponse>("/api/quota"),
   seedQuota: (symbols: string[]) =>
     requestJson<{ added: number; month: string; used: number; budget: number }>("/api/quota/seed", {
@@ -233,7 +251,9 @@ export const api = {
   syncData: (body: {
     symbols?: string[] | null;
     period: Period;
-    days: number;
+    days?: number;
+    start?: string | null;
+    end?: string | null;
     session?: TradeSessionFilter;
     force_refresh?: boolean;
   }) =>

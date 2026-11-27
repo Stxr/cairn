@@ -20,10 +20,11 @@ import { api, formatIsoShort, marketBadgeStyle } from "../lib/api";
 import type { MonitorSnapshot, Period, WorkbenchPreset } from "../types/api";
 
 interface LiveMonitorViewProps {
+  symbolNames?: Record<string, string>;
   onInspectSignal: (preset: WorkbenchPreset) => void;
 }
 
-export function LiveMonitorView({ onInspectSignal }: LiveMonitorViewProps) {
+export function LiveMonitorView({ symbolNames, onInspectSignal }: LiveMonitorViewProps) {
   const [snapshot, setSnapshot] = useState<MonitorSnapshot | null>(null);
   const [streaming, setStreaming] = useState(true);
   const [connected, setConnected] = useState(false);
@@ -147,6 +148,14 @@ export function LiveMonitorView({ onInspectSignal }: LiveMonitorViewProps) {
       return true;
     });
   }, [snapshot, marketFilter, sideFilter]);
+
+  const mergedSymbolNames = useMemo(() => {
+    const map: Record<string, string> = { ...(symbolNames ?? {}) };
+    for (const w of snapshot?.watchlist ?? []) {
+      if (w.name) map[w.symbol.toUpperCase()] = w.name;
+    }
+    return map;
+  }, [symbolNames, snapshot?.watchlist]);
 
   const groupedWatchlist = useMemo(() => {
     const groups: Record<string, MonitorSnapshot["watchlist"]> = { HK: [], US: [], CN: [] };
@@ -534,7 +543,14 @@ export function LiveMonitorView({ onInspectSignal }: LiveMonitorViewProps) {
                           <span className={`px-1.5 py-0.5 rounded border text-[10px] ${marketBadgeStyle(sig.market)}`}>
                             {sig.market}
                           </span>
-                          <span className="font-semibold text-slate-100">{sig.symbol}</span>
+                          <div>
+                            <div className="font-semibold text-slate-100">{sig.symbol}</div>
+                            {mergedSymbolNames[sig.symbol.toUpperCase()] && (
+                              <div className="text-[11px] text-slate-500 font-sans">
+                                {mergedSymbolNames[sig.symbol.toUpperCase()]}
+                              </div>
+                            )}
+                          </div>
                         </div>
                       </td>
                       <td className="px-4 py-2.5 text-slate-300">{sig.strategy}</td>
@@ -606,7 +622,14 @@ export function LiveMonitorView({ onInspectSignal }: LiveMonitorViewProps) {
                   snapshot!.orders.map((ord) => (
                     <tr key={ord.client_request_id} className="hover:bg-slate-800/45">
                       <td className="px-4 py-2.5 text-slate-300">{formatIsoShort(ord.created_at)}</td>
-                      <td className="px-4 py-2.5 font-semibold text-slate-100">{ord.symbol}</td>
+                      <td className="px-4 py-2.5">
+                        <div className="font-semibold text-slate-100">{ord.symbol}</div>
+                        {mergedSymbolNames[ord.symbol.toUpperCase()] && (
+                          <div className="text-[11px] text-slate-500 font-sans">
+                            {mergedSymbolNames[ord.symbol.toUpperCase()]}
+                          </div>
+                        )}
+                      </td>
                       <td className="px-4 py-2.5 text-slate-400">{ord.mode}</td>
                       <td className="px-4 py-2.5 text-slate-200">
                         {ord.side} · {ord.order_type}

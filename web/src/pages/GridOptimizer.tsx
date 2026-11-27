@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useState } from "react";
 import { AlertTriangle, ArrowUpRight, CloudDownload, Flame, Grid3X3, Loader2, Sparkles } from "lucide-react";
 import { GridHeatmapChart } from "../components/charts/GridHeatmapChart";
+import { Select, type SelectOption } from "../components/ui/Select";
+import { SymbolInput } from "../components/ui/SymbolInput";
 import { api, formatSignedPct } from "../lib/api";
 import type {
   AdjustMode,
@@ -18,8 +20,10 @@ import type {
 interface GridOptimizerProps {
   cacheItems: CacheItem[];
   universeSymbols: UniverseSymbolItem[];
+  symbolNames?: Record<string, string>;
   strategies: StrategyMeta[];
   onLoadPreset: (preset: WorkbenchPreset) => void;
+  onResolveSymbolName?: (symbol: string, name: string) => void;
   onDataChanged?: () => void;
 }
 
@@ -32,6 +36,32 @@ const OBJECTIVE_LABELS: Record<string, string> = {
   win_rate_pct: "胜率 (%)",
   max_drawdown_pct: "最小最大回撤 (%)",
 };
+
+const GRID_PERIOD_OPTIONS: SelectOption<Period>[] = (["1m", "5m", "15m", "30m", "1h", "day"] as Period[]).map((p) => ({
+  value: p,
+  label: p,
+}));
+
+const GRID_DAYS_OPTIONS: SelectOption<string>[] = [
+  { value: "all", label: "全部本地缓存" },
+  { value: "7", label: "近 7 天" },
+  { value: "15", label: "近 15 天" },
+  { value: "30", label: "近 30 天" },
+  { value: "90", label: "近 90 天" },
+  { value: "365", label: "近 1 年", hint: "365 天" },
+  { value: "1095", label: "近 3 年", hint: "1095 天" },
+  { value: "2920", label: "近 8 年", hint: "2920 天" },
+];
+
+const GRID_ADJUST_OPTIONS: SelectOption<AdjustMode>[] = [
+  { value: "forward", label: "动态前复权" },
+  { value: "none", label: "原始不复权" },
+];
+
+const OBJECTIVE_OPTIONS: SelectOption<string>[] = Object.entries(OBJECTIVE_LABELS).map(([k, label]) => ({
+  value: k,
+  label,
+}));
 
 function parseNumberList(raw: string): number[] {
   return raw
@@ -87,11 +117,15 @@ function defaultAxisValues(strategyType: string, paramName: string): string {
 export function GridOptimizer({
   cacheItems,
   universeSymbols,
+  symbolNames,
   strategies,
   onLoadPreset,
+  onResolveSymbolName,
   onDataChanged,
 }: GridOptimizerProps) {
   const [symbol, setSymbol] = useState<string>(() => cacheItems[0]?.symbol ?? universeSymbols[0]?.symbol ?? "700.HK");
+  const getSymbolName = (sym: string): string => symbolNames?.[sym.trim().toUpperCase()] ?? "";
+  const currentSymbolName = getSymbolName(symbol);
   const [period, setPeriod] = useState<Period>(() => cacheItems[0]?.period ?? "1m");
   const [adjust, setAdjust] = useState<AdjustMode>("forward");
   const [session] = useState<TradeSessionFilter>("intraday");
@@ -209,94 +243,73 @@ export function GridOptimizer({
 
         <div className="space-y-3">
           <div>
-            <label className="block text-[11px] text-slate-400 mb-1">标的与周期（支持直接输入或点选）</label>
+            <label className="block text-[11px] text-slate-400 mb-1">标的与周期（支持按代码 / 名称搜索补全）</label>
             <div className="grid grid-cols-3 gap-2">
-              <input
-                list="cairn-grid-symbols"
+              <SymbolInput
+                className="col-span-2"
                 value={symbol}
-                onChange={(e) => setSymbol(e.target.value.toUpperCase())}
-                placeholder="如 700.HK"
-                className="col-span-2 rounded-lg border border-slate-700/80 bg-slate-900/90 px-3 py-2 text-xs text-slate-100 font-mono-num"
+                symbolName={currentSymbolName}
+                onChange={setSymbol}
+                onSelectItem={(item) => {
+                  if (item.name) onResolveSymbolName?.(item.symbol, item.name);
+                  if (item.cached && item.cached_period) setPeriod(item.cached_period);
+                }}
+                onCatalogSynced={onDataChanged}
+                placeholder="如 工业富联 / AMD / 700.HK"
               />
-              <select
+              <Select
                 value={period}
-                onChange={(e) => setPeriod(e.target.value as Period)}
-                className="rounded-lg border border-slate-700/80 bg-slate-900/90 px-2 py-2 text-xs text-slate-100 font-mono-num"
-              >
-                {(["1m", "5m", "15m", "30m", "1h", "day"] as Period[]).map((p) => (
-                  <option key={p} value={p}>
-                    {p}
-                  </option>
-                ))}
-              </select>
+                options={GRID_PERIOD_OPTIONS}
+                onChange={setPeriod}
+                buttonClassName="px-2.5 py-2 font-mono-num"
+                ariaLabel="K 线周期"
+              />
             </div>
-            <datalist id="cairn-grid-symbols">
-              {Array.from(
-                new Set([
-                  ...cacheItems.map((c) => c.symbol),
-                  ...universeSymbols.map((u) => u.symbol),
-                ])
-              ).map((sym) => (
-                <option key={sym} value={sym} />
-              ))}
-            </datalist>
           </div>
 
           <div className="grid grid-cols-2 gap-2">
             <div>
               <label className="block text-[11px] text-slate-400 mb-1">策略模板</label>
-              <select
+              <Select
                 value={strategyType}
-                onChange={(e) => setStrategyType(e.target.value)}
-                className="w-full rounded-lg border border-slate-700/80 bg-slate-900/90 px-2.5 py-1.5 text-xs text-slate-100"
-              >
-                {gridStrategies.map((s) => (
-                  <option key={s.type} value={s.type}>
-                    {s.display_name}
-                  </option>
-                ))}
-              </select>
+                options={gridStrategies.map((s) => ({ value: s.type, label: s.display_name, hint: s.type }))}
+                onChange={setStrategyType}
+                buttonClassName="px-2.5 py-1.5"
+                ariaLabel="策略模板"
+              />
             </div>
             <div>
               <label className="block text-[11px] text-slate-400 mb-1">优化目标</label>
-              <select
+              <Select
                 value={metric}
-                onChange={(e) => setMetric(e.target.value)}
-                className="w-full rounded-lg border border-slate-700/80 bg-slate-900/90 px-2.5 py-1.5 text-xs text-slate-100"
-              >
-                {Object.entries(OBJECTIVE_LABELS).map(([k, label]) => (
-                  <option key={k} value={k}>
-                    {label}
-                  </option>
-                ))}
-              </select>
+                options={OBJECTIVE_OPTIONS}
+                onChange={setMetric}
+                buttonClassName="px-2.5 py-1.5"
+                ariaLabel="优化目标"
+              />
             </div>
           </div>
 
           <div className="grid grid-cols-2 gap-2">
             <div>
               <label className="block text-[11px] text-slate-400 mb-1">时间窗口</label>
-              <select
+              <Select
                 value={daysPreset}
-                onChange={(e) => setDaysPreset(e.target.value)}
-                className="w-full rounded-lg border border-slate-700/80 bg-slate-900/90 px-2.5 py-1.5 text-xs text-slate-100"
-              >
-                <option value="all">全部本地缓存</option>
-                <option value="7">近 7 天</option>
-                <option value="15">近 15 天</option>
-                <option value="30">近 30 天</option>
-              </select>
+                options={GRID_DAYS_OPTIONS}
+                onChange={setDaysPreset}
+                buttonClassName="px-2.5 py-1.5"
+                ariaLabel="时间窗口"
+              />
             </div>
             <div>
               <label className="block text-[11px] text-slate-400 mb-1">复权方式</label>
-              <select
+              <Select
                 value={adjust}
-                onChange={(e) => setAdjust(e.target.value as AdjustMode)}
-                className="w-full rounded-lg border border-slate-700/80 bg-slate-900/90 px-2.5 py-1.5 text-xs text-slate-100"
-              >
-                <option value="forward">动态前复权</option>
-                <option value="none">原始不复权</option>
-              </select>
+                options={GRID_ADJUST_OPTIONS}
+                onChange={setAdjust}
+                buttonClassName="px-2.5 py-1.5"
+                ariaLabel="复权方式"
+              />
             </div>
           </div>
 
@@ -307,20 +320,20 @@ export function GridOptimizer({
                 <span className="text-[11px] font-semibold text-cyan-300">X 轴扫描参数</span>
                 <span className="text-[11px] text-slate-500 font-mono-num">{xVals.length} 个候选值</span>
               </div>
-              <select
+              <Select
                 value={xParam}
-                onChange={(e) => {
-                  setXParam(e.target.value);
-                  setXValuesRaw(defaultAxisValues(activeStrategy.type, e.target.value));
+                options={activeStrategy.params.map((spec) => ({
+                  value: spec.name,
+                  label: spec.label,
+                  hint: spec.name,
+                }))}
+                onChange={(val) => {
+                  setXParam(val);
+                  setXValuesRaw(defaultAxisValues(activeStrategy.type, val));
                 }}
-                className="w-full rounded-md border border-slate-700/80 bg-slate-950/80 px-2.5 py-1.5 text-xs text-slate-100"
-              >
-                {activeStrategy.params.map((spec) => (
-                  <option key={spec.name} value={spec.name}>
-                    {spec.label} ({spec.name})
-                  </option>
-                ))}
-              </select>
+                buttonClassName="px-2.5 py-1.5 bg-slate-950/80"
+                ariaLabel="X 轴扫描参数"
+              />
               <input
                 value={xValuesRaw}
                 onChange={(e) => setXValuesRaw(e.target.value)}
@@ -337,24 +350,25 @@ export function GridOptimizer({
                 <span className="text-[11px] font-semibold text-amber-300">Y 轴扫描参数（可选 2D 热力图）</span>
                 <span className="text-[11px] text-slate-500 font-mono-num">{yParam ? `${yVals.length} 个` : "关闭"}</span>
               </div>
-              <select
+              <Select
                 value={yParam}
-                onChange={(e) => {
-                  const val = e.target.value;
+                options={[
+                  { value: "", label: "（无 — 仅一维扫描）" },
+                  ...activeStrategy.params
+                    .filter((p) => p.name !== xParam)
+                    .map((spec) => ({
+                      value: spec.name,
+                      label: spec.label,
+                      hint: spec.name,
+                    })),
+                ]}
+                onChange={(val) => {
                   setYParam(val);
                   if (val) setYValuesRaw(defaultAxisValues(activeStrategy.type, val));
                 }}
-                className="w-full rounded-md border border-slate-700/80 bg-slate-950/80 px-2.5 py-1.5 text-xs text-slate-100"
-              >
-                <option value="">（无 — 仅一维扫描）</option>
-                {activeStrategy.params
-                  .filter((p) => p.name !== xParam)
-                  .map((spec) => (
-                    <option key={spec.name} value={spec.name}>
-                      {spec.label} ({spec.name})
-                    </option>
-                  ))}
-              </select>
+                buttonClassName="px-2.5 py-1.5 bg-slate-950/80"
+                ariaLabel="Y 轴扫描参数"
+              />
               {yParam && (
                 <input
                   value={yValuesRaw}
@@ -485,7 +499,11 @@ export function GridOptimizer({
                   参数组合排行榜（共 {result.cells.length} 组有效，跳过 {result.skipped_combinations} 组无效）
                 </h3>
                 <span className="text-[11px] text-slate-500 font-mono-num">
-                  {result.symbol} · {result.period} · {result.bars_count.toLocaleString()} bars
+                  {result.symbol}
+                  {getSymbolName(result.symbol) ? (
+                    <span className="font-sans text-slate-400"> {getSymbolName(result.symbol)}</span>
+                  ) : null}{" "}
+                  · {result.period} · {result.bars_count.toLocaleString()} bars
                 </span>
               </div>
               <div className="overflow-x-auto max-h-[380px]">

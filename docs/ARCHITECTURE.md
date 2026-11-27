@@ -82,10 +82,12 @@ cairn/
 ├── web/                        # React + Vite + TS + Tailwind + TradingView v5 + ECharts 前端工程
 │   ├── package.json
 │   └── src/                    # pages/ (回测工作台/参数寻优/缓存配额/实时监控) + components/charts/
+├── scripts/
+│   └── sync_symbol_catalog.py  # 独立可复现脚本：拉取港/美/A 全市场证券名称目录到本地 SQLite（零配额）
 ├── src/cairn/
 │   ├── core/                   # models.py (Bar/Signal/OrderIntent), config.py, errors.py (领域异常)
 │   ├── broker/                 # auth.py (OAuth/Token, 双向时区转换, 模拟盘守卫)
-│   ├── data/                   # quota.py (SQLite WAL + 双限流), storage.py (Parquet+DuckDB), syncer.py
+│   ├── data/                   # quota.py (SQLite WAL + 双限流 + symbol_catalog), catalog.py (三地目录同步/在线兜底), storage.py (Parquet+DuckDB), syncer.py
 │   ├── strategy/               # base.py + builtins/{vwap_reversion, vpa_breakout, mfi_flow, ai_fusion, ema_cross, rsi_reversion, orb_breakout}.py
 │   ├── backtest/               # market_rules.py, engine.py, metrics.py, grid.py (参数网格寻优)
 │   ├── notify/                 # cards.py (Card 2.0 卡片/原生表格), dispatcher.py, lark_bot.py (lark-oapi + WS)
@@ -163,7 +165,7 @@ flowchart TB
 | :--- | :--- | :--- | :--- |
 | **配置与凭证** | `~/.cairn/.env`、`~/.cairn/config/{universe,strategies}.yaml` | Pydantic Settings + YAML | 任意目录调用 `cairn` / `cairn web` 均读取同一份配置与密钥（`cairn init` 自动初始化模板）。 |
 | **K 线列式缓存** | `~/.cairn/data/cache/bars/{market}/{period}/{session}/{symbol}/{year}.parquet` | Polars 写（原子 `.tmp` 替换）+ DuckDB 读（内存实例） | Zstd 压缩比高（20,000 根 1m Bar 仅约 `0.44 MB`）；`monitor` 写入与 `backtest` / `web` 查询互不锁库。 |
-| **元数据与审计库** | `~/.cairn/data/cairn_state.sqlite`、`~/.cairn/data/daemon.json`、`~/.cairn/data/.monitor.lock` | SQLite WAL 模式 + 原子 JSON | 维护 `monthly_symbol_quota`、`sync_coverage`（水位线与账户历史下限）、`security_static`、`corp_actions`、`signals_log`、`orders_log`、守护进程状态与单 WS 锁。 |
+| **元数据与审计库** | `~/.cairn/data/cairn_state.sqlite`、`~/.cairn/data/daemon.json`、`~/.cairn/data/.monitor.lock` | SQLite WAL 模式 + 原子 JSON | 维护 `monthly_symbol_quota`、`sync_coverage`（水位线与账户历史下限）、`security_static`、`symbol_catalog`（26,000+ 三地证券名称检索目录）、`corp_actions`、`signals_log`、`orders_log`、守护进程状态与单 WS 锁。 |
 | **守护进程日志** | `~/.cairn/logs/cairn-daemon.log` | 标准库自动 20 MB 轮转 | 记录后台 `monitor` / `bot` 实时输出，支持 `cairn daemon logs -f`。 |
 
 ### 5.2 不可变缓存 + 动态前复权

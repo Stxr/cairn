@@ -11,7 +11,15 @@ import {
   X,
 } from "lucide-react";
 import { api } from "../lib/api";
+import { Select, type SelectOption } from "./ui/Select";
 import type { AuthStatus } from "../types/api";
+
+const MODAL_REGION_OPTIONS: SelectOption<string>[] = [
+  { value: "auto", label: "自动探测" },
+  { value: "cn", label: "CN 中国大陆" },
+  { value: "hk", label: "HK 香港" },
+  { value: "global", label: "Global 全球" },
+];
 
 interface AuthConnectModalProps {
   open: boolean;
@@ -337,16 +345,12 @@ export function AuthConnectModal({
               <div className="grid grid-cols-2 gap-2.5">
                 <div>
                   <label className="block text-[11px] text-slate-400 mb-1">接入节点</label>
-                  <select
+                  <Select
                     value={region}
-                    onChange={(e) => setRegion(e.target.value)}
-                    className="w-full rounded-lg border border-slate-700/80 bg-slate-900/90 px-2.5 py-2 text-xs text-slate-100"
-                  >
-                    <option value="auto">自动探测</option>
-                    <option value="cn">CN 中国大陆</option>
-                    <option value="hk">HK 香港</option>
-                    <option value="global">Global 全球</option>
-                  </select>
+                    options={MODAL_REGION_OPTIONS}
+                    onChange={setRegion}
+                    ariaLabel="接入节点"
+                  />
                 </div>
                 <label className="flex items-center justify-between rounded-lg border border-slate-800 bg-slate-900/50 px-3 py-2 mt-4 cursor-pointer">
                   <span className="text-[11px] text-slate-300">美股夜盘行情</span>
