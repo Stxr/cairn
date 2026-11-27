@@ -35,6 +35,7 @@ from cairn.core.models import (
     Period,
     TradeSessionFilter,
 )
+from cairn.data.catalog import sync_symbol_catalog
 from cairn.data.quota import QuotaBudgetExceededError, StateDatabase
 from cairn.data.storage import MarketDataStore
 from cairn.data.syncer import HistorySyncer
@@ -64,6 +65,9 @@ app.add_typer(auth_app, name="auth")
 
 daemon_app = typer.Typer(help="后台守护进程管理（start / stop / restart / status / logs）", no_args_is_help=True)
 app.add_typer(daemon_app, name="daemon")
+
+catalog_app = typer.Typer(help="三地（A 股 / 港股 / 美股）证券名称与代码目录缓存管理", no_args_is_help=True)
+app.add_typer(catalog_app, name="catalog")
 
 console = Console()
 
@@ -113,7 +117,8 @@ def init_cmd(
     console.print(tbl)
     console.print(
         f"数据目录: [bold]{root / 'data'}[/bold] · 日志目录: [bold]{root / 'logs'}[/bold]\n"
-        f"下一步：编辑 [cyan]{root / '.env'}[/cyan] 并运行 `cairn doctor` 验证连通。"
+        f"下一步：运行 `cairn catalog sync` 同步港/美/A 三地证券名称目录（零配额），"
+        f"编辑 [cyan]{root / '.env'}[/cyan] 并运行 `cairn doctor` 验证连通。"
     )
 
 
@@ -383,7 +388,9 @@ def sync_cmd(
         tbl.add_column("新占配额")
         tbl.add_column("备注")
 
-        for sym, sym_sess in target_list:
+        total_targets = len(target_list)
+        for idx, (sym, sym_sess) in enumerate(target_list, 1):
+            t0 = time.monotonic()
             try:
                 rep = await syncer.sync_symbol(
                     symbol=sym,
@@ -403,9 +410,21 @@ def sync_cmd(
                     "是(+1)" if rep.new_quota_consumed else "否(0)",
                     rep.note,
                 )
+                if total_targets > 1:
+                    elapsed = time.monotonic() - t0
+                    status_tag = "HIT" if rep.cache_hit_only else "SYNC"
+                    console.print(
+                        f"[dim][{idx}/{total_targets}][/dim] [cyan]{rep.symbol}[/cyan] "
+                        f"{status_tag} · +{rep.fetched_bars:,} (总 {rep.total_cached_bars:,}) · "
+                        f"API {rep.api_calls} · {elapsed:.1f}s · {rep.note}"
+                    )
             except QuotaBudgetExceededError as exc:
-                console.print(f"[bold red]{exc}[/bold red]")
+                console.print(f"[bold red][{idx}/{total_targets}] {sym} 配额中止: {exc}[/bold red]")
                 break
+            except Exception as exc:
+                err_msg = str(exc).replace("\n", " ")[:120]
+                tbl.add_row(sym, "[red]ERR[/red]", "0", "-", "-", "-", err_msg)
+                console.print(f"[bold red][{idx}/{total_targets}] {sym} 同步失败（已跳过继续）: {err_msg}[/bold red]")
 
         console.print(tbl)
 
@@ -917,6 +936,54 @@ def daemon_logs(
                     time.sleep(0.25)
     except KeyboardInterrupt:
         pass
+
+
+@catalog_app.command("sync")
+def catalog_sync_cmd(
+    markets: str = typer.Option("CN,HK,US", "--markets", "-m", help="逗号分隔市场列表，如 CN,HK,US"),
+) -> None:
+    """拉取全市场（A 股 / 港股 / 美股）股票与 ETF 名称目录到本地 SQLite（零 Longbridge 配额消耗）。"""
+    settings, state_db, _, _, _ = _load_runtime()
+    mkt_tuple = tuple(m.strip().upper() for m in markets.split(",") if m.strip())
+    console.print(f"[cyan]正在同步三地证券目录 ({', '.join(mkt_tuple or ('CN', 'HK', 'US'))})...[/cyan]")
+    res = asyncio.run(
+        sync_symbol_catalog(
+            state_db,
+            markets=mkt_tuple or ("CN", "HK", "US"),
+            universe_path=settings.universe_file,
+        )
+    )
+    tbl = Table(title=f"本地证券目录同步完成（共 {res.total_catalog_size:,} 条）")
+    tbl.add_column("市场", style="bold cyan")
+    tbl.add_column("数量", justify="right")
+    for mkt, cnt in sorted(res.by_market.items()):
+        tbl.add_row(mkt, f"{cnt:,}")
+    console.print(tbl)
+    for w in res.warnings:
+        console.print(f"[yellow]⚠ {w}[/yellow]")
+
+
+@catalog_app.command("search")
+def catalog_search_cmd(
+    query: str = typer.Argument(..., help="代码、中文简称、英文名或拼音首字母（如 工业富联 / 中际旭创 / AMD）"),
+    market: Optional[str] = typer.Option(None, "--market", "-m", help="按市场过滤: CN | HK | US"),
+    limit: int = typer.Option(15, "--limit", "-n", help="最多返回条数"),
+) -> None:
+    """在本地证券目录中按代码或名称快速检索标的。"""
+    _, state_db, _, _, _ = _load_runtime()
+    hits = state_db.search_symbol_catalog(query, market=market, limit=limit)
+    if not hits:
+        console.print(f"[yellow]本地目录未命中 '{query}'，可先运行 `cairn catalog sync` 同步全市场目录。[/yellow]")
+        return
+    tbl = Table(title=f"证券检索结果 · '{query}' ({len(hits)})")
+    tbl.add_column("代码", style="bold cyan")
+    tbl.add_column("市场")
+    tbl.add_column("中文名")
+    tbl.add_column("英文名", style="dim")
+    tbl.add_column("类型")
+    for h in hits:
+        tbl.add_row(h["symbol"], h["market"], h["name_zh"], h["name_en"], h["asset_type"])
+    console.print(tbl)
 
 
 if __name__ == "__main__":

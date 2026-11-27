@@ -154,3 +154,95 @@ async def test_history_syncer_cache_hit_skips_api(tmp_path: Path) -> None:
     assert rep2.api_calls == 0
     assert rep2.total_cached_bars == 10
     assert fake_ctx.calls == 1
+
+
+async def test_history_syncer_reprobes_floor_after_tier_upgrade(tmp_path: Path) -> None:
+    """When account upgrades 3yr -> 8yr (>12h after previous floor check), syncer extends head without re-fetching tail."""
+    db = StateDatabase(tmp_path / "state.sqlite")
+    store = MarketDataStore(tmp_path, db)
+    now = datetime(2026, 11, 27, 7, 0, tzinfo=timezone.utc)
+    recent_start = now - timedelta(days=365 * 3)
+    older_start = now - timedelta(days=365 * 8)
+
+    recent_candles = [
+        _FakeCandle(
+            timestamp=recent_start + timedelta(minutes=i),
+            open=Decimal("100.0"),
+            high=Decimal("101.0"),
+            low=Decimal("99.0"),
+            close=Decimal("100.5"),
+            volume=50,
+            turnover=Decimal("502500.0"),
+        )
+        for i in range(5)
+    ]
+    older_candles = [
+        _FakeCandle(
+            timestamp=older_start + timedelta(minutes=i),
+            open=Decimal("80.0"),
+            high=Decimal("81.0"),
+            low=Decimal("79.0"),
+            close=Decimal("80.5"),
+            volume=40,
+            turnover=Decimal("322000.0"),
+        )
+        for i in range(5)
+    ]
+    # Seed 3yr cache with recorded floor date
+    fake_ctx = _FakeQuoteCtx(older_candles + recent_candles)
+    syncer = HistorySyncer(
+        quote_ctx=fake_ctx,  # type: ignore[arg-type]
+        store=store,
+        state_db=db,
+        quota_budget=380,
+        limiter=AsyncSlidingWindowLimiter(100, 1.0),
+    )
+    # Use sync_symbol for recent range, then stamp a 3yr floor date
+    await syncer.sync_symbol(
+        "600519.SH",
+        Period.MIN_1,
+        start_dt=recent_start,
+        end_dt=recent_start + timedelta(minutes=5),
+        session=TradeSessionFilter.INTRADAY,
+    )
+    db.upsert_sync_coverage(
+        symbol="600519.SH",
+        period="1m",
+        session="intraday",
+        earliest_ts=recent_start,
+        latest_ts=recent_start + timedelta(minutes=4),
+        bar_count=5,
+        history_floor_date=recent_start.strftime("%Y-%m-%d"),
+    )
+    calls_before = fake_ctx.calls
+
+    # Within 12h of floor confirmation: requesting 8yr stays cache-hit (0 API calls)
+    rep_recent = await syncer.sync_symbol(
+        "600519.SH",
+        Period.MIN_1,
+        start_dt=older_start,
+        end_dt=recent_start + timedelta(minutes=4),
+        session=TradeSessionFilter.INTRADAY,
+    )
+    assert rep_recent.cache_hit_only is True
+    assert rep_recent.api_calls == 0
+
+    # Simulate >12h later (e.g. next trading day after upgrading to 80k HKD tier)
+    stale_updated = (datetime.now(timezone.utc) - timedelta(hours=24)).isoformat()
+    with db._connect() as conn:  # noqa: SLF001
+        conn.execute(
+            "UPDATE sync_coverage SET updated_at = ? WHERE symbol = '600519.SH'",
+            (stale_updated,),
+        )
+
+    rep_upgraded = await syncer.sync_symbol(
+        "600519.SH",
+        Period.MIN_1,
+        start_dt=older_start,
+        end_dt=recent_start + timedelta(minutes=4),
+        session=TradeSessionFilter.INTRADAY,
+    )
+    assert rep_upgraded.cache_hit_only is False
+    assert rep_upgraded.fetched_bars == 5
+    assert rep_upgraded.total_cached_bars == 10
+    assert fake_ctx.calls == calls_before + 1

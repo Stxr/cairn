@@ -100,3 +100,7 @@ class MonitorStartRequest(BaseModel):
 
 class NotifyTestRequest(BaseModel):
     symbol: str = Field(default="600519.SH", min_length=3)
+
+
+class CatalogSyncRequest(BaseModel):
+    markets: list[str] = Field(default_factory=lambda: ["CN", "HK", "US"])

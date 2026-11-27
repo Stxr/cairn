@@ -16,11 +16,14 @@ import { EquityDrawdownChart } from "../components/charts/EquityDrawdownChart";
 import { KlineChart } from "../components/charts/KlineChart";
 import { PnlDistributionChart } from "../components/charts/PnlDistributionChart";
 import { KpiCard } from "../components/ui/KpiCard";
+import { Select, type SelectOption } from "../components/ui/Select";
+import { SymbolInput } from "../components/ui/SymbolInput";
 import { api, formatIsoShort, formatMoney, formatSignedPct, marketBadgeStyle } from "../lib/api";
 import type {
   AdjustMode,
   BacktestBatchResponse,
   BacktestRunResponse,
+  BarPoint,
   CacheItem,
   Period,
   StrategyMeta,
@@ -30,23 +33,53 @@ import type {
   WorkbenchPreset,
 } from "../types/api";
 
+const EMPTY_BARS: BarPoint[] = [];
+
 interface BacktestWorkbenchProps {
   cacheItems: CacheItem[];
   universeSymbols: UniverseSymbolItem[];
+  symbolNames?: Record<string, string>;
   strategies: StrategyMeta[];
   preset?: WorkbenchPreset | null;
   onPresetConsumed?: () => void;
+  onResolveSymbolName?: (symbol: string, name: string) => void;
   onDataChanged?: () => void;
 }
 
 const PERIODS: Period[] = ["1m", "5m", "15m", "30m", "1h", "day", "week", "month"];
 
+const PERIOD_OPTIONS: SelectOption<Period>[] = PERIODS.map((p) => ({ value: p, label: p }));
+
+const ADJUST_OPTIONS: SelectOption<AdjustMode>[] = [
+  { value: "forward", label: "动态前复权" },
+  { value: "none", label: "原始不复权" },
+];
+
+const DAYS_PRESET_OPTIONS: SelectOption<string>[] = [
+  { value: "all", label: "全部本地缓存" },
+  { value: "7", label: "最近 7 天" },
+  { value: "15", label: "最近 15 天" },
+  { value: "30", label: "最近 30 天" },
+  { value: "90", label: "最近 90 天" },
+  { value: "365", label: "最近 1 年", hint: "365 天" },
+  { value: "1095", label: "最近 3 年", hint: "1095 天" },
+  { value: "2920", label: "最近 8 年", hint: "2920 天" },
+  { value: "custom", label: "自定义起止日期" },
+];
+
+const SESSION_OPTIONS: SelectOption<TradeSessionFilter>[] = [
+  { value: "intraday", label: "常规盘 (Intraday)" },
+  { value: "all", label: "全时段 (含盘前盘后)" },
+];
+
 export function BacktestWorkbench({
   cacheItems,
   universeSymbols,
+  symbolNames,
   strategies,
   preset,
   onPresetConsumed,
+  onResolveSymbolName,
   onDataChanged,
 }: BacktestWorkbenchProps) {
   const [symbol, setSymbol] = useState<string>(() => cacheItems[0]?.symbol ?? universeSymbols[0]?.symbol ?? "700.HK");
@@ -78,21 +111,38 @@ export function BacktestWorkbench({
     [strategies, strategyType]
   );
 
+  const getSymbolName = (sym: string): string => {
+    const key = sym.trim().toUpperCase();
+    return symbolNames?.[key] ?? "";
+  };
+
   const quickSymbolChoices = useMemo(() => {
     const map = new Map<string, { symbol: string; name: string; cachedBars: number; period: Period }>();
     for (const c of cacheItems) {
       const prev = map.get(c.symbol);
       if (!prev || c.period === period) {
-        map.set(c.symbol, { symbol: c.symbol, name: c.name, cachedBars: c.bar_count, period: c.period });
+        map.set(c.symbol, {
+          symbol: c.symbol,
+          name: c.name || symbolNames?.[c.symbol.toUpperCase()] || "",
+          cachedBars: c.bar_count,
+          period: c.period,
+        });
       }
     }
     for (const u of universeSymbols) {
       if (!map.has(u.symbol)) {
-        map.set(u.symbol, { symbol: u.symbol, name: u.name, cachedBars: 0, period: "1m" });
+        map.set(u.symbol, {
+          symbol: u.symbol,
+          name: u.name || symbolNames?.[u.symbol.toUpperCase()] || "",
+          cachedBars: 0,
+          period: "1m",
+        });
       }
     }
     return Array.from(map.values());
-  }, [cacheItems, universeSymbols, period]);
+  }, [cacheItems, universeSymbols, symbolNames, period]);
+
+  const currentSymbolName = getSymbolName(symbol);
 
   const executeBacktest = async (override?: {
     symbol?: string;
@@ -256,24 +306,21 @@ export function BacktestWorkbench({
         {/* Symbol & Period */}
         <div className="space-y-2.5">
           <div>
-            <label className="block text-[11px] font-medium text-slate-400 mb-1">标的（支持直接输入或点选观察池）</label>
-            <input
-              list="cairn-workbench-symbols"
+            <label className="block text-[11px] font-medium text-slate-400 mb-1">标的（支持按代码 / 名称搜索补全）</label>
+            <SymbolInput
               value={symbol}
-              onChange={(e) => setSymbol(e.target.value.toUpperCase())}
-              placeholder="如 700.HK / AAPL.US / 600519.SH"
-              className="w-full rounded-lg border border-slate-700/80 bg-slate-900/90 px-3 py-2 text-xs text-slate-100 font-mono-num focus:border-cyan-500 focus:outline-none"
+              symbolName={currentSymbolName}
+              onChange={setSymbol}
+              onSelectItem={(item) => {
+                if (item.name) onResolveSymbolName?.(item.symbol, item.name);
+                if (item.cached && item.cached_period) setPeriod(item.cached_period);
+              }}
+              onCatalogSynced={onDataChanged}
+              placeholder="输入代码或名称，如 工业富联 / 中际旭创 / AMD"
             />
-            <datalist id="cairn-workbench-symbols">
-              {quickSymbolChoices.map((item) => (
-                <option key={item.symbol} value={item.symbol}>
-                  {item.name} {item.cachedBars > 0 ? `(已缓存 ${item.cachedBars.toLocaleString()} 条)` : "(点击回测自动拉取)"}
-                </option>
-              ))}
-            </datalist>
             {quickSymbolChoices.length > 0 && (
-              <div className="flex flex-wrap gap-1 mt-1.5">
-                {quickSymbolChoices.slice(0, 6).map((item) => (
+              <div className="flex flex-wrap gap-1.5 mt-1.5">
+                {quickSymbolChoices.slice(0, 8).map((item) => (
                   <button
                     key={item.symbol}
                     type="button"
@@ -281,13 +328,22 @@ export function BacktestWorkbench({
                       setSymbol(item.symbol);
                       if (item.cachedBars > 0) setPeriod(item.period);
                     }}
-                    className={`px-1.5 py-0.5 rounded text-[10px] font-mono-num border transition cursor-pointer ${
+                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-mono-num border transition cursor-pointer ${
                       symbol === item.symbol
                         ? "bg-cyan-500/20 text-cyan-200 border-cyan-500/40"
-                        : "bg-slate-900/70 text-slate-400 border-slate-800 hover:text-slate-200"
+                        : "bg-slate-900/70 text-slate-300 border-slate-800 hover:text-slate-100 hover:border-slate-700"
                     }`}
                   >
-                    {item.symbol}
+                    <span>{item.symbol}</span>
+                    {item.name && (
+                      <span
+                        className={`font-sans ${
+                          symbol === item.symbol ? "text-cyan-300/85" : "text-slate-500"
+                        }`}
+                      >
+                        {item.name}
+                      </span>
+                    )}
                   </button>
                 ))}
               </div>
@@ -297,57 +353,46 @@ export function BacktestWorkbench({
           <div className="grid grid-cols-2 gap-2">
             <div>
               <label className="block text-[11px] font-medium text-slate-400 mb-1">K 线周期</label>
-              <select
+              <Select
                 value={period}
-                onChange={(e) => setPeriod(e.target.value as Period)}
-                className="w-full rounded-lg border border-slate-700/80 bg-slate-900/90 px-2.5 py-1.5 text-xs text-slate-100 font-mono-num focus:border-cyan-500 focus:outline-none"
-              >
-                {PERIODS.map((p) => (
-                  <option key={p} value={p}>
-                    {p}
-                  </option>
-                ))}
-              </select>
+                options={PERIOD_OPTIONS}
+                onChange={setPeriod}
+                buttonClassName="px-2.5 py-1.5 font-mono-num"
+                ariaLabel="K 线周期"
+              />
             </div>
             <div>
               <label className="block text-[11px] font-medium text-slate-400 mb-1">复权口径</label>
-              <select
+              <Select
                 value={adjust}
-                onChange={(e) => setAdjust(e.target.value as AdjustMode)}
-                className="w-full rounded-lg border border-slate-700/80 bg-slate-900/90 px-2.5 py-1.5 text-xs text-slate-100 focus:border-cyan-500 focus:outline-none"
-              >
-                <option value="forward">动态前复权</option>
-                <option value="none">原始不复权</option>
-              </select>
+                options={ADJUST_OPTIONS}
+                onChange={setAdjust}
+                buttonClassName="px-2.5 py-1.5"
+                ariaLabel="复权口径"
+              />
             </div>
           </div>
 
           <div className="grid grid-cols-2 gap-2">
             <div>
               <label className="block text-[11px] font-medium text-slate-400 mb-1">回测窗口</label>
-              <select
+              <Select
                 value={daysPreset}
-                onChange={(e) => setDaysPreset(e.target.value)}
-                className="w-full rounded-lg border border-slate-700/80 bg-slate-900/90 px-2.5 py-1.5 text-xs text-slate-100 focus:border-cyan-500 focus:outline-none"
-              >
-                <option value="all">全部本地缓存</option>
-                <option value="7">最近 7 天</option>
-                <option value="15">最近 15 天</option>
-                <option value="30">最近 30 天</option>
-                <option value="90">最近 90 天</option>
-                <option value="custom">自定义起止日期</option>
-              </select>
+                options={DAYS_PRESET_OPTIONS}
+                onChange={setDaysPreset}
+                buttonClassName="px-2.5 py-1.5"
+                ariaLabel="回测窗口"
+              />
             </div>
             <div>
               <label className="block text-[11px] font-medium text-slate-400 mb-1">交易时段</label>
-              <select
+              <Select
                 value={session}
-                onChange={(e) => setSession(e.target.value as TradeSessionFilter)}
-                className="w-full rounded-lg border border-slate-700/80 bg-slate-900/90 px-2.5 py-1.5 text-xs text-slate-100 focus:border-cyan-500 focus:outline-none"
-              >
-                <option value="intraday">常规盘 (Intraday)</option>
-                <option value="all">全时段 (含盘前盘后)</option>
-              </select>
+                options={SESSION_OPTIONS}
+                onChange={setSession}
+                buttonClassName="px-2.5 py-1.5"
+                ariaLabel="交易时段"
+              />
             </div>
           </div>
 
@@ -379,10 +424,14 @@ export function BacktestWorkbench({
         <div className="border-t border-slate-800/80 pt-3.5 space-y-2.5">
           <div>
             <label className="block text-[11px] font-medium text-slate-400 mb-1">策略模板</label>
-            <select
+            <Select
               value={strategyType}
-              onChange={(e) => {
-                const nextType = e.target.value;
+              options={strategies.map((s) => ({
+                value: s.type,
+                label: s.display_name,
+                hint: s.type,
+              }))}
+              onChange={(nextType) => {
                 setStrategyType(nextType);
                 const meta = strategies.find((s) => s.type === nextType);
                 if (meta) {
@@ -391,14 +440,8 @@ export function BacktestWorkbench({
                   setParams(defaults);
                 }
               }}
-              className="w-full rounded-lg border border-slate-700/80 bg-slate-900/90 px-3 py-2 text-xs text-slate-100 focus:border-cyan-500 focus:outline-none"
-            >
-              {strategies.map((s) => (
-                <option key={s.type} value={s.type}>
-                  {s.display_name} ({s.type})
-                </option>
-              ))}
-            </select>
+              ariaLabel="策略模板"
+            />
             {activeStrategy?.description && (
               <p className="mt-1.5 text-[11px] leading-relaxed text-slate-500">
                 {activeStrategy.description}
@@ -573,9 +616,10 @@ export function BacktestWorkbench({
           <>
             <KlineChart
               symbol={result.summary.symbol}
+              symbolName={getSymbolName(result.summary.symbol)}
               period={result.summary.period}
               timezone={result.summary.timezone}
-              bars={result.bars ?? []}
+              bars={result.bars ?? EMPTY_BARS}
               fills={result.fills}
               indicators={result.indicators}
               focusTime={focusTime}
@@ -808,9 +852,14 @@ export function BacktestWorkbench({
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-800/60 font-mono-num">
-                      {batchResult.results.map((r) => (
-                        <tr key={r.symbol} className="hover:bg-slate-800/45">
-                          <td className="px-4 py-2.5 font-semibold text-slate-100">{r.symbol}</td>
+                      {batchResult.results.map((r) => {
+                        const rName = getSymbolName(r.symbol);
+                        return (
+                          <tr key={r.symbol} className="hover:bg-slate-800/45">
+                            <td className="px-4 py-2.5">
+                              <div className="font-semibold text-slate-100">{r.symbol}</div>
+                              {rName && <div className="text-[11px] text-slate-500 font-sans">{rName}</div>}
+                            </td>
                           <td className="px-4 py-2.5">
                             <span className={`px-1.5 py-0.5 rounded border text-[10px] ${marketBadgeStyle(r.market)}`}>
                               {r.market}
@@ -839,7 +888,8 @@ export function BacktestWorkbench({
                             </button>
                           </td>
                         </tr>
-                      ))}
+                        );
+                      })}
                     </tbody>
                   </table>
                 )}

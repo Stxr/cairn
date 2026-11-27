@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   CandlestickChart,
   Database,
@@ -46,6 +46,14 @@ export default function App() {
 
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [authModalReason, setAuthModalReason] = useState<string | null>(null);
+  const [resolvedNames, setResolvedNames] = useState<Record<string, string>>({});
+
+  const rememberSymbolName = useCallback((symbol: string, name: string) => {
+    const sym = symbol.trim().toUpperCase();
+    const cleanName = name.trim();
+    if (!sym || !cleanName) return;
+    setResolvedNames((prev) => (prev[sym] === cleanName ? prev : { ...prev, [sym]: cleanName }));
+  }, []);
 
   const loadBootstrap = useCallback(async () => {
     setRefreshing(true);
@@ -96,6 +104,26 @@ export default function App() {
     },
     [loadBootstrap]
   );
+
+  const symbolNameMap = useMemo(() => {
+    const map: Record<string, string> = { ...resolvedNames };
+    if (cacheData?.symbol_names) {
+      for (const [sym, name] of Object.entries(cacheData.symbol_names)) {
+        if (name) map[sym.toUpperCase()] = name;
+      }
+    }
+    for (const u of cacheData?.universe_symbols ?? []) {
+      if (u.name && !map[u.symbol.toUpperCase()]) {
+        map[u.symbol.toUpperCase()] = u.name;
+      }
+    }
+    for (const item of cacheData?.items ?? []) {
+      if (item.name && !map[item.symbol.toUpperCase()]) {
+        map[item.symbol.toUpperCase()] = item.name;
+      }
+    }
+    return map;
+  }, [cacheData, resolvedNames]);
 
   const monitorLive = Boolean(
     overview?.runtime?.monitor_running || overview?.runtime?.external_monitor
@@ -199,9 +227,11 @@ export default function App() {
           <BacktestWorkbench
             cacheItems={cacheData?.items ?? []}
             universeSymbols={cacheData?.universe_symbols ?? []}
+            symbolNames={symbolNameMap}
             strategies={strategiesData?.builtins ?? []}
             preset={preset}
             onPresetConsumed={() => setPreset(null)}
+            onResolveSymbolName={rememberSymbolName}
             onDataChanged={() => void loadBootstrap()}
           />
         )}
@@ -209,8 +239,10 @@ export default function App() {
           <GridOptimizer
             cacheItems={cacheData?.items ?? []}
             universeSymbols={cacheData?.universe_symbols ?? []}
+            symbolNames={symbolNameMap}
             strategies={strategiesData?.builtins ?? []}
             onLoadPreset={handleOpenInWorkbench}
+            onResolveSymbolName={rememberSymbolName}
             onDataChanged={() => void loadBootstrap()}
           />
         )}
@@ -218,20 +250,27 @@ export default function App() {
           <CacheQuotaView
             cacheData={cacheData}
             quotaData={quotaData}
+            symbolNames={symbolNameMap}
             onJumpBacktest={handleOpenInWorkbench}
+            onResolveSymbolName={rememberSymbolName}
             onDataChanged={() => void loadBootstrap()}
           />
         )}
         {activeTab === "monitor" && (
-          <LiveMonitorView onInspectSignal={handleOpenInWorkbench} />
+          <LiveMonitorView
+            symbolNames={symbolNameMap}
+            onInspectSignal={handleOpenInWorkbench}
+          />
         )}
         {activeTab === "system" && (
           <SystemConnectView
             authStatus={authStatus}
+            symbolNames={symbolNameMap}
             onOpenAuthModal={() => {
               setAuthModalReason(null);
               setAuthModalOpen(true);
             }}
+            onResolveSymbolName={rememberSymbolName}
             onDataChanged={() => void loadBootstrap()}
           />
         )}

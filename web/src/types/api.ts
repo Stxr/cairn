@@ -143,12 +143,50 @@ export interface UniverseSymbolItem {
   session: TradeSessionFilter;
 }
 
+export interface SymbolCatalogStats {
+  total: number;
+  by_market: Record<string, number>;
+  updated_at: string | null;
+  syncing?: boolean;
+}
+
+export interface SymbolSearchItem {
+  symbol: string;
+  code: string;
+  market: Market;
+  name: string;
+  name_zh: string;
+  name_en: string;
+  asset_type: string;
+  cached?: boolean;
+  in_universe?: boolean;
+  cached_period?: Period | null;
+  cached_bars?: number;
+}
+
+export interface SymbolSearchResponse {
+  query: string;
+  items: SymbolSearchItem[];
+  catalog_total: number;
+  used_online_fallback?: boolean;
+}
+
+export interface CatalogSyncResponse {
+  total_upserted: number;
+  total_catalog_size: number;
+  by_market: Record<string, number>;
+  warnings: string[];
+  updated_at: string | null;
+}
+
 export interface CacheResponse {
   disk_usage_mb: number;
   total_series: number;
   total_bars: number;
   items: CacheItem[];
   universe_symbols?: UniverseSymbolItem[];
+  symbol_names?: Record<string, string>;
+  catalog?: SymbolCatalogStats;
 }
 
 export interface SyncInfo {

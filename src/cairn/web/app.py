@@ -30,6 +30,7 @@ from cairn.core.config import (
 )
 from cairn.core.errors import CairnDomainError
 from cairn.core.models import AdjustMode, Bar, ExecutionMode, Market, Period, TradeSessionFilter
+from cairn.data.catalog import suggest_symbols_online, sync_symbol_catalog
 from cairn.data.quota import QuotaBudgetExceededError, StateDatabase, make_history_kline_limiter
 from cairn.data.storage import MARKET_TIMEZONES, MarketDataStore
 from cairn.data.syncer import HistorySyncer, SyncReport
@@ -39,6 +40,7 @@ from cairn.strategy import STRATEGY_REGISTRY, create_strategy, list_strategy_met
 from cairn.web.schemas import (
     BacktestBatchRequest,
     BacktestRunRequest,
+    CatalogSyncRequest,
     ConnectionPrefsRequest,
     GridSearchRequest,
     MonitorStartRequest,
@@ -477,6 +479,7 @@ def create_app(
 
         statics = {s.symbol.upper(): s for s in db.list_all_statics()}
         rows = db.list_sync_coverage()
+        catalog_names = db.lookup_catalog_names([r["symbol"].upper() for r in rows])
         items: list[dict[str, Any]] = []
         for r in rows:
             sym = r["symbol"].upper()
@@ -485,9 +488,11 @@ def create_app(
             except ValueError:
                 mkt = "UNKNOWN"
             st = statics.get(sym)
-            name = (st.name_zh or st.name_en) if st else uni_names.get(sym, "")
-            if not name:
-                name = uni_names.get(sym, "")
+            name = (
+                (st.name_zh or uni_names.get(sym, "") or catalog_names.get(sym, "") or st.name_en)
+                if st
+                else (uni_names.get(sym, "") or catalog_names.get(sym, ""))
+            )
             items.append(
                 {
                     "symbol": sym,
@@ -694,14 +699,40 @@ def create_app(
     async def auth_doctor() -> dict[str, Any]:
         return await auth_svc.run_doctor(allow_interactive_oauth=False)
 
+    catalog_sync_lock = asyncio.Lock()
+
     @app.get("/api/cache")
     async def get_cache() -> dict[str, Any]:
         items = _build_cache_items()
         uni = _safe_load_universe(eff_universe_path)
+        statics = {s.symbol.upper(): s for s in db.list_all_statics()}
+
+        known_syms = set(statics.keys())
+        for x in items:
+            known_syms.add(x["symbol"].upper())
+        for _, grp in uni.markets.items():
+            for entry in grp.symbols:
+                known_syms.add(entry.symbol.upper())
+        for q_row in db.get_month_symbols():
+            known_syms.add(q_row["symbol"].upper())
+        catalog_names = db.lookup_catalog_names(list(known_syms))
+
+        symbol_names: dict[str, str] = dict(catalog_names)
+        for _, grp in uni.markets.items():
+            for entry in grp.symbols:
+                sym = entry.symbol.upper()
+                if entry.name:
+                    symbol_names[sym] = entry.name
+        for sym, st in statics.items():
+            if st.name_zh:
+                symbol_names[sym] = st.name_zh
+            elif sym not in symbol_names and st.name_en:
+                symbol_names[sym] = st.name_en
+
         uni_symbols = [
             {
                 "symbol": entry.symbol.upper(),
-                "name": entry.name,
+                "name": entry.name or symbol_names.get(entry.symbol.upper(), ""),
                 "market": mkt.value,
                 "session": (entry.session or grp.session).value,
             }
@@ -709,12 +740,171 @@ def create_app(
             for entry in grp.symbols
         ]
         disk_mb = round(data_store.disk_usage_bytes() / (1024 * 1024), 2)
+        cat_stats = db.get_catalog_stats()
+        cat_stats["syncing"] = catalog_sync_lock.locked()
         return {
             "disk_usage_mb": disk_mb,
             "total_series": len(items),
             "total_bars": sum(x["bar_count"] for x in items),
             "items": items,
             "universe_symbols": uni_symbols,
+            "symbol_names": symbol_names,
+            "catalog": cat_stats,
+        }
+
+    @app.get("/api/catalog/status")
+    async def get_catalog_status() -> dict[str, Any]:
+        stats = db.get_catalog_stats()
+        stats["syncing"] = catalog_sync_lock.locked()
+        return stats
+
+    @app.post("/api/catalog/sync")
+    async def post_catalog_sync(req: CatalogSyncRequest | None = None) -> dict[str, Any]:
+        markets = tuple(req.markets) if req and req.markets else ("CN", "HK", "US")
+        async with catalog_sync_lock:
+            res = await sync_symbol_catalog(
+                db,
+                markets=markets,
+                universe_path=eff_universe_path,
+            )
+        stats = db.get_catalog_stats()
+        return {
+            "total_upserted": res.total_upserted,
+            "total_catalog_size": res.total_catalog_size,
+            "by_market": res.by_market,
+            "warnings": res.warnings,
+            "updated_at": stats.get("updated_at"),
+        }
+
+    @app.get("/api/symbols/search")
+    async def search_symbols(
+        q: str = Query(default="", description="代码、中文简称、英文名或拼音首字母"),
+        market: str | None = Query(default=None, description="可选市场过滤: CN | HK | US"),
+        limit: int = Query(default=15, ge=1, le=50),
+        allow_online: bool = Query(default=True, description="本地目录未命中时自动走免费在线补全并写回缓存"),
+    ) -> dict[str, Any]:
+        query = q.strip()
+        q_upper = query.upper()
+        mkt_filter = market.upper() if market and market.upper() in ("CN", "HK", "US") else None
+
+        cache_items = _build_cache_items()
+        cached_map: dict[str, dict[str, Any]] = {}
+        for c in cache_items:
+            sym = c["symbol"].upper()
+            prev = cached_map.get(sym)
+            if prev is None or (c["period"] == "1m" and prev["period"] != "1m"):
+                cached_map[sym] = c
+
+        uni = _safe_load_universe(eff_universe_path)
+        uni_map: dict[str, dict[str, Any]] = {}
+        for mkt, grp in uni.markets.items():
+            for entry in grp.symbols:
+                uni_map[entry.symbol.upper()] = {
+                    "symbol": entry.symbol.upper(),
+                    "market": mkt.value,
+                    "name": entry.name,
+                }
+
+        results: list[dict[str, Any]] = []
+        seen: set[str] = set()
+
+        def _append_item(raw: dict[str, Any]) -> None:
+            sym = str(raw["symbol"]).upper()
+            if sym in seen:
+                return
+            if mkt_filter and str(raw.get("market", "")).upper() != mkt_filter:
+                return
+            seen.add(sym)
+            cov = cached_map.get(sym)
+            uni_row = uni_map.get(sym)
+            name_zh = str(raw.get("name_zh") or "")
+            name_en = str(raw.get("name_en") or "")
+            display_name = str(raw.get("name") or name_zh or (uni_row["name"] if uni_row else "") or name_en).strip()
+            results.append(
+                {
+                    "symbol": sym,
+                    "code": str(raw.get("code") or sym.split(".", 1)[0]),
+                    "market": str(raw.get("market") or "UNKNOWN"),
+                    "name": display_name,
+                    "name_zh": name_zh,
+                    "name_en": name_en,
+                    "asset_type": str(raw.get("asset_type") or "STOCK"),
+                    "cached": cov is not None,
+                    "in_universe": uni_row is not None,
+                    "cached_period": cov["period"] if cov else None,
+                    "cached_bars": int(cov["bar_count"]) if cov else 0,
+                }
+            )
+
+        # 1) Prioritize matching cached & watchlist symbols first
+        priority_pool: list[dict[str, Any]] = []
+        for sym, cov in cached_map.items():
+            priority_pool.append(
+                {
+                    "symbol": sym,
+                    "code": sym.split(".", 1)[0],
+                    "market": cov["market"],
+                    "name": cov["name"],
+                    "name_zh": cov["name"],
+                    "name_en": "",
+                    "asset_type": "STOCK",
+                }
+            )
+        for sym, u in uni_map.items():
+            if sym not in cached_map:
+                priority_pool.append(
+                    {
+                        "symbol": sym,
+                        "code": sym.split(".", 1)[0],
+                        "market": u["market"],
+                        "name": u["name"],
+                        "name_zh": u["name"],
+                        "name_en": "",
+                        "asset_type": "STOCK",
+                    }
+                )
+
+        if not query:
+            for item in priority_pool[:limit]:
+                _append_item(item)
+        else:
+            for item in priority_pool:
+                if (
+                    q_upper in item["symbol"]
+                    or q_upper in item["code"]
+                    or query.lower() in item["name"].lower()
+                ):
+                    _append_item(item)
+                    if len(results) >= limit:
+                        break
+
+        # 2) Local SQLite full symbol_catalog search
+        cat_stats = db.get_catalog_stats()
+        catalog_total = int(cat_stats["total"])
+        if query and len(results) < limit:
+            for row in db.search_symbol_catalog(query, market=mkt_filter, limit=limit * 2):
+                _append_item(row)
+                if len(results) >= limit:
+                    break
+
+        # 3) Best-effort free online suggest fallback when local hits are sparse (and cache back to SQLite)
+        used_online = False
+        if query and allow_online and (len(results) < min(5, limit) or catalog_total == 0):
+            online_hits = await suggest_symbols_online(query, market=mkt_filter, limit=limit)
+            if online_hits:
+                used_online = True
+                db.upsert_catalog_entries(online_hits)
+                for row in online_hits:
+                    _append_item(row)
+                    if len(results) >= limit:
+                        break
+                catalog_total = int(db.get_catalog_stats()["total"])
+
+        return {
+            "query": query,
+            "items": results[:limit],
+            "catalog_total": catalog_total,
+            "used_online_fallback": used_online,
         }
 
     @app.post("/api/sync")

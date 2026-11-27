@@ -60,25 +60,27 @@ class HistorySyncer:
         self.limiter = limiter or make_history_kline_limiter()
         self.http_client = http_client
 
-    async def sync_static_info(self, symbols: list[str]) -> list[SecurityStatic]:
+    async def sync_static_info(self, symbols: list[str], chunk_size: int = 200) -> list[SecurityStatic]:
         if not symbols:
             return []
         norm_syms = [s.upper() for s in symbols]
-        infos = await self.quote_ctx.static_info(norm_syms)
         saved: list[SecurityStatic] = []
-        for item in infos:
-            sym = item.symbol.upper()
-            st = SecurityStatic(
-                symbol=sym,
-                market=Market.from_symbol(sym),
-                name_zh=str(getattr(item, "name_cn", "") or getattr(item, "name_zh", "") or ""),
-                name_en=str(getattr(item, "name_en", "") or ""),
-                currency=str(getattr(item, "currency", "HKD") or "HKD"),
-                lot_size=max(int(getattr(item, "lot_size", 1) or 1), 1),
-                exchange=str(getattr(item, "exchange", "") or ""),
-            )
-            self.state_db.upsert_static(st)
-            saved.append(st)
+        for idx in range(0, len(norm_syms), max(chunk_size, 1)):
+            chunk = norm_syms[idx : idx + max(chunk_size, 1)]
+            infos = await self.quote_ctx.static_info(chunk)
+            for item in infos:
+                sym = item.symbol.upper()
+                st = SecurityStatic(
+                    symbol=sym,
+                    market=Market.from_symbol(sym),
+                    name_zh=str(getattr(item, "name_cn", "") or getattr(item, "name_zh", "") or ""),
+                    name_en=str(getattr(item, "name_en", "") or ""),
+                    currency=str(getattr(item, "currency", "HKD") or "HKD"),
+                    lot_size=max(int(getattr(item, "lot_size", 1) or 1), 1),
+                    exchange=str(getattr(item, "exchange", "") or ""),
+                )
+                self.state_db.upsert_static(st)
+                saved.append(st)
         return saved
 
     async def sync_corp_actions(self, symbol: str) -> int:
@@ -204,18 +206,28 @@ class HistorySyncer:
         cached_floor = coverage.get("history_floor_date") if coverage else None
         cached_count = int(coverage.get("bar_count", 0)) if coverage else 0
 
-        # Determine effective target start taking known floor date into account
-        effective_start = start_utc
-        if cached_floor and period.is_intraday:
-            floor_dt = datetime.fromisoformat(f"{cached_floor}T00:00:00+00:00")
-            if effective_start < floor_dt:
-                effective_start = floor_dt
-
         cached_updated = (
             datetime.fromisoformat(coverage["updated_at"]).astimezone(timezone.utc)
             if coverage and coverage.get("updated_at")
             else None
         )
+
+        # Determine effective target start taking known floor date into account.
+        # If the user explicitly requests >30 days earlier than a previously recorded floor
+        # and the floor was not freshly confirmed within the last 12 hours (Longbridge tier
+        # upgrades from 3yr -> 8yr take effect next trading day), allow a lightweight head probe
+        # without re-downloading already-cached bars.
+        effective_start = start_utc
+        reprobe_floor = False
+        if cached_floor and period.is_intraday and not force_refresh:
+            floor_dt = datetime.fromisoformat(f"{cached_floor}T00:00:00+00:00")
+            floor_confirmed_recently = (
+                cached_updated is not None and (now_utc - cached_updated) < timedelta(hours=12)
+            )
+            if effective_start < floor_dt - timedelta(days=30) and not floor_confirmed_recently:
+                reprobe_floor = True
+            elif effective_start < floor_dt:
+                effective_start = floor_dt
         # Determine missing spans: tail (recent) and head (older history)
         # Allow a 4-day tolerance on historical start for non-trading weekends/holidays
         head_covered = cached_earliest is not None and cached_earliest <= (effective_start + timedelta(days=4))
@@ -247,11 +259,34 @@ class HistorySyncer:
         new_slot = self.state_db.record_symbol_query(sym, budget=self.quota_budget)
 
         collected: list[Bar] = []
+        total_fetched = 0
+        total_cached = cached_count
         api_calls = 0
-        floor_date: str | None = cached_floor
+        floor_date: str | None = None if (force_refresh or reprobe_floor) else cached_floor
+        checkpoint_bars = 20_000
+
+        def _flush_checkpoint(*, final: bool = False) -> None:
+            nonlocal total_cached
+            if collected:
+                total_cached = self.store.save_bars(
+                    collected,
+                    session=session,
+                    history_floor_date=floor_date,
+                )
+                collected.clear()
+            elif final and floor_date and coverage:
+                self.state_db.upsert_sync_coverage(
+                    symbol=sym,
+                    period=period.value,
+                    session=session.value,
+                    earliest_ts=cached_earliest,
+                    latest_ts=cached_latest,
+                    bar_count=total_cached,
+                    history_floor_date=floor_date,
+                )
 
         async def _pull_backward(stop_at: datetime, start_cursor: datetime | None) -> None:
-            nonlocal api_calls, floor_date
+            nonlocal api_calls, floor_date, total_fetched
             cursor = start_cursor
             prev_earliest: datetime | None = None
             while True:
@@ -266,6 +301,9 @@ class HistorySyncer:
                     break
 
                 collected.extend(batch)
+                total_fetched += len(batch)
+                if len(collected) >= checkpoint_bars:
+                    _flush_checkpoint()
                 earliest_in_batch = batch[0].timestamp
                 if earliest_in_batch <= stop_at:
                     break
@@ -278,7 +316,7 @@ class HistorySyncer:
                     break
 
         if force_refresh or cached_latest is None or cached_earliest is None:
-            # Cold cache: pull continuously from end_utc back to effective_start
+            # Cold cache (or force_refresh re-probe): pull continuously from end_utc back to effective_start
             start_cursor = None if end_utc >= now_utc - timedelta(minutes=5) else end_utc
             await _pull_backward(stop_at=effective_start, start_cursor=start_cursor)
         else:
@@ -293,31 +331,14 @@ class HistorySyncer:
                     start_cursor=cached_earliest - timedelta(seconds=1),
                 )
 
-        if collected:
-            total_cached = self.store.save_bars(
-                collected,
-                session=session,
-                history_floor_date=floor_date,
-            )
-        else:
-            total_cached = cached_count
-            if floor_date and coverage:
-                self.state_db.upsert_sync_coverage(
-                    symbol=sym,
-                    period=period.value,
-                    session=session.value,
-                    earliest_ts=cached_earliest,
-                    latest_ts=cached_latest,
-                    bar_count=cached_count,
-                    history_floor_date=floor_date,
-                )
+        _flush_checkpoint(final=True)
 
-        note = f"触达账户历史下限 {floor_date}" if floor_date and not cached_floor else "增量同步完成"
+        note = f"触达账户历史下限 {floor_date}" if floor_date and floor_date != cached_floor else "增量同步完成"
         return SyncReport(
             symbol=sym,
             period=period,
             session=session,
-            fetched_bars=len(collected),
+            fetched_bars=total_fetched,
             total_cached_bars=total_cached,
             api_calls=api_calls,
             cache_hit_only=False,

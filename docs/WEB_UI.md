@@ -82,7 +82,8 @@ pnpm --dir web dev
    - 支持按夏普比率、总收益率、索提诺、卡玛、盈亏比、胜率或最小最大回撤排序。
    - **点击热力图任意格子或排行榜行**，可一键载入该参数组合并跳转回测工作台展开完整 K 线复盘。
 3. **缓存与配额（Cache & Quota）**
-   - 内置「在线增量同步」工具条，可直接在网页一键回补全部 `universe.yaml` 或指定标的的历史 K 线。
+   - 内置「在线增量同步」工具条，支持按中文简称 / 英文 / 代码多标的自动补全（如 `工业富联`、`中际旭创`、`AMD`），支持 7 天 / 15 天 / 30 天 / 90 天 / 1 年 / 3 年 / 8 年及自定义日期区间回补（长周期每 20,000 根自动分段落盘支持断点续传，3 年升档 8 年自动探测头部历史）。
+   - 内置「三地名称目录」一键同步（等价于 `cairn catalog sync` 或 `uv run python scripts/sync_symbol_catalog.py`），将港/美/A 全市场股票与 ETF 目录缓存到本地 SQLite `symbol_catalog`（零 Longbridge 配额消耗），并在未命中时自动走免费在线联想兜底并写回缓存。
    - 展示 `sync_coverage` 本地确定性缓存水位线、Parquet Zstd 磁盘占用、以及本月免费独立标的配额账本（`used / 380`，官方上限 400）。
    - 内置交互式历史 K 线浏览器，支持实时切换前复权/不复权查看分红除权前后价格曲线。
 4. **实时监控看板（Live Monitor）**
@@ -108,7 +109,9 @@ pnpm --dir web dev
 | `POST /api/auth/token` | 保存 API Token 模式凭证至 `.env` 并热生效 |
 | `POST /api/auth/prefs` | 热更新接入节点（`auto|cn|hk|global`）与夜盘开关 |
 | `POST /api/auth/doctor` | 运行全链路系统体检（等价于 `cairn doctor`） |
-| `GET /api/cache` | 本地 Parquet 缓存水位线、静态元数据与观察池标的列表 |
+| `GET /api/cache` | 本地 Parquet 缓存水位线、静态元数据、名称映射、目录统计与观察池标的列表 |
+| `GET /api/symbols/search` | 三地标的自动补全检索（优先缓存/观察池 → 本地 SQLite `symbol_catalog` → 免费在线联想兜底并回写缓存） |
+| `GET /api/catalog/status` / `POST /api/catalog/sync` | 查询或同步港/美/A 全市场证券名称目录到本地 SQLite（零 Longbridge 配额消耗） |
 | `POST /api/sync` | 缓存优先增量同步指定标的或观察池行情（HTTP 通道） |
 | `GET /api/quota` / `POST /api/quota/seed` | 查询或手动补登当月独立标的配额账本 |
 | `GET /api/bars` | 按标的/周期/时段/复权口径查询本地历史 K 线 |
