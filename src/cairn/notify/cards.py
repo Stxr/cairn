@@ -284,6 +284,7 @@ def build_help_card() -> dict[str, Any]:
             {"cmd": "**/quote**", "desc": "港/美/A 三地实时行情卡片", "example": "`/quote AAPL.US`"},
             {"cmd": "**/cache**", "desc": "本地 Parquet 分钟线缓存清单", "example": "`/cache` 或 `缓存`"},
             {"cmd": "**/quota**", "desc": "当月免费独立标的配额账本", "example": "`/quota` 或 `配额`"},
+            {"cmd": "**/watch**", "desc": "查看或增删三地观察池 (HK/US/CN)", "example": "`/watch add NVDA.US` / `/watch rm 700.HK`"},
             {"cmd": "**/ai**", "desc": "查看或一键切换 AI 模型与推理档位", "example": "`/ai` 或 `/ai gemini-4-neon medium`"},
             {"cmd": "**/pause**", "desc": "暂停实时信号推送（缓存照常）", "example": "`/pause`"},
             {"cmd": "**/resume**", "desc": "恢复实时信号推送", "example": "`/resume`"},
@@ -605,6 +606,91 @@ def build_ai_config_card(ai_status: dict[str, Any]) -> dict[str, Any]:
         tags=[(cur_model, "turquoise"), (cur_thinking.upper(), "blue")],
         elements=elements,
         summary=f"Cairn AI 模型: {cur_model} ({cur_thinking})",
+    )
+
+
+def build_watchlist_card(
+    summary: dict[str, Any],
+    *,
+    notice: str = "",
+) -> dict[str, Any]:
+    """Card 2.0 summary of three-market watchlist (`universe.yaml`) with add/remove instructions."""
+    by_mkt = summary.get("by_market") or {}
+    hk_cnt = int(by_mkt.get("HK", 0))
+    us_cnt = int(by_mkt.get("US", 0))
+    cn_cnt = int(by_mkt.get("CN", 0))
+    total = int(summary.get("total_count", hk_cnt + us_cnt + cn_cnt))
+    items = list(summary.get("items") or [])
+
+    elements: list[dict[str, Any]] = [
+        _kpi_row(
+            [
+                ("港股 HK", f"{hk_cnt} 只", "blue"),
+                ("美股 US", f"{us_cnt} 只", "turquoise"),
+                ("A 股 CN (只读)", f"{cn_cnt} 只", "orange"),
+            ]
+        ),
+    ]
+    if notice:
+        elements.append({"tag": "markdown", "content": f"**{notice}**"})
+
+    preview = items[:12]
+    if preview:
+        rows = [
+            {
+                "symbol": f"**{it.get('symbol', '')}**",
+                "name": str(it.get("name", "") or "—"),
+                "market": str(it.get("market", "")),
+                "guard": "只读" if it.get("cn_hard_locked") else str(it.get("session", "intraday")),
+            }
+            for it in preview
+        ]
+        elements.append(
+            {
+                "tag": "table",
+                "page_size": 12,
+                "row_height": "low",
+                "header_style": {
+                    "text_align": "left",
+                    "text_size": "normal",
+                    "background_style": "grey",
+                    "bold": True,
+                    "lines": 1,
+                },
+                "columns": [
+                    {"name": "symbol", "display_name": "标的", "data_type": "lark_md", "width": "110px"},
+                    {"name": "name", "display_name": "名称", "data_type": "text", "width": "auto"},
+                    {"name": "market", "display_name": "市场", "data_type": "text", "width": "60px"},
+                    {"name": "guard", "display_name": "时段/护栏", "data_type": "text", "width": "85px"},
+                ],
+                "rows": rows,
+            }
+        )
+    if total > len(preview):
+        elements.append(
+            {
+                "tag": "markdown",
+                "content": f"<font color='grey'>仅展示前 {len(preview)} 只，当前观察池共 {total} 只标的。可发送 `/watch HK` / `/watch US` / `/watch CN` 按市场查看。</font>",
+                "text_size": "notation",
+            }
+        )
+
+    elements.append(
+        {
+            "tag": "markdown",
+            "content": "<font color='grey'>指令：`/watch add NVDA.US [英伟达]` 添加 · `/watch rm NVDA.US` 移除（与 Web 工作台和 CLI 共享 `universe.yaml`）</font>",
+            "text_size": "notation",
+        }
+    )
+
+    return _card_shell(
+        title="Cairn 三地观察池",
+        subtitle=f"共 {total} 只标的 · Web / CLI / 飞书三端同步",
+        template="blue",
+        tags=[(f"总计 {total} 只", "blue")],
+        elements=elements,
+        width_mode="fill",
+        summary=f"Cairn 观察池共 {total} 只 (HK {hk_cnt} / US {us_cnt} / CN {cn_cnt})",
     )
 
 

@@ -4,6 +4,7 @@ import type {
   AiStatus,
   AuthStatus,
   BacktestBatchResponse,
+  BacktestCompareStrategiesResponse,
   BacktestRunResponse,
   BarsResponse,
   CacheResponse,
@@ -22,6 +23,7 @@ import type {
   SymbolSearchResponse,
   SyncResponse,
   TradeSessionFilter,
+  WatchlistMutationResponse,
 } from "../types/api";
 
 export class ApiError extends Error {
@@ -165,6 +167,15 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ symbol }),
     }),
+  addWatchlistSymbol: (body: { symbol: string; name?: string; session?: TradeSessionFilter | null }) =>
+    requestJson<WatchlistMutationResponse>("/api/watchlist", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  removeWatchlistSymbol: (symbol: string) =>
+    requestJson<WatchlistMutationResponse>(`/api/watchlist/${encodeURIComponent(symbol)}`, {
+      method: "DELETE",
+    }),
   getBars: (params: {
     symbol: string;
     period: Period;
@@ -212,6 +223,7 @@ export const api = {
     period: Period;
     strategy_type: string;
     params: Record<string, number>;
+    metric?: string;
     start?: string | null;
     end?: string | null;
     days?: number | null;
@@ -222,6 +234,27 @@ export const api = {
     auto_sync?: boolean;
   }) =>
     requestJson<BacktestBatchResponse>("/api/backtest/batch", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  compareStrategies: (body: {
+    symbol: string;
+    period: Period;
+    strategy_types?: string[] | null;
+    params_by_strategy?: Record<string, Record<string, number>>;
+    metric?: string;
+    start?: string | null;
+    end?: string | null;
+    days?: number | null;
+    capital: number;
+    slippage_bps: number;
+    adjust: AdjustMode;
+    session: TradeSessionFilter;
+    auto_sync?: boolean;
+    ai_model?: string | null;
+    ai_thinking_level?: string | null;
+  }) =>
+    requestJson<BacktestCompareStrategiesResponse>("/api/backtest/compare-strategies", {
       method: "POST",
       body: JSON.stringify(body),
     }),
@@ -335,4 +368,17 @@ export function marketBadgeStyle(market: string): string {
   if (market === "US") return "bg-indigo-500/15 text-indigo-300 border-indigo-500/30";
   if (market === "CN") return "bg-amber-500/15 text-amber-300 border-amber-500/30";
   return "bg-slate-500/15 text-slate-300 border-slate-500/30";
+}
+
+export function safeExternalUrl(url: string | null | undefined): string | null {
+  const trimmed = (url ?? "").trim();
+  if (!trimmed) return null;
+  if (/^https?:\/\//i.test(trimmed)) return trimmed;
+  return null;
+}
+
+export function cleanLongbridgeText(text: string | null | undefined): string {
+  if (!text) return "";
+  // Longbridge community posts embed ticker tags like `[st]ST/US/AAPL#苹果.US[/st]`
+  return text.replace(/\[st\][^#\]]*#([^\]]+)\[\/st\]/g, "$1").trim();
 }

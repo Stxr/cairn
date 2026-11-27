@@ -20,7 +20,9 @@ export function EChartBox({ option, height = 300, className = "", onClick }: ECh
     instanceRef.current = chart;
 
     const observer = new ResizeObserver(() => {
-      chart.resize();
+      if (el.clientWidth > 0 && el.clientHeight > 0) {
+        chart.resize();
+      }
     });
     observer.observe(el);
 

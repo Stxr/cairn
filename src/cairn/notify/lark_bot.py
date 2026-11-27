@@ -36,7 +36,7 @@ from lark_oapi.event.callback.model.p2_card_action_trigger import (
 )
 from rich.console import Console
 
-from cairn.core.models import Signal
+from cairn.core.models import Market, Signal
 from cairn.data.quota import StateDatabase
 from cairn.data.storage import MarketDataStore
 from cairn.notify.cards import (
@@ -50,6 +50,7 @@ from cairn.notify.cards import (
     build_quote_card,
     build_signal_card,
     build_status_card,
+    build_watchlist_card,
 )
 from cairn.notify.dispatcher import BaseNotifier, SignalDispatcher
 
@@ -198,6 +199,9 @@ class LarkCommandRouter:
         status_provider: Callable[[], dict[str, Any]] | None = None,
         ai_status_provider: Callable[[], dict[str, Any]] | None = None,
         ai_config_updater: Callable[..., dict[str, Any]] | None = None,
+        watchlist_provider: Callable[..., dict[str, Any]] | None = None,
+        watchlist_adder: Callable[..., dict[str, Any]] | None = None,
+        watchlist_remover: Callable[[str], dict[str, Any]] | None = None,
     ) -> None:
         self.state_db = state_db
         self.store = store
@@ -209,6 +213,9 @@ class LarkCommandRouter:
         self.status_provider = status_provider
         self.ai_status_provider = ai_status_provider
         self.ai_config_updater = ai_config_updater
+        self.watchlist_provider = watchlist_provider
+        self.watchlist_adder = watchlist_adder
+        self.watchlist_remover = watchlist_remover
 
     def is_authorized(self, open_id: str) -> bool:
         if not self.allowed_open_ids:
@@ -312,6 +319,69 @@ class LarkCommandRouter:
                 return build_notice_card("操作不可用", "当前未挂载信号分发器。", template="orange")
             self.dispatcher.paused = False
             return self._make_status_card()
+
+        if cmd in ("/watch", "watch", "/watchlist", "watchlist", "观察池"):
+            if self.watchlist_provider is None:
+                return build_notice_card("观察池未挂载", "当前模式未挂载观察池管理服务。", template="orange")
+            if not args:
+                return build_watchlist_card(self.watchlist_provider())
+
+            sub = args[0].strip().lower()
+            if sub in ("hk", "us", "cn"):
+                mkt = Market(sub.upper())
+                return build_watchlist_card(
+                    self.watchlist_provider(market=mkt),
+                    notice=f"已筛选 {mkt.value} 市场观察池",
+                )
+
+            if sub in ("add", "添加", "+"):
+                if self.watchlist_adder is None:
+                    return build_notice_card("操作不可用", "当前模式不支持添加观察池标的。", template="orange")
+                if len(args) < 2:
+                    return build_notice_card(
+                        "缺少标的代码",
+                        "用法：`/watch add NVDA.US [英伟达]` 或 `/watch add 600519.SH`",
+                        template="orange",
+                    )
+                sym = args[1].strip().upper()
+                name = " ".join(args[2:]).strip() if len(args) >= 3 else ""
+                try:
+                    res = self.watchlist_adder(sym, name=name)
+                    note = (
+                        f"已添加 `{res['symbol']}`{' ' + res['name'] if res.get('name') else ''} 到 {res['market']} 观察池"
+                        if res.get("added")
+                        else f"`{res['symbol']}` 已在 {res['market']} 观察池中"
+                    )
+                    return build_watchlist_card(res, notice=note)
+                except Exception as exc:
+                    return build_notice_card("添加观察标的失败", f"`{exc}`", template="red")
+
+            if sub in ("rm", "del", "delete", "remove", "删除", "移除", "-"):
+                if self.watchlist_remover is None:
+                    return build_notice_card("操作不可用", "当前模式不支持删除观察池标的。", template="orange")
+                if len(args) < 2:
+                    return build_notice_card(
+                        "缺少标的代码",
+                        "用法：`/watch rm 700.HK`",
+                        template="orange",
+                    )
+                sym = args[1].strip().upper()
+                try:
+                    res = self.watchlist_remover(sym)
+                    note = (
+                        f"已从 {res['market']} 观察池移除 `{res['symbol']}`"
+                        if res.get("removed")
+                        else f"观察池中未找到 `{res['symbol']}`"
+                    )
+                    return build_watchlist_card(res, notice=note)
+                except Exception as exc:
+                    return build_notice_card("移除观察标的失败", f"`{exc}`", template="red")
+
+            return build_notice_card(
+                "观察池指令用法",
+                "支持：`/watch`、`/watch HK|US|CN`、`/watch add <代码> [名称]`、`/watch rm <代码>`",
+                template="orange",
+            )
 
         if cmd in ("/ai", "ai", "模型"):
             if self.ai_status_provider is None:

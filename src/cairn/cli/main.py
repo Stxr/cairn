@@ -54,6 +54,7 @@ from cairn.live.daemon import (
 from cairn.service.ai_service import AiService
 from cairn.service.auth_service import AuthService
 from cairn.service.runtime_manager import RuntimeManager
+from cairn.service.watchlist_service import WatchlistService
 from cairn.strategy import STRATEGY_REGISTRY, create_strategy
 
 app = typer.Typer(
@@ -72,6 +73,9 @@ app.add_typer(daemon_app, name="daemon")
 
 catalog_app = typer.Typer(help="三地（A 股 / 港股 / 美股）证券名称与代码目录缓存管理", no_args_is_help=True)
 app.add_typer(catalog_app, name="catalog")
+
+watchlist_app = typer.Typer(help="管理三地观察池 (universe.yaml)，与 Web 和飞书三端共享", no_args_is_help=True)
+app.add_typer(watchlist_app, name="watchlist")
 
 console = Console()
 
@@ -1033,5 +1037,89 @@ def catalog_search_cmd(
     for h in hits:
         tbl.add_row(h["symbol"], h["market"], h["name_zh"], h["name_en"], h["asset_type"])
     console.print(tbl)
+
+
+@watchlist_app.command("list")
+def watchlist_list_cmd(
+    market: Optional[str] = typer.Option(None, "--market", "-m", help="按市场过滤: HK | US | CN"),
+    universe_file: Optional[Path] = typer.Option(None, "--universe-file", help="可选覆盖观察池文件"),
+) -> None:
+    """查看当前三地观察池 (`universe.yaml`)，与 Web 和飞书三端共享。"""
+    settings, state_db, _, _, _ = _load_runtime(universe_file=universe_file)
+    eff_uni = universe_file.expanduser().resolve() if universe_file is not None else settings.universe_file
+    svc = WatchlistService(universe_path=eff_uni, state_db=state_db)
+    mkt_enum = None
+    if market and market.strip():
+        try:
+            from cairn.core.models import Market as _Market
+
+            mkt_enum = _Market(market.strip().upper())
+        except ValueError as exc:
+            console.print(f"[bold red]✗ 无效市场 '{market}'（仅支持 HK / US / CN）[/bold red]")
+            raise typer.Exit(code=1) from exc
+    data = svc.list_watchlist(market=mkt_enum)
+    by_mkt = data["by_market"]
+    tbl = Table(
+        title=f"Cairn 观察池（共 {data['total_count']} 只 · HK {by_mkt['HK']} / US {by_mkt['US']} / CN {by_mkt['CN']}）"
+    )
+    tbl.add_column("标的", style="bold cyan")
+    tbl.add_column("名称")
+    tbl.add_column("市场")
+    tbl.add_column("时段")
+    tbl.add_column("状态")
+    for it in data["items"]:
+        guard = "[yellow]A 股只读[/yellow]" if it["cn_hard_locked"] else ("可交易" if it["tradeable"] else "只读")
+        tbl.add_row(it["symbol"], it["name"] or "—", it["market"], it["session"], guard)
+    console.print(tbl)
+    console.print(f"[dim]配置文件: {data['universe_path']}[/dim]")
+
+
+@watchlist_app.command("add")
+def watchlist_add_cmd(
+    symbol: str = typer.Argument(..., help="标的代码，如 700.HK / NVDA.US / 600519.SH"),
+    name: str = typer.Option("", "--name", "-n", help="可选名称（留空自动从本地目录补全）"),
+    session: Optional[TradeSessionFilter] = typer.Option(None, "--session", "-s", help="交易时段: intraday | all"),
+    universe_file: Optional[Path] = typer.Option(None, "--universe-file", help="可选覆盖观察池文件"),
+) -> None:
+    """向三地观察池添加标的（原子写入 universe.yaml，与 Web 和飞书三端同步）。"""
+    settings, state_db, _, _, _ = _load_runtime(universe_file=universe_file)
+    eff_uni = universe_file.expanduser().resolve() if universe_file is not None else settings.universe_file
+    svc = WatchlistService(universe_path=eff_uni, state_db=state_db)
+    try:
+        res = svc.add_symbol(symbol, name=name, session=session)
+    except ValueError as exc:
+        console.print(f"[bold red]✗ {exc}[/bold red]")
+        raise typer.Exit(code=1) from exc
+    label = f"{res['symbol']} {res['name']}".strip()
+    if res["added"]:
+        console.print(f"[bold green]✓ 已添加到 {res['market']} 观察池：{label}[/bold green]（共 {res['total_count']} 只）")
+    else:
+        console.print(f"[yellow]ℹ {label} 已在 {res['market']} 观察池中[/yellow]（共 {res['total_count']} 只）")
+
+
+@watchlist_app.command("remove")
+@watchlist_app.command("rm", hidden=True)
+def watchlist_remove_cmd(
+    symbol: str = typer.Argument(..., help="待移除的标的代码，如 700.HK / NVDA.US"),
+    universe_file: Optional[Path] = typer.Option(None, "--universe-file", help="可选覆盖观察池文件"),
+) -> None:
+    """从三地观察池移除标的（原子写入 universe.yaml，与 Web 和飞书三端同步）。"""
+    settings, state_db, _, _, _ = _load_runtime(universe_file=universe_file)
+    eff_uni = universe_file.expanduser().resolve() if universe_file is not None else settings.universe_file
+    svc = WatchlistService(universe_path=eff_uni, state_db=state_db)
+    try:
+        res = svc.remove_symbol(symbol)
+    except ValueError as exc:
+        console.print(f"[bold red]✗ {exc}[/bold red]")
+        raise typer.Exit(code=1) from exc
+    if res["removed"]:
+        console.print(
+            f"[bold green]✓ 已从 {res['market']} 观察池移除：{res['symbol']}[/bold green]（剩余 {res['total_count']} 只）"
+        )
+    else:
+        console.print(f"[yellow]⚠ 观察池中未找到 {res['symbol']}[/yellow]")
+        raise typer.Exit(code=1)
+
+
 if __name__ == "__main__":
     app()

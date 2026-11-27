@@ -1,11 +1,11 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   AlertTriangle,
   ArrowDownRight,
   ArrowUpRight,
   BarChart3,
-  BrainCircuit,
+  Check,
   CloudDownload,
   ExternalLink,
   Layers,
@@ -13,22 +13,35 @@ import {
   Newspaper,
   Play,
   ShieldAlert,
+  Sparkles,
   TrendingUp,
+  Trophy,
 } from "lucide-react";
 import { EquityDrawdownChart } from "../components/charts/EquityDrawdownChart";
 import { KlineChart } from "../components/charts/KlineChart";
 import { PnlDistributionChart } from "../components/charts/PnlDistributionChart";
 import { KpiCard } from "../components/ui/KpiCard";
 import { Select, type SelectOption } from "../components/ui/Select";
-import { SymbolInput } from "../components/ui/SymbolInput";
-import { api, formatIsoShort, formatMoney, formatSignedPct, marketBadgeStyle } from "../lib/api";
+import { SymbolInput, SymbolMultiInput } from "../components/ui/SymbolInput";
+import {
+  api,
+  cleanLongbridgeText,
+  formatIsoShort,
+  formatMoney,
+  formatSignedPct,
+  marketBadgeStyle,
+  safeExternalUrl,
+} from "../lib/api";
 import type {
   AdjustMode,
   AiStatus,
   BacktestBatchResponse,
+  BacktestCompareStrategiesResponse,
   BacktestRunResponse,
+  BacktestSummary,
   BarPoint,
   CacheItem,
+  CompareMetric,
   NewsContentItem,
   Period,
   StrategyMeta,
@@ -78,6 +91,63 @@ const SESSION_OPTIONS: SelectOption<TradeSessionFilter>[] = [
   { value: "all", label: "全时段 (含盘前盘后)" },
 ];
 
+const COMPARE_METRIC_OPTIONS: SelectOption<CompareMetric>[] = [
+  { value: "sharpe_ratio", label: "夏普比率" },
+  { value: "total_return_pct", label: "策略总收益" },
+  { value: "alpha_pct", label: "超额收益 (α)" },
+  { value: "calmar_ratio", label: "卡玛比率" },
+  { value: "sortino_ratio", label: "索提诺比率" },
+  { value: "win_rate_pct", label: "胜率" },
+  { value: "profit_factor", label: "盈亏比 (PF)" },
+  { value: "max_drawdown_pct", label: "最小最大回撤" },
+];
+
+function sortByCompareMetric<T extends BacktestSummary>(rows: T[], metric: CompareMetric): T[] {
+  const asc = metric === "max_drawdown_pct";
+  return [...rows].sort((a, b) => {
+    const va = Number(a[metric] ?? 0);
+    const vb = Number(b[metric] ?? 0);
+    if (va !== vb) return asc ? va - vb : vb - va;
+    if (b.sharpe_ratio !== a.sharpe_ratio) return b.sharpe_ratio - a.sharpe_ratio;
+    return b.total_return_pct - a.total_return_pct;
+  });
+}
+
+function formatMetricBadge(row: BacktestSummary, metric: CompareMetric): string {
+  switch (metric) {
+    case "total_return_pct":
+      return `总收益 ${formatSignedPct(row.total_return_pct)}`;
+    case "alpha_pct":
+      return `超额 α ${formatSignedPct(row.alpha_pct)}`;
+    case "calmar_ratio":
+      return `卡玛 ${row.calmar_ratio.toFixed(2)}`;
+    case "sortino_ratio":
+      return `索提诺 ${row.sortino_ratio.toFixed(2)}`;
+    case "win_rate_pct":
+      return `胜率 ${row.win_rate_pct.toFixed(1)}%`;
+    case "profit_factor":
+      return `PF ${row.profit_factor.toFixed(2)}`;
+    case "max_drawdown_pct":
+      return `最大回撤 -${row.max_drawdown_pct.toFixed(2)}%`;
+    default:
+      return `夏普 ${row.sharpe_ratio.toFixed(2)}`;
+  }
+}
+
+function buildDefaultParams(
+  strategies: StrategyMeta[],
+  strategyType: string,
+  overrides?: Record<string, number>
+): Record<string, number> {
+  const meta = strategies.find((s) => s.type === strategyType);
+  if (!meta) return overrides ? { ...overrides } : {};
+  const next: Record<string, number> = {};
+  for (const spec of meta.params) {
+    next[spec.name] = overrides && overrides[spec.name] !== undefined ? overrides[spec.name] : spec.default;
+  }
+  return next;
+}
+
 export function BacktestWorkbench({
   cacheItems,
   universeSymbols,
@@ -89,31 +159,54 @@ export function BacktestWorkbench({
   onResolveSymbolName,
   onDataChanged,
 }: BacktestWorkbenchProps) {
-  const [symbol, setSymbol] = useState<string>(() => cacheItems[0]?.symbol ?? universeSymbols[0]?.symbol ?? "700.HK");
-  const [period, setPeriod] = useState<Period>(() => cacheItems[0]?.period ?? "1m");
+  const [symbol, setSymbol] = useState<string>(
+    () => preset?.symbol ?? cacheItems[0]?.symbol ?? universeSymbols[0]?.symbol ?? "700.HK"
+  );
+  const [period, setPeriod] = useState<Period>(() => preset?.period ?? cacheItems[0]?.period ?? "1m");
   const [adjust, setAdjust] = useState<AdjustMode>("forward");
   const [session, setSession] = useState<TradeSessionFilter>("intraday");
   const [daysPreset, setDaysPreset] = useState<string>("all");
   const [startDate, setStartDate] = useState<string>("");
   const [endDate, setEndDate] = useState<string>("");
-  const [strategyType, setStrategyType] = useState<string>("vwap_reversion");
-  const [params, setParams] = useState<Record<string, number>>({});
+  const [strategyType, setStrategyType] = useState<string>(
+    () => preset?.strategyType ?? strategies[0]?.type ?? "vwap_reversion"
+  );
+  const [params, setParams] = useState<Record<string, number>>(() =>
+    buildDefaultParams(
+      strategies,
+      preset?.strategyType ?? strategies[0]?.type ?? "vwap_reversion",
+      preset?.params
+    )
+  );
   const [aiModel, setAiModel] = useState<string>(aiStatus?.model ?? "gemini-4-neon");
   const [aiThinking, setAiThinking] = useState<string>(aiStatus?.thinking_level ?? "medium");
   const [capital, setCapital] = useState<number>(100000);
   const [slippageBps, setSlippageBps] = useState<number>(2);
   const [autoSync, setAutoSync] = useState<boolean>(true);
 
+  const hasAutoRunRef = useRef<boolean>(Boolean(preset));
+  const lastPresetRef = useRef<WorkbenchPreset | null>(null);
+  const runSeqRef = useRef<number>(0);
+
   const [loading, setLoading] = useState(false);
   const [batchLoading, setBatchLoading] = useState(false);
+  const [strategyCompareLoading, setStrategyCompareLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [syncNotice, setSyncNotice] = useState<SyncInfo | null>(null);
   const [result, setResult] = useState<BacktestRunResponse | null>(null);
   const [batchResult, setBatchResult] = useState<BacktestBatchResponse | null>(null);
-  const [tableTab, setTableTab] = useState<"roundtrips" | "fills" | "batch" | "news">("roundtrips");
+  const [strategyCompareResult, setStrategyCompareResult] =
+    useState<BacktestCompareStrategiesResponse | null>(null);
+  const [compareMetric, setCompareMetric] = useState<CompareMetric>("sharpe_ratio");
+  const [selectedCompareStrategies, setSelectedCompareStrategies] = useState<string[]>([]);
+  const [compareSymbols, setCompareSymbols] = useState<string[]>([]);
+  const [tableTab, setTableTab] = useState<
+    "roundtrips" | "fills" | "news" | "strategy_compare" | "batch"
+  >("roundtrips");
   const [sideFilter, setSideFilter] = useState<"ALL" | "BUY" | "SELL">("ALL");
   const [focusTime, setFocusTime] = useState<number | null>(null);
   const [selectedRowKey, setSelectedRowKey] = useState<string | null>(null);
+  const comparisonPanelRef = useRef<HTMLDivElement | null>(null);
 
   const [symbolNews, setSymbolNews] = useState<NewsContentItem[]>([]);
   const [newsLoadedFor, setNewsLoadedFor] = useState<string>("");
@@ -124,6 +217,15 @@ export function BacktestWorkbench({
     if (aiStatus?.model) setAiModel(aiStatus.model);
     if (aiStatus?.thinking_level) setAiThinking(aiStatus.thinking_level);
   }, [aiStatus?.model, aiStatus?.thinking_level]);
+
+  // Initialize default strategy comparison list (all deterministic built-in strategies)
+  useEffect(() => {
+    if (strategies.length > 0 && selectedCompareStrategies.length === 0) {
+      setSelectedCompareStrategies(
+        strategies.filter((s) => s.supports_grid !== false).map((s) => s.type)
+      );
+    }
+  }, [strategies, selectedCompareStrategies.length]);
 
   const strategyGroups = useMemo(() => {
     return {
@@ -207,6 +309,7 @@ export function BacktestWorkbench({
     const stParams = override?.params ?? params;
 
     if (!sym) return;
+    const seq = ++runSeqRef.current;
     setLoading(true);
     setError(null);
     setSyncNotice(null);
@@ -229,6 +332,7 @@ export function BacktestWorkbench({
         ai_model: stType === "ai_fusion" && aiModel ? aiModel : null,
         ai_thinking_level: stType === "ai_fusion" && aiThinking ? aiThinking : null,
       });
+      if (runSeqRef.current !== seq) return;
       setResult(data);
       if (data.sync_info?.synced) {
         setSyncNotice(data.sync_info);
@@ -239,52 +343,62 @@ export function BacktestWorkbench({
       } else {
         setFocusTime(null);
       }
-      if (tableTab === "batch") setTableTab("roundtrips");
+      if (tableTab === "batch" || tableTab === "strategy_compare") setTableTab("roundtrips");
     } catch (err) {
+      if (runSeqRef.current !== seq) return;
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      setLoading(false);
+      if (runSeqRef.current === seq) {
+        setLoading(false);
+      }
     }
   };
 
-  // Sync default strategy params when switching strategy type
+  // Sync default strategy params when switching strategy type or once strategies metadata loads
   useEffect(() => {
     if (!activeStrategy) return;
-    setParams((prev) => {
-      const next: Record<string, number> = {};
-      for (const spec of activeStrategy.params) {
-        next[spec.name] = prev[spec.name] !== undefined ? prev[spec.name] : spec.default;
-      }
-      return next;
-    });
-  }, [activeStrategy?.type]);
+    setParams((prev) => buildDefaultParams(strategies, activeStrategy.type, prev));
+  }, [activeStrategy?.type, strategies]);
 
-  // Handle incoming cross-page preset (e.g. from Grid Optimizer or Live Monitor)
+  // Handle incoming cross-page preset (e.g. from News & AI, Grid Optimizer, Cache, or Live Monitor)
   useEffect(() => {
-    if (!preset) return;
-    setSymbol(preset.symbol);
-    setPeriod(preset.period);
-    if (preset.strategyType) setStrategyType(preset.strategyType);
-    if (preset.params) setParams(preset.params);
+    if (!preset || lastPresetRef.current === preset) return;
+    lastPresetRef.current = preset;
+    hasAutoRunRef.current = true;
+
+    const targetSymbol = preset.symbol.trim().toUpperCase();
+    const targetPeriod = preset.period;
+    const targetStrategyType = preset.strategyType ?? strategyType;
+    const targetParams = preset.params
+      ? buildDefaultParams(strategies, targetStrategyType, preset.params)
+      : preset.strategyType
+      ? buildDefaultParams(strategies, targetStrategyType)
+      : Object.keys(params).length > 0
+      ? params
+      : buildDefaultParams(strategies, targetStrategyType);
+
+    setSymbol(targetSymbol);
+    setPeriod(targetPeriod);
+    if (preset.strategyType) setStrategyType(targetStrategyType);
+    setParams(targetParams);
+
     void executeBacktest({
-      symbol: preset.symbol,
-      period: preset.period,
-      strategyType: preset.strategyType ?? strategyType,
-      params: preset.params ?? params,
+      symbol: targetSymbol,
+      period: targetPeriod,
+      strategyType: targetStrategyType,
+      params: targetParams,
       focusTime: preset.focusTime,
     });
     onPresetConsumed?.();
   }, [preset]);
 
-  // Auto-run once on initial load if cache has data and no result yet
-  const [autoRan, setAutoRan] = useState(false);
+  // Auto-run once on initial load if cache has data and no preset/result yet
   useEffect(() => {
-    if (!autoRan && !preset && cacheItems.length > 0 && strategies.length > 0) {
-      setAutoRan(true);
+    if (!hasAutoRunRef.current && !preset && cacheItems.length > 0 && strategies.length > 0) {
+      hasAutoRunRef.current = true;
       const first = cacheItems[0];
       const strat = strategies[0];
-      const defParams: Record<string, number> = {};
-      for (const p of strat.params) defParams[p.name] = p.default;
+      const defParams = buildDefaultParams(strategies, strat.type);
       setSymbol(first.symbol);
       setPeriod(first.period);
       setStrategyType(strat.type);
@@ -296,16 +410,88 @@ export function BacktestWorkbench({
         params: defParams,
       });
     }
-  }, [autoRan, preset, cacheItems, strategies]);
+  }, [preset, cacheItems, strategies]);
 
-  const executeBatchCompare = async () => {
+  const scrollToComparison = () => {
+    window.requestAnimationFrame(() => {
+      comparisonPanelRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    });
+  };
+
+  const executeStrategyCompare = async (overrideStrategies?: string[]) => {
+    const sym = symbol.trim().toUpperCase();
+    if (!sym) return;
+    const picked =
+      overrideStrategies && overrideStrategies.length > 0
+        ? overrideStrategies
+        : selectedCompareStrategies.length > 0
+        ? selectedCompareStrategies
+        : strategies.filter((s) => s.supports_grid !== false).map((s) => s.type);
+    if (picked.length === 0) {
+      setError("请至少选择一个策略进行横向对比。");
+      return;
+    }
+    setStrategyCompareLoading(true);
+    setError(null);
+    setTableTab("strategy_compare");
+    scrollToComparison();
+    try {
+      const daysVal =
+        daysPreset === "all" || daysPreset === "custom" ? null : Number(daysPreset);
+      const res = await api.compareStrategies({
+        symbol: sym,
+        period,
+        strategy_types: picked,
+        params_by_strategy: Object.keys(params).length > 0 ? { [strategyType]: params } : {},
+        metric: compareMetric,
+        start: daysPreset === "custom" && startDate ? startDate : null,
+        end: daysPreset === "custom" && endDate ? endDate : null,
+        days: daysVal,
+        capital,
+        slippage_bps: slippageBps,
+        adjust,
+        session,
+        auto_sync: autoSync,
+        ai_model: aiModel || null,
+        ai_thinking_level: aiThinking || null,
+      });
+      setStrategyCompareResult(res);
+      if (res.sync_info?.synced) {
+        setSyncNotice(res.sync_info);
+        onDataChanged?.();
+      }
+      setTableTab("strategy_compare");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setStrategyCompareLoading(false);
+    }
+  };
+
+  const getDefaultCompareSymbols = (): string[] => {
     const cachedSyms = Array.from(
       new Set(cacheItems.filter((c) => c.period === period).map((c) => c.symbol))
     );
     const uniSyms = universeSymbols.map((u) => u.symbol);
-    const targets = cachedSyms.length > 0 ? cachedSyms : uniSyms.length > 0 ? uniSyms : [symbol];
+    if (cachedSyms.length > 0) return cachedSyms;
+    if (uniSyms.length > 0) return uniSyms;
+    return symbol.trim() ? [symbol.trim().toUpperCase()] : [];
+  };
+
+  const executeBatchCompare = async (overrideSymbols?: string[]) => {
+    const explicit = overrideSymbols ?? compareSymbols;
+    const targets = explicit.length > 0 ? explicit : getDefaultCompareSymbols();
+    if (targets.length === 0) {
+      setError("请至少选择一个标的进行横向对比。");
+      return;
+    }
+    if (compareSymbols.length === 0) {
+      setCompareSymbols(targets);
+    }
     setBatchLoading(true);
     setError(null);
+    setTableTab("batch");
+    scrollToComparison();
     try {
       const daysVal =
         daysPreset === "all" || daysPreset === "custom" ? null : Number(daysPreset);
@@ -314,6 +500,7 @@ export function BacktestWorkbench({
         period,
         strategy_type: strategyType,
         params,
+        metric: compareMetric,
         start: daysPreset === "custom" && startDate ? startDate : null,
         end: daysPreset === "custom" && endDate ? endDate : null,
         days: daysVal,
@@ -334,6 +521,25 @@ export function BacktestWorkbench({
       setBatchLoading(false);
     }
   };
+
+  const toggleCompareStrategy = (stType: string) => {
+    setSelectedCompareStrategies((prev) =>
+      prev.includes(stType) ? prev.filter((x) => x !== stType) : [...prev, stType]
+    );
+  };
+
+  const rankedStrategyRows = useMemo(() => {
+    if (!strategyCompareResult) return [];
+    return sortByCompareMetric(strategyCompareResult.results, compareMetric);
+  }, [strategyCompareResult, compareMetric]);
+
+  const rankedBatchRows = useMemo(() => {
+    if (!batchResult) return [];
+    return sortByCompareMetric(batchResult.results, compareMetric);
+  }, [batchResult, compareMetric]);
+
+  const compareMetricLabel =
+    COMPARE_METRIC_OPTIONS.find((m) => m.value === compareMetric)?.label ?? "夏普比率";
 
   const filteredFills = useMemo(() => {
     if (!result) return [];
@@ -479,7 +685,7 @@ export function BacktestWorkbench({
               <label className="text-[11px] font-medium text-slate-400">策略模板</label>
               {activeStrategy?.category && (
                 <span
-                  className={`px-1.5 py-0.5 rounded text-[10px] font-medium border ${
+                  className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-medium border ${
                     activeStrategy.category === "volume_price"
                       ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/30"
                       : activeStrategy.category === "ai"
@@ -487,6 +693,7 @@ export function BacktestWorkbench({
                       : "bg-slate-800 text-slate-400 border-slate-700"
                   }`}
                 >
+                  {activeStrategy.category === "ai" && <Sparkles className="w-3 h-3 shrink-0" />}
                   {activeStrategy.category === "volume_price"
                     ? "量价结合"
                     : activeStrategy.category === "ai"
@@ -506,6 +713,7 @@ export function BacktestWorkbench({
                 ...strategyGroups.ai.map((s) => ({
                   value: s.type,
                   label: s.display_name,
+                  icon: <Sparkles className="w-3.5 h-3.5 text-indigo-300 shrink-0" />,
                   hint: "AI",
                 })),
                 ...strategyGroups.classic.map((s) => ({
@@ -536,7 +744,7 @@ export function BacktestWorkbench({
             <div className="rounded-lg border border-indigo-500/30 bg-indigo-500/8 p-2.5 space-y-2">
               <div className="flex items-center justify-between text-[11px]">
                 <span className="inline-flex items-center gap-1 font-semibold text-indigo-300">
-                  <BrainCircuit className="w-3.5 h-3.5" />
+                  <Sparkles className="w-3.5 h-3.5" />
                   {aiStatus?.provider_label ?? "AI 引擎"}
                 </span>
                 <span className={aiStatus?.configured ? "text-emerald-400" : "text-amber-300"}>
@@ -657,17 +865,31 @@ export function BacktestWorkbench({
 
           <button
             type="button"
-            disabled={
-              batchLoading ||
-              activeStrategy?.supports_grid === false ||
-              (cacheItems.length === 0 && universeSymbols.length === 0)
-            }
-            title={activeStrategy?.supports_grid === false ? "AI 融合策略仅支持单标的回测" : undefined}
+            disabled={strategyCompareLoading || strategies.length === 0}
+            onClick={() => void executeStrategyCompare()}
+            className="w-full inline-flex items-center justify-center gap-2 rounded-lg border border-amber-500/35 bg-amber-500/10 px-4 py-2 text-xs font-medium text-amber-200 hover:bg-amber-500/20 disabled:opacity-50 transition cursor-pointer"
+          >
+            {strategyCompareLoading ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            ) : (
+              <Trophy className="w-3.5 h-3.5 text-amber-400" />
+            )}
+            {strategyCompareLoading ? "对比多策略中..." : "同股比策略 · 找最优策略"}
+          </button>
+
+          <button
+            type="button"
+            disabled={batchLoading || activeStrategy?.supports_grid === false}
+            title={activeStrategy?.supports_grid === false ? "AI 融合策略暂不支持多标的批量扫描" : undefined}
             onClick={() => void executeBatchCompare()}
             className="w-full inline-flex items-center justify-center gap-2 rounded-lg border border-slate-700/80 bg-slate-900/80 px-4 py-2 text-xs font-medium text-slate-200 hover:bg-slate-800/80 disabled:opacity-50 transition cursor-pointer"
           >
             {batchLoading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Layers className="w-3.5 h-3.5" />}
-            横向对比全部观察标的
+            {batchLoading
+              ? "对比多标的中..."
+              : compareSymbols.length > 0
+              ? `同策略比自选股 (${compareSymbols.length})`
+              : "同策略比股票 · 找最优标的"}
           </button>
         </div>
       </aside>
@@ -690,7 +912,7 @@ export function BacktestWorkbench({
         {result?.ai_stats && (
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-indigo-500/35 bg-indigo-500/10 px-4 py-2.5 text-xs text-indigo-200">
             <div className="inline-flex items-center gap-2">
-              <BrainCircuit className="w-4 h-4 text-indigo-400 shrink-0" />
+              <Sparkles className="w-4 h-4 text-indigo-400 shrink-0" />
               <span>
                 <strong>{result.ai_stats.provider_label ?? "AI"}</strong> ({result.ai_stats.model}
                 {result.ai_stats.thinking_level ? ` · ${result.ai_stats.thinking_level}` : ""}) 共评估{" "}
@@ -793,15 +1015,31 @@ export function BacktestWorkbench({
                 />
               </div>
             </div>
+          </>
+        ) : (
+          <div className="rounded-xl border border-dashed border-slate-800 bg-[#0d1424]/60 p-14 text-center space-y-2">
+            <p className="text-sm font-medium text-slate-200">
+              {loading ? "正在加载本地 Parquet 数据并执行回测..." : "选择左侧标的与策略参数，点击「运行单标的回测」或下方横向择优开始研究"}
+            </p>
+            <p className="text-xs text-slate-500">
+              已开启「缓存缺失时自动拉取」：若本地尚无该标的缓存，点击运行将自动通过 Longbridge 同步并出图（如未授权将自动弹窗引导连接）。
+            </p>
+          </div>
+        )}
 
-            {/* Interactive Trade Ledger & Batch Comparison */}
-            <div className="rounded-xl border border-slate-800/80 bg-[#0d1424] overflow-hidden">
-              <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 border-b border-slate-800/80 bg-slate-900/40">
-                <div className="flex items-center gap-1.5">
+        {/* Interactive Trade Ledger & Dual-Axis Comparison Arena (Strategy Arena + Multi-Symbol Screening) */}
+        <div
+          ref={comparisonPanelRef}
+          className="rounded-xl border border-slate-800/80 bg-[#0d1424] overflow-hidden"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 border-b border-slate-800/80 bg-slate-900/40">
+            <div className="flex flex-wrap items-center gap-1.5">
+              {result && (
+                <>
                   <button
                     type="button"
                     onClick={() => setTableTab("roundtrips")}
-                    className={`px-3 py-1.5 rounded-lg text-xs font-medium transition ${
+                    className={`px-3 py-1.5 rounded-lg text-xs font-medium transition cursor-pointer ${
                       tableTab === "roundtrips"
                         ? "bg-slate-800 text-cyan-300"
                         : "text-slate-400 hover:text-slate-200"
@@ -812,7 +1050,7 @@ export function BacktestWorkbench({
                   <button
                     type="button"
                     onClick={() => setTableTab("fills")}
-                    className={`px-3 py-1.5 rounded-lg text-xs font-medium transition ${
+                    className={`px-3 py-1.5 rounded-lg text-xs font-medium transition cursor-pointer ${
                       tableTab === "fills"
                         ? "bg-slate-800 text-cyan-300"
                         : "text-slate-400 hover:text-slate-200"
@@ -823,7 +1061,7 @@ export function BacktestWorkbench({
                   <button
                     type="button"
                     onClick={() => setTableTab("news")}
-                    className={`inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-medium transition ${
+                    className={`inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-medium transition cursor-pointer ${
                       tableTab === "news"
                         ? "bg-slate-800 text-cyan-300"
                         : "text-slate-400 hover:text-slate-200"
@@ -832,256 +1070,521 @@ export function BacktestWorkbench({
                     <Newspaper className="w-3.5 h-3.5" />
                     长桥资讯{newsLoadedFor === result.summary.symbol ? ` (${symbolNews.length})` : ""}
                   </button>
-                  {batchResult && (
-                    <button
-                      type="button"
-                      onClick={() => setTableTab("batch")}
-                      className={`px-3 py-1.5 rounded-lg text-xs font-medium transition ${
-                        tableTab === "batch"
-                          ? "bg-slate-800 text-cyan-300"
-                          : "text-slate-400 hover:text-slate-200"
-                      }`}
-                    >
-                      多标的横向对比 ({batchResult.results.length})
-                    </button>
+                </>
+              )}
+              <button
+                type="button"
+                onClick={() => setTableTab("strategy_compare")}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition cursor-pointer ${
+                  tableTab === "strategy_compare"
+                    ? "bg-slate-800 text-amber-300"
+                    : "text-slate-400 hover:text-slate-200"
+                }`}
+              >
+                <Trophy className="w-3.5 h-3.5" />
+                策略横评 · 选最优策略
+                {strategyCompareResult ? ` (${strategyCompareResult.results.length})` : ""}
+              </button>
+              <button
+                type="button"
+                onClick={() => setTableTab("batch")}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition cursor-pointer ${
+                  tableTab === "batch"
+                    ? "bg-slate-800 text-cyan-300"
+                    : "text-slate-400 hover:text-slate-200"
+                }`}
+              >
+                <Layers className="w-3.5 h-3.5" />
+                标的横评 · 选最优股票
+                {batchResult ? ` (${batchResult.results.length})` : ""}
+              </button>
+            </div>
+
+            {tableTab === "fills" && result && (
+              <div className="flex items-center gap-1">
+                {(["ALL", "BUY", "SELL"] as const).map((s) => (
+                  <button
+                    key={s}
+                    type="button"
+                    onClick={() => setSideFilter(s)}
+                    className={`px-2 py-1 rounded text-[11px] font-medium transition cursor-pointer ${
+                      sideFilter === s
+                        ? "bg-cyan-500/20 text-cyan-300"
+                        : "text-slate-400 hover:text-slate-200"
+                    }`}
+                  >
+                    {s}
+                  </button>
+                ))}
+              </div>
+            )}
+
+            {(tableTab === "strategy_compare" || tableTab === "batch") && (
+              <div className="flex items-center gap-2">
+                <span className="text-[11px] text-slate-400">排序指标</span>
+                <Select
+                  value={compareMetric}
+                  options={COMPARE_METRIC_OPTIONS}
+                  onChange={setCompareMetric}
+                  buttonClassName="px-2.5 py-1 text-[11px]"
+                  align="right"
+                  ariaLabel="排序指标"
+                />
+              </div>
+            )}
+
+            {result && (tableTab === "roundtrips" || tableTab === "fills") && (
+              <span className="text-[11px] text-slate-500">
+                点击任意行可将上方 K 线图瞬间定位至该成交位置
+              </span>
+            )}
+          </div>
+
+          <div className="overflow-x-auto max-h-[520px]">
+            {tableTab === "roundtrips" && result && (
+              <table className="w-full text-left text-xs">
+                <thead className="sticky top-0 bg-slate-900/95 text-[11px] uppercase tracking-wider text-slate-400 border-b border-slate-800">
+                  <tr>
+                    <th className="px-4 py-2.5">#</th>
+                    <th className="px-4 py-2.5">入场时间</th>
+                    <th className="px-4 py-2.5">出场时间</th>
+                    <th className="px-4 py-2.5 text-right">股数</th>
+                    <th className="px-4 py-2.5 text-right">入场价 → 出场价</th>
+                    <th className="px-4 py-2.5 text-right">持仓时长</th>
+                    <th className="px-4 py-2.5 text-right">净盈亏</th>
+                    <th className="px-4 py-2.5 text-right">收益率</th>
+                    <th className="px-4 py-2.5 text-right">费用</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/60 font-mono-num">
+                  {result.round_trips.length === 0 ? (
+                    <tr>
+                      <td colSpan={9} className="px-4 py-8 text-center text-slate-500 font-sans">
+                        当前参数与区间内暂无已平仓回合
+                      </td>
+                    </tr>
+                  ) : (
+                    result.round_trips.map((rt, idx) => {
+                      const rowKey = `rt-${idx}`;
+                      const isSelected = selectedRowKey === rowKey;
+                      return (
+                        <tr
+                          key={rowKey}
+                          onClick={() => {
+                            setSelectedRowKey(rowKey);
+                            setFocusTime(rt.entry_time);
+                          }}
+                          className={`cursor-pointer transition ${
+                            isSelected ? "bg-cyan-500/12" : "hover:bg-slate-800/45"
+                          }`}
+                        >
+                          <td className="px-4 py-2.5 text-slate-500">#{idx + 1}</td>
+                          <td className="px-4 py-2.5 text-slate-300">{formatIsoShort(rt.entry_ts, result.summary.timezone)}</td>
+                          <td className="px-4 py-2.5 text-slate-300">{formatIsoShort(rt.exit_ts, result.summary.timezone)}</td>
+                          <td className="px-4 py-2.5 text-right text-slate-200">{rt.quantity.toLocaleString()}</td>
+                          <td className="px-4 py-2.5 text-right text-slate-200">
+                            {rt.entry_price.toFixed(3)} → {rt.exit_price.toFixed(3)}
+                          </td>
+                          <td className="px-4 py-2.5 text-right text-slate-400">
+                            {rt.holding_minutes >= 60
+                              ? `${(rt.holding_minutes / 60).toFixed(1)}h`
+                              : `${rt.holding_minutes.toFixed(0)}m`}
+                          </td>
+                          <td className={`px-4 py-2.5 text-right font-semibold ${rt.pnl >= 0 ? "text-emerald-400" : "text-rose-400"}`}>
+                            {rt.pnl >= 0 ? "+" : ""}
+                            {formatMoney(rt.pnl)}
+                          </td>
+                          <td className={`px-4 py-2.5 text-right ${rt.return_pct >= 0 ? "text-emerald-400" : "text-rose-400"}`}>
+                            {formatSignedPct(rt.return_pct)}
+                          </td>
+                          <td className="px-4 py-2.5 text-right text-slate-400">{rt.fees.toFixed(2)}</td>
+                        </tr>
+                      );
+                    })
                   )}
-                </div>
+                </tbody>
+              </table>
+            )}
 
-                {tableTab === "fills" && (
-                  <div className="flex items-center gap-1">
-                    {(["ALL", "BUY", "SELL"] as const).map((s) => (
-                      <button
-                        key={s}
-                        type="button"
-                        onClick={() => setSideFilter(s)}
-                        className={`px-2 py-1 rounded text-[11px] font-medium transition ${
-                          sideFilter === s
-                            ? "bg-cyan-500/20 text-cyan-300"
-                            : "text-slate-400 hover:text-slate-200"
-                        }`}
-                      >
-                        {s}
-                      </button>
-                    ))}
+            {tableTab === "fills" && result && (
+              <table className="w-full text-left text-xs">
+                <thead className="sticky top-0 bg-slate-900/95 text-[11px] uppercase tracking-wider text-slate-400 border-b border-slate-800">
+                  <tr>
+                    <th className="px-4 py-2.5">成交时间</th>
+                    <th className="px-4 py-2.5">方向</th>
+                    <th className="px-4 py-2.5 text-right">股数</th>
+                    <th className="px-4 py-2.5 text-right">成交价</th>
+                    <th className="px-4 py-2.5 text-right">佣金 + 印花税</th>
+                    <th className="px-4 py-2.5">信号原因</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/60 font-mono-num">
+                  {filteredFills.length === 0 ? (
+                    <tr>
+                      <td colSpan={6} className="px-4 py-8 text-center text-slate-500 font-sans">
+                        无匹配成交记录
+                      </td>
+                    </tr>
+                  ) : (
+                    filteredFills.map((f) => {
+                      const isSelected = selectedRowKey === f.fill_id;
+                      return (
+                        <tr
+                          key={f.fill_id}
+                          onClick={() => {
+                            setSelectedRowKey(f.fill_id);
+                            setFocusTime(f.time);
+                          }}
+                          className={`cursor-pointer transition ${
+                            isSelected ? "bg-cyan-500/12" : "hover:bg-slate-800/45"
+                          }`}
+                        >
+                          <td className="px-4 py-2.5 text-slate-300">{formatIsoShort(f.timestamp, result.summary.timezone)}</td>
+                          <td className="px-4 py-2.5">
+                            <span
+                              className={`inline-flex px-2 py-0.5 rounded text-[10px] font-semibold ${
+                                f.side === "BUY"
+                                  ? "bg-emerald-500/15 text-emerald-300 border border-emerald-500/30"
+                                  : "bg-rose-500/15 text-rose-300 border border-rose-500/30"
+                              }`}
+                            >
+                              {f.side}
+                            </span>
+                          </td>
+                          <td className="px-4 py-2.5 text-right text-slate-200">{f.quantity.toLocaleString()}</td>
+                          <td className="px-4 py-2.5 text-right text-slate-100">{f.price.toFixed(4)}</td>
+                          <td className="px-4 py-2.5 text-right text-slate-400">
+                            {f.commission.toFixed(2)} / {f.stamp_duty.toFixed(2)}
+                          </td>
+                          <td className="px-4 py-2.5 text-slate-300 font-sans">{f.reason}</td>
+                        </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
+            )}
+
+            {tableTab === "news" && result && (
+              <div className="divide-y divide-slate-800/60">
+                {newsLoading ? (
+                  <div className="py-10 flex items-center justify-center gap-2 text-xs text-slate-400">
+                    <Loader2 className="w-4 h-4 animate-spin text-cyan-400" />
+                    正在拉取 {result.summary.symbol} 长桥实时资讯...
                   </div>
-                )}
-
-                {tableTab !== "batch" && (
-                  <span className="text-[11px] text-slate-500">
-                    点击任意行可将上方 K 线图瞬间定位至该成交位置
-                  </span>
+                ) : newsError ? (
+                  <div className="p-4 text-xs text-rose-300">{newsError}</div>
+                ) : symbolNews.length === 0 ? (
+                  <div className="py-10 text-center text-xs text-slate-500">
+                    暂无 {result.summary.symbol} 相关长桥资讯
+                  </div>
+                ) : (
+                  symbolNews.map((item) => {
+                    const href = safeExternalUrl(item.url);
+                    const cleanTitle = cleanLongbridgeText(item.title);
+                    const cleanDesc = cleanLongbridgeText(item.description);
+                    const headline = cleanTitle || cleanDesc || `${result.summary.symbol} 长桥资讯`;
+                    const bodyText = cleanTitle ? cleanDesc : "";
+                    const inner = (
+                      <>
+                        <div className="flex items-start justify-between gap-3">
+                          <span className="text-xs font-medium text-slate-100 group-hover:text-cyan-300 group-hover:underline underline-offset-2 inline-flex items-center gap-1.5 min-w-0">
+                            <span>{headline}</span>
+                            {href && (
+                              <ExternalLink className="w-3 h-3 text-slate-400 group-hover:text-cyan-300 shrink-0 transition" />
+                            )}
+                          </span>
+                          <span className="text-[11px] font-mono-num text-slate-500 whitespace-nowrap shrink-0">
+                            {formatIsoShort(item.published_at, result.summary.timezone)}
+                          </span>
+                        </div>
+                        {bodyText && (
+                          <p className="text-[11px] text-slate-400 line-clamp-2">{bodyText}</p>
+                        )}
+                      </>
+                    );
+                    return href ? (
+                      <a
+                        key={item.id}
+                        href={href}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        title={href}
+                        className="group block px-4 py-3 hover:bg-slate-800/45 transition space-y-1 cursor-pointer no-underline"
+                      >
+                        {inner}
+                      </a>
+                    ) : (
+                      <div key={item.id} className="px-4 py-3 space-y-1">
+                        {inner}
+                      </div>
+                    );
+                  })
                 )}
               </div>
+            )}
 
-              <div className="overflow-x-auto max-h-[360px]">
-                {tableTab === "roundtrips" && (
-                  <table className="w-full text-left text-xs">
-                    <thead className="sticky top-0 bg-slate-900/95 text-[11px] uppercase tracking-wider text-slate-400 border-b border-slate-800">
-                      <tr>
-                        <th className="px-4 py-2.5">#</th>
-                        <th className="px-4 py-2.5">入场时间</th>
-                        <th className="px-4 py-2.5">出场时间</th>
-                        <th className="px-4 py-2.5 text-right">股数</th>
-                        <th className="px-4 py-2.5 text-right">入场价 → 出场价</th>
-                        <th className="px-4 py-2.5 text-right">持仓时长</th>
-                        <th className="px-4 py-2.5 text-right">净盈亏</th>
-                        <th className="px-4 py-2.5 text-right">收益率</th>
-                        <th className="px-4 py-2.5 text-right">费用</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-800/60 font-mono-num">
-                      {result.round_trips.length === 0 ? (
-                        <tr>
-                          <td colSpan={9} className="px-4 py-8 text-center text-slate-500 font-sans">
-                            当前参数与区间内暂无已平仓回合
-                          </td>
-                        </tr>
-                      ) : (
-                        result.round_trips.map((rt, idx) => {
-                          const rowKey = `rt-${idx}`;
-                          const isSelected = selectedRowKey === rowKey;
-                          return (
-                            <tr
-                              key={rowKey}
-                              onClick={() => {
-                                setSelectedRowKey(rowKey);
-                                setFocusTime(rt.entry_time);
-                              }}
-                              className={`cursor-pointer transition ${
-                                isSelected ? "bg-cyan-500/12" : "hover:bg-slate-800/45"
-                              }`}
-                            >
-                              <td className="px-4 py-2.5 text-slate-500">#{idx + 1}</td>
-                              <td className="px-4 py-2.5 text-slate-300">{formatIsoShort(rt.entry_ts, result.summary.timezone)}</td>
-                              <td className="px-4 py-2.5 text-slate-300">{formatIsoShort(rt.exit_ts, result.summary.timezone)}</td>
-                              <td className="px-4 py-2.5 text-right text-slate-200">{rt.quantity.toLocaleString()}</td>
-                              <td className="px-4 py-2.5 text-right text-slate-200">
-                                {rt.entry_price.toFixed(3)} → {rt.exit_price.toFixed(3)}
-                              </td>
-                              <td className="px-4 py-2.5 text-right text-slate-400">
-                                {rt.holding_minutes >= 60
-                                  ? `${(rt.holding_minutes / 60).toFixed(1)}h`
-                                  : `${rt.holding_minutes.toFixed(0)}m`}
-                              </td>
-                              <td className={`px-4 py-2.5 text-right font-semibold ${rt.pnl >= 0 ? "text-emerald-400" : "text-rose-400"}`}>
-                                {rt.pnl >= 0 ? "+" : ""}
-                                {formatMoney(rt.pnl)}
-                              </td>
-                              <td className={`px-4 py-2.5 text-right ${rt.return_pct >= 0 ? "text-emerald-400" : "text-rose-400"}`}>
-                                {formatSignedPct(rt.return_pct)}
-                              </td>
-                              <td className="px-4 py-2.5 text-right text-slate-400">{rt.fees.toFixed(2)}</td>
-                            </tr>
-                          );
-                        })
-                      )}
-                    </tbody>
-                  </table>
-                )}
-
-                {tableTab === "fills" && (
-                  <table className="w-full text-left text-xs">
-                    <thead className="sticky top-0 bg-slate-900/95 text-[11px] uppercase tracking-wider text-slate-400 border-b border-slate-800">
-                      <tr>
-                        <th className="px-4 py-2.5">成交时间</th>
-                        <th className="px-4 py-2.5">方向</th>
-                        <th className="px-4 py-2.5 text-right">股数</th>
-                        <th className="px-4 py-2.5 text-right">成交价</th>
-                        <th className="px-4 py-2.5 text-right">佣金 + 印花税</th>
-                        <th className="px-4 py-2.5">信号原因</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-800/60 font-mono-num">
-                      {filteredFills.length === 0 ? (
-                        <tr>
-                          <td colSpan={6} className="px-4 py-8 text-center text-slate-500 font-sans">
-                            无匹配成交记录
-                          </td>
-                        </tr>
-                      ) : (
-                        filteredFills.map((f) => {
-                          const isSelected = selectedRowKey === f.fill_id;
-                          return (
-                            <tr
-                              key={f.fill_id}
-                              onClick={() => {
-                                setSelectedRowKey(f.fill_id);
-                                setFocusTime(f.time);
-                              }}
-                              className={`cursor-pointer transition ${
-                                isSelected ? "bg-cyan-500/12" : "hover:bg-slate-800/45"
-                              }`}
-                            >
-                              <td className="px-4 py-2.5 text-slate-300">{formatIsoShort(f.timestamp, result.summary.timezone)}</td>
-                              <td className="px-4 py-2.5">
-                                <span
-                                  className={`inline-flex px-2 py-0.5 rounded text-[10px] font-semibold ${
-                                    f.side === "BUY"
-                                      ? "bg-emerald-500/15 text-emerald-300 border border-emerald-500/30"
-                                      : "bg-rose-500/15 text-rose-300 border border-rose-500/30"
-                                  }`}
-                                >
-                                  {f.side}
-                                </span>
-                              </td>
-                              <td className="px-4 py-2.5 text-right text-slate-200">{f.quantity.toLocaleString()}</td>
-                              <td className="px-4 py-2.5 text-right text-slate-100">{f.price.toFixed(4)}</td>
-                              <td className="px-4 py-2.5 text-right text-slate-400">
-                                {f.commission.toFixed(2)} / {f.stamp_duty.toFixed(2)}
-                              </td>
-                              <td className="px-4 py-2.5 text-slate-300 font-sans">{f.reason}</td>
-                            </tr>
-                          );
-                        })
-                      )}
-                    </tbody>
-                  </table>
-                )}
-
-                {tableTab === "news" && (
-                  <div className="divide-y divide-slate-800/60">
-                    {newsLoading ? (
-                      <div className="py-10 flex items-center justify-center gap-2 text-xs text-slate-400">
-                        <Loader2 className="w-4 h-4 animate-spin text-cyan-400" />
-                        正在拉取 {result.summary.symbol} 长桥实时资讯...
-                      </div>
-                    ) : newsError ? (
-                      <div className="p-4 text-xs text-rose-300">{newsError}</div>
-                    ) : symbolNews.length === 0 ? (
-                      <div className="py-10 text-center text-xs text-slate-500">
-                        暂无 {result.summary.symbol} 相关长桥资讯
-                      </div>
-                    ) : (
-                      symbolNews.map((item) => (
-                        <div key={item.id} className="px-4 py-3 hover:bg-slate-800/35 transition space-y-1">
-                          <div className="flex items-start justify-between gap-3">
-                            <a
-                              href={item.url || "#"}
-                              target="_blank"
-                              rel="noreferrer"
-                              className="text-xs font-medium text-slate-100 hover:text-cyan-300 inline-flex items-center gap-1"
-                            >
-                              {item.title}
-                              {item.url && <ExternalLink className="w-3 h-3 opacity-60 shrink-0" />}
-                            </a>
-                            <span className="text-[11px] font-mono-num text-slate-500 whitespace-nowrap">
-                              {formatIsoShort(item.published_at, result.summary.timezone)}
-                            </span>
-                          </div>
-                          {item.description && (
-                            <p className="text-[11px] text-slate-400 line-clamp-2">{item.description}</p>
-                          )}
-                        </div>
-                      ))
-                    )}
+            {tableTab === "strategy_compare" && (
+              <div className="space-y-3 p-4">
+                {/* Strategy Multi-Select Toolbar */}
+                <div className="rounded-xl border border-slate-800/80 bg-slate-900/50 p-3 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="text-xs text-slate-300">
+                      目标标的：<strong className="font-mono-num text-cyan-300">{symbol}</strong>
+                      {currentSymbolName && <span className="ml-1 text-slate-400">{currentSymbolName}</span>}
+                      <span className="ml-2 text-[11px] text-slate-500 font-mono-num">
+                        {period} · 已选 {selectedCompareStrategies.length}/{strategies.length} 个策略
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setSelectedCompareStrategies(
+                            strategies.filter((s) => s.supports_grid !== false).map((s) => s.type)
+                          )
+                        }
+                        className="text-cyan-400 hover:text-cyan-300 cursor-pointer"
+                      >
+                        全选量化
+                      </button>
+                      <span className="text-slate-700">·</span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setSelectedCompareStrategies(
+                            strategies.filter((s) => s.category === "volume_price").map((s) => s.type)
+                          )
+                        }
+                        className="text-emerald-400 hover:text-emerald-300 cursor-pointer"
+                      >
+                        仅量价
+                      </button>
+                      <span className="text-slate-700">·</span>
+                      <button
+                        type="button"
+                        onClick={() => setSelectedCompareStrategies(strategies.map((s) => s.type))}
+                        className="inline-flex items-center gap-0.5 text-indigo-300 hover:text-indigo-200 cursor-pointer"
+                      >
+                        <Sparkles className="w-3 h-3" />
+                        全选(含 AI)
+                      </button>
+                      <button
+                        type="button"
+                        disabled={strategyCompareLoading || selectedCompareStrategies.length === 0}
+                        onClick={() => void executeStrategyCompare()}
+                        className="ml-1 inline-flex items-center gap-1.5 rounded-lg bg-amber-500/20 border border-amber-400/40 px-3 py-1 text-xs font-semibold text-amber-200 hover:bg-amber-500/30 disabled:opacity-50 transition cursor-pointer"
+                      >
+                        {strategyCompareLoading ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Trophy className="w-3.5 h-3.5" />
+                        )}
+                        {strategyCompareLoading ? "对比计算中..." : "开始策略横评"}
+                      </button>
+                    </div>
                   </div>
-                )}
 
-                {tableTab === "batch" && batchResult && (
+                  <div className="flex flex-wrap gap-1.5">
+                    {strategies.map((s) => {
+                      const picked = selectedCompareStrategies.includes(s.type);
+                      const isAi = s.category === "ai";
+                      return (
+                        <button
+                          key={s.type}
+                          type="button"
+                          onClick={() => toggleCompareStrategy(s.type)}
+                          className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] border transition cursor-pointer ${
+                            picked
+                              ? isAi
+                                ? "bg-indigo-500/20 text-indigo-200 border-indigo-400/45"
+                                : "bg-cyan-500/15 text-cyan-200 border-cyan-500/40"
+                              : "bg-slate-950/60 text-slate-400 border-slate-800 hover:text-slate-200 hover:border-slate-700"
+                          }`}
+                        >
+                          <span
+                            className={`inline-flex h-3.5 w-3.5 items-center justify-center rounded border ${
+                              picked
+                                ? isAi
+                                  ? "bg-indigo-400/25 border-indigo-400 text-indigo-200"
+                                  : "bg-cyan-400/25 border-cyan-400 text-cyan-200"
+                                : "border-slate-700"
+                            }`}
+                          >
+                            {picked && <Check className="w-2.5 h-2.5" />}
+                          </span>
+                          {isAi && <Sparkles className="w-3 h-3 text-indigo-300 shrink-0" />}
+                          <span>{s.display_name}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* Winner Banner */}
+                {rankedStrategyRows.length > 0 && strategyCompareResult && (() => {
+                  const best = rankedStrategyRows[0];
+                  return (
+                    <div className="rounded-xl border border-amber-500/35 bg-gradient-to-r from-amber-500/12 via-[#0d1424] to-emerald-500/10 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+                      <div className="space-y-1 min-w-0">
+                        <div className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-amber-300">
+                          <Trophy className="w-3.5 h-3.5" />
+                          {strategyCompareResult.symbol} 最优策略（按{compareMetricLabel} · {strategyCompareResult.bars_count.toLocaleString()} 根 {strategyCompareResult.period} K 线）
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="inline-flex items-center gap-1.5 text-sm font-bold text-slate-100">
+                            {best.category === "ai" && <Sparkles className="w-3.5 h-3.5 text-indigo-300" />}
+                            {best.display_name}
+                          </span>
+                          <span className="px-2 py-0.5 rounded-full bg-amber-500/15 border border-amber-400/35 text-[11px] font-mono-num text-amber-200">
+                            {formatMetricBadge(best, compareMetric)}
+                          </span>
+                          <span className="text-[11px] font-mono-num text-slate-400">
+                            收益{" "}
+                            <strong className={best.total_return_pct >= 0 ? "text-emerald-400" : "text-rose-400"}>
+                              {formatSignedPct(best.total_return_pct)}
+                            </strong>{" "}
+                            · α{" "}
+                            <strong className={best.alpha_pct >= 0 ? "text-emerald-300" : "text-rose-300"}>
+                              {formatSignedPct(best.alpha_pct)}
+                            </strong>{" "}
+                            · 回撤 <strong className="text-rose-400">-{best.max_drawdown_pct.toFixed(2)}%</strong> · 胜率{" "}
+                            <strong className="text-slate-200">{best.win_rate_pct.toFixed(1)}%</strong>
+                          </span>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setStrategyType(best.strategy_type);
+                          setParams(best.params);
+                          void executeBacktest({
+                            symbol: strategyCompareResult.symbol,
+                            period: strategyCompareResult.period,
+                            strategyType: best.strategy_type,
+                            params: best.params,
+                          });
+                        }}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-amber-500/20 border border-amber-400/45 px-3 py-1.5 text-xs font-semibold text-amber-100 hover:bg-amber-500/30 shrink-0 transition cursor-pointer"
+                      >
+                        载入最优策略并出图
+                        <ArrowUpRight className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  );
+                })()}
+
+                {/* Ranked Strategy Table */}
+                {strategyCompareLoading && rankedStrategyRows.length === 0 ? (
+                  <div className="py-10 flex items-center justify-center gap-2 text-xs text-slate-400">
+                    <Loader2 className="w-4 h-4 animate-spin text-amber-400" />
+                    正在使用同一份 K 线横向评估 {selectedCompareStrategies.length} 个策略...
+                  </div>
+                ) : rankedStrategyRows.length === 0 ? (
+                  <div className="py-8 text-center text-xs text-slate-500">
+                    勾选待对比的策略，点击「开始策略横评」即可查出 <strong className="text-slate-300">{symbol}</strong> 在哪套策略下表现最好
+                  </div>
+                ) : (
                   <table className="w-full text-left text-xs">
                     <thead className="sticky top-0 bg-slate-900/95 text-[11px] uppercase tracking-wider text-slate-400 border-b border-slate-800">
                       <tr>
-                        <th className="px-4 py-2.5">标的</th>
-                        <th className="px-4 py-2.5">市场</th>
-                        <th className="px-4 py-2.5 text-right">K 线数</th>
-                        <th className="px-4 py-2.5 text-right">策略收益</th>
-                        <th className="px-4 py-2.5 text-right">买入持有</th>
-                        <th className="px-4 py-2.5 text-right">夏普</th>
-                        <th className="px-4 py-2.5 text-right">最大回撤</th>
-                        <th className="px-4 py-2.5 text-right">胜率 (笔数)</th>
-                        <th className="px-4 py-2.5 text-right">操作</th>
+                        <th className="px-3 py-2.5">#</th>
+                        <th className="px-3 py-2.5">策略名称</th>
+                        <th className="px-3 py-2.5 text-right">策略收益</th>
+                        <th className="px-3 py-2.5 text-right">超额 α</th>
+                        <th className="px-3 py-2.5 text-right">夏普</th>
+                        <th className="px-3 py-2.5 text-right">卡玛</th>
+                        <th className="px-3 py-2.5 text-right">最大回撤</th>
+                        <th className="px-3 py-2.5 text-right">胜率 (回合)</th>
+                        <th className="px-3 py-2.5 text-right">摩擦成本</th>
+                        <th className="px-3 py-2.5 text-right">操作</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-800/60 font-mono-num">
-                      {batchResult.results.map((r) => {
-                        const rName = getSymbolName(r.symbol);
-                        return (
-                          <tr key={r.symbol} className="hover:bg-slate-800/45">
-                            <td className="px-4 py-2.5">
-                              <div className="font-semibold text-slate-100">{r.symbol}</div>
-                              {rName && <div className="text-[11px] text-slate-500 font-sans">{rName}</div>}
-                            </td>
-                          <td className="px-4 py-2.5">
-                            <span className={`px-1.5 py-0.5 rounded border text-[10px] ${marketBadgeStyle(r.market)}`}>
-                              {r.market}
+                      {rankedStrategyRows.map((row, idx) => (
+                        <tr
+                          key={row.strategy_type}
+                          className={
+                            idx === 0
+                              ? "bg-amber-500/8 hover:bg-amber-500/12"
+                              : "hover:bg-slate-800/45"
+                          }
+                        >
+                          <td className="px-3 py-2.5">
+                            <span
+                              className={`inline-flex items-center justify-center min-w-[22px] px-1.5 py-0.5 rounded text-[10px] font-bold ${
+                                idx === 0
+                                  ? "bg-amber-500/25 text-amber-200 border border-amber-400/40"
+                                  : "text-slate-400"
+                              }`}
+                            >
+                              #{idx + 1}
                             </span>
                           </td>
-                          <td className="px-4 py-2.5 text-right text-slate-400">{r.bars_count.toLocaleString()}</td>
-                          <td className={`px-4 py-2.5 text-right font-semibold ${r.total_return_pct >= 0 ? "text-emerald-400" : "text-rose-400"}`}>
-                            {formatSignedPct(r.total_return_pct)}
+                          <td className="px-3 py-2.5 font-sans">
+                            <div className="flex items-center gap-1.5">
+                              {row.category === "ai" && (
+                                <Sparkles className="w-3.5 h-3.5 text-indigo-300 shrink-0" />
+                              )}
+                              <span className="font-semibold text-slate-100">{row.display_name}</span>
+                              <span
+                                className={`px-1.5 py-0.5 rounded text-[10px] border ${
+                                  row.category === "volume_price"
+                                    ? "bg-emerald-500/12 text-emerald-300 border-emerald-500/25"
+                                    : row.category === "ai"
+                                    ? "bg-indigo-500/15 text-indigo-300 border-indigo-500/30"
+                                    : "bg-slate-800 text-slate-400 border-slate-700"
+                                }`}
+                              >
+                                {row.category === "volume_price"
+                                  ? "量价"
+                                  : row.category === "ai"
+                                  ? "AI"
+                                  : "经典"}
+                              </span>
+                            </div>
                           </td>
-                          <td className="px-4 py-2.5 text-right text-slate-300">{formatSignedPct(r.buy_hold_return_pct)}</td>
-                          <td className="px-4 py-2.5 text-right text-cyan-300">{r.sharpe_ratio.toFixed(2)}</td>
-                          <td className="px-4 py-2.5 text-right text-rose-400">-{r.max_drawdown_pct.toFixed(2)}%</td>
-                          <td className="px-4 py-2.5 text-right text-slate-300">
-                            {r.win_rate_pct.toFixed(1)}% ({r.closed_round_trips})
+                          <td
+                            className={`px-3 py-2.5 text-right font-semibold ${
+                              row.total_return_pct >= 0 ? "text-emerald-400" : "text-rose-400"
+                            }`}
+                          >
+                            {formatSignedPct(row.total_return_pct)}
                           </td>
-                          <td className="px-4 py-2.5 text-right font-sans">
+                          <td
+                            className={`px-3 py-2.5 text-right ${
+                              row.alpha_pct >= 0 ? "text-emerald-300" : "text-rose-300"
+                            }`}
+                          >
+                            {formatSignedPct(row.alpha_pct)}
+                          </td>
+                          <td className="px-3 py-2.5 text-right text-cyan-300 font-semibold">
+                            {row.sharpe_ratio.toFixed(2)}
+                          </td>
+                          <td className="px-3 py-2.5 text-right text-slate-300">
+                            {row.calmar_ratio.toFixed(2)}
+                          </td>
+                          <td className="px-3 py-2.5 text-right text-rose-400">
+                            -{row.max_drawdown_pct.toFixed(2)}%
+                          </td>
+                          <td className="px-3 py-2.5 text-right text-slate-300">
+                            {row.win_rate_pct.toFixed(1)}% ({row.closed_round_trips})
+                          </td>
+                          <td className="px-3 py-2.5 text-right text-slate-400">
+                            {formatMoney(row.total_fees + row.total_slippage, 0)}
+                          </td>
+                          <td className="px-3 py-2.5 text-right font-sans">
                             <button
                               type="button"
                               onClick={() => {
-                                setSymbol(r.symbol);
-                                void executeBacktest({ symbol: r.symbol });
+                                setStrategyType(row.strategy_type);
+                                setParams(row.params);
+                                void executeBacktest({
+                                  symbol: strategyCompareResult?.symbol ?? symbol,
+                                  period: strategyCompareResult?.period ?? period,
+                                  strategyType: row.strategy_type,
+                                  params: row.params,
+                                });
                               }}
                               className="text-cyan-400 hover:text-cyan-300 text-xs font-medium cursor-pointer"
                             >
@@ -1089,24 +1592,276 @@ export function BacktestWorkbench({
                             </button>
                           </td>
                         </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                )}
+
+                {strategyCompareResult && strategyCompareResult.skipped.length > 0 && (
+                  <div className="rounded-lg border border-amber-500/25 bg-amber-500/8 px-3 py-2 text-[11px] text-amber-200/90">
+                    已跳过策略：
+                    {strategyCompareResult.skipped
+                      .map((s) => `${s.strategy_type}（${s.reason}）`)
+                      .join("；")}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {tableTab === "batch" && (
+              <div className="space-y-3 p-4">
+                {/* Multi-Symbol Selector Toolbar */}
+                <div className="rounded-xl border border-slate-800/80 bg-slate-900/50 p-3 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="text-xs text-slate-300">
+                      当前策略：
+                      <strong className="text-cyan-300">
+                        {activeStrategy?.display_name ?? strategyType}
+                      </strong>
+                      <span className="ml-2 text-[11px] text-slate-500 font-mono-num">
+                        {period} · 已选 {compareSymbols.length} 只标的
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const cached = Array.from(
+                            new Set(cacheItems.filter((c) => c.period === period).map((c) => c.symbol))
+                          );
+                          if (cached.length > 0) setCompareSymbols(cached);
+                        }}
+                        className="text-cyan-400 hover:text-cyan-300 cursor-pointer"
+                      >
+                        同周期已缓存
+                      </button>
+                      <span className="text-slate-700">·</span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const uni = universeSymbols.map((u) => u.symbol);
+                          if (uni.length > 0) setCompareSymbols(uni);
+                        }}
+                        className="text-slate-300 hover:text-slate-100 cursor-pointer"
+                      >
+                        全部观察池
+                      </button>
+                      <span className="text-slate-700">·</span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const cur = symbol.trim().toUpperCase();
+                          if (cur && !compareSymbols.includes(cur)) {
+                            setCompareSymbols([...compareSymbols, cur]);
+                          }
+                        }}
+                        className="text-emerald-400 hover:text-emerald-300 cursor-pointer"
+                      >
+                        + 当前标的
+                      </button>
+                      {compareSymbols.length > 0 && (
+                        <>
+                          <span className="text-slate-700">·</span>
+                          <button
+                            type="button"
+                            onClick={() => setCompareSymbols([])}
+                            className="text-slate-500 hover:text-slate-300 cursor-pointer"
+                          >
+                            清空
+                          </button>
+                        </>
+                      )}
+                      <button
+                        type="button"
+                        disabled={batchLoading || activeStrategy?.supports_grid === false}
+                        onClick={() => void executeBatchCompare()}
+                        className="ml-1 inline-flex items-center gap-1.5 rounded-lg bg-cyan-500/20 border border-cyan-400/40 px-3 py-1 text-xs font-semibold text-cyan-200 hover:bg-cyan-500/30 disabled:opacity-50 transition cursor-pointer"
+                      >
+                        {batchLoading ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Layers className="w-3.5 h-3.5" />
+                        )}
+                        {batchLoading ? "横向对比中..." : "开始标的横评"}
+                      </button>
+                    </div>
+                  </div>
+
+                  <SymbolMultiInput
+                    symbols={compareSymbols}
+                    symbolNames={symbolNames}
+                    onChange={setCompareSymbols}
+                    onResolveName={onResolveSymbolName}
+                    onCatalogSynced={onDataChanged}
+                    placeholder="搜索并添加多只标的对比（如 苹果 / 英伟达 / 腾讯 / 贵州茅台；留空默认对比同周期已缓存标的）"
+                  />
+                </div>
+
+                {/* Winner Banner */}
+                {rankedBatchRows.length > 0 && batchResult && (() => {
+                  const best = rankedBatchRows[0];
+                  const bestName = getSymbolName(best.symbol);
+                  const stratMeta = strategies.find((s) => s.type === batchResult.strategy_type);
+                  return (
+                    <div className="rounded-xl border border-emerald-500/35 bg-gradient-to-r from-emerald-500/12 via-[#0d1424] to-cyan-500/10 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+                      <div className="space-y-1 min-w-0">
+                        <div className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-emerald-300">
+                          <Trophy className="w-3.5 h-3.5" />
+                          {stratMeta?.display_name ?? batchResult.strategy_type} 最优标的（按{compareMetricLabel} · 共 {rankedBatchRows.length} 只标的）
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-sm font-bold font-mono-num text-slate-100">
+                            {best.symbol}
+                            {bestName && (
+                              <span className="ml-1.5 font-sans font-medium text-slate-300">
+                                {bestName}
+                              </span>
+                            )}
+                          </span>
+                          <span className="px-2 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-400/35 text-[11px] font-mono-num text-emerald-200">
+                            {formatMetricBadge(best, compareMetric)}
+                          </span>
+                          <span className="text-[11px] font-mono-num text-slate-400">
+                            收益{" "}
+                            <strong className={best.total_return_pct >= 0 ? "text-emerald-400" : "text-rose-400"}>
+                              {formatSignedPct(best.total_return_pct)}
+                            </strong>{" "}
+                            · α{" "}
+                            <strong className={best.alpha_pct >= 0 ? "text-emerald-300" : "text-rose-300"}>
+                              {formatSignedPct(best.alpha_pct)}
+                            </strong>{" "}
+                            · 回撤 <strong className="text-rose-400">-{best.max_drawdown_pct.toFixed(2)}%</strong> · 胜率{" "}
+                            <strong className="text-slate-200">{best.win_rate_pct.toFixed(1)}%</strong>
+                          </span>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSymbol(best.symbol);
+                          setPeriod(best.period);
+                          void executeBacktest({
+                            symbol: best.symbol,
+                            period: best.period,
+                            strategyType: batchResult.strategy_type,
+                            params: batchResult.params,
+                          });
+                        }}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500/20 border border-emerald-400/45 px-3 py-1.5 text-xs font-semibold text-emerald-100 hover:bg-emerald-500/30 shrink-0 transition cursor-pointer"
+                      >
+                        查看最优标的 K 线
+                        <ArrowUpRight className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  );
+                })()}
+
+                {/* Ranked Symbol Table */}
+                {batchLoading && rankedBatchRows.length === 0 ? (
+                  <div className="py-10 flex items-center justify-center gap-2 text-xs text-slate-400">
+                    <Loader2 className="w-4 h-4 animate-spin text-cyan-400" />
+                    正在用「{activeStrategy?.display_name ?? strategyType}」批量回测选中标的...
+                  </div>
+                ) : rankedBatchRows.length === 0 ? (
+                  <div className="py-8 text-center text-xs text-slate-500">
+                    在上方选择多只标的（或留空默认扫描同周期已缓存标的），点击「开始标的横评」找出该策略表现最好的股票
+                  </div>
+                ) : (
+                  <table className="w-full text-left text-xs">
+                    <thead className="sticky top-0 bg-slate-900/95 text-[11px] uppercase tracking-wider text-slate-400 border-b border-slate-800">
+                      <tr>
+                        <th className="px-3 py-2.5">#</th>
+                        <th className="px-3 py-2.5">标的</th>
+                        <th className="px-3 py-2.5">市场</th>
+                        <th className="px-3 py-2.5 text-right">K 线数</th>
+                        <th className="px-3 py-2.5 text-right">策略收益</th>
+                        <th className="px-3 py-2.5 text-right">买入持有</th>
+                        <th className="px-3 py-2.5 text-right">超额 α</th>
+                        <th className="px-3 py-2.5 text-right">夏普</th>
+                        <th className="px-3 py-2.5 text-right">最大回撤</th>
+                        <th className="px-3 py-2.5 text-right">胜率 (回合)</th>
+                        <th className="px-3 py-2.5 text-right">操作</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-800/60 font-mono-num">
+                      {rankedBatchRows.map((r, idx) => {
+                        const rName = getSymbolName(r.symbol);
+                        return (
+                          <tr
+                            key={r.symbol}
+                            className={
+                              idx === 0
+                                ? "bg-emerald-500/8 hover:bg-emerald-500/12"
+                                : "hover:bg-slate-800/45"
+                            }
+                          >
+                            <td className="px-3 py-2.5">
+                              <span
+                                className={`inline-flex items-center justify-center min-w-[22px] px-1.5 py-0.5 rounded text-[10px] font-bold ${
+                                  idx === 0
+                                    ? "bg-emerald-500/25 text-emerald-200 border border-emerald-400/40"
+                                    : "text-slate-400"
+                                }`}
+                              >
+                                #{idx + 1}
+                              </span>
+                            </td>
+                            <td className="px-3 py-2.5">
+                              <div className="font-semibold text-slate-100">{r.symbol}</div>
+                              {rName && <div className="text-[11px] text-slate-500 font-sans">{rName}</div>}
+                            </td>
+                            <td className="px-3 py-2.5">
+                              <span className={`px-1.5 py-0.5 rounded border text-[10px] ${marketBadgeStyle(r.market)}`}>
+                                {r.market}
+                              </span>
+                            </td>
+                            <td className="px-3 py-2.5 text-right text-slate-400">{r.bars_count.toLocaleString()}</td>
+                            <td className={`px-3 py-2.5 text-right font-semibold ${r.total_return_pct >= 0 ? "text-emerald-400" : "text-rose-400"}`}>
+                              {formatSignedPct(r.total_return_pct)}
+                            </td>
+                            <td className="px-3 py-2.5 text-right text-slate-300">{formatSignedPct(r.buy_hold_return_pct)}</td>
+                            <td className={`px-3 py-2.5 text-right ${r.alpha_pct >= 0 ? "text-emerald-300" : "text-rose-300"}`}>
+                              {formatSignedPct(r.alpha_pct)}
+                            </td>
+                            <td className="px-3 py-2.5 text-right text-cyan-300 font-semibold">{r.sharpe_ratio.toFixed(2)}</td>
+                            <td className="px-3 py-2.5 text-right text-rose-400">-{r.max_drawdown_pct.toFixed(2)}%</td>
+                            <td className="px-3 py-2.5 text-right text-slate-300">
+                              {r.win_rate_pct.toFixed(1)}% ({r.closed_round_trips})
+                            </td>
+                            <td className="px-3 py-2.5 text-right font-sans">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setSymbol(r.symbol);
+                                  setPeriod(r.period);
+                                  void executeBacktest({
+                                    symbol: r.symbol,
+                                    period: r.period,
+                                    strategyType: batchResult?.strategy_type ?? strategyType,
+                                    params: batchResult?.params ?? params,
+                                  });
+                                }}
+                                className="text-cyan-400 hover:text-cyan-300 text-xs font-medium cursor-pointer"
+                              >
+                                查看 K 线 →
+                              </button>
+                            </td>
+                          </tr>
                         );
                       })}
                     </tbody>
                   </table>
                 )}
+
+                {batchResult && batchResult.missing_symbols.length > 0 && (
+                  <div className="rounded-lg border border-amber-500/25 bg-amber-500/8 px-3 py-2 text-[11px] text-amber-200/90">
+                    以下标的暂无可用 K 线或跳过：{batchResult.missing_symbols.join("、")}
+                  </div>
+                )}
               </div>
-            </div>
-          </>
-        ) : (
-          <div className="rounded-xl border border-dashed border-slate-800 bg-[#0d1424]/60 p-14 text-center space-y-2">
-            <p className="text-sm font-medium text-slate-200">
-              {loading ? "正在加载本地 Parquet 数据并执行回测..." : "选择左侧标的与策略参数，点击「运行单标的回测」开始研究"}
-            </p>
-            <p className="text-xs text-slate-500">
-              已开启「缓存缺失时自动拉取」：若本地尚无该标的缓存，点击运行将自动通过 Longbridge 同步并出图（如未授权将自动弹窗引导连接）。
-            </p>
+            )}
           </div>
-        )}
+        </div>
       </div>
     </div>
   );

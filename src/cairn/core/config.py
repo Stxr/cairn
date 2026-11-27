@@ -367,6 +367,56 @@ def load_universe(path: Path | str | None = None) -> UniverseConfig:
     return UniverseConfig.model_validate(raw)
 
 
+def save_universe(uni: UniverseConfig, path: Path | str | None = None) -> Path:
+    """Atomically persist `UniverseConfig` to YAML using temp-file + `os.replace`."""
+    target = Path(path) if path is not None else (resolve_cairn_home() / "config" / "universe.yaml")
+    target.parent.mkdir(parents=True, exist_ok=True)
+
+    markets_payload: dict[str, Any] = {}
+    ordered_markets: list[Market] = [Market.HK, Market.US, Market.CN]
+    for mkt in uni.markets:
+        if mkt not in ordered_markets:
+            ordered_markets.append(mkt)
+
+    for mkt in ordered_markets:
+        grp = uni.markets.get(mkt)
+        if grp is None:
+            continue
+        sym_rows: list[dict[str, Any]] = []
+        for entry in grp.symbols:
+            row: dict[str, Any] = {"symbol": entry.symbol.strip().upper()}
+            if entry.name:
+                row["name"] = entry.name
+            if not entry.tradeable:
+                row["tradeable"] = False
+            if entry.session is not None:
+                row["session"] = entry.session.value
+            sym_rows.append(row)
+        markets_payload[mkt.value] = {
+            "execution": "signal_only" if mkt == Market.CN else grp.execution,
+            "session": grp.session.value,
+            "symbols": sym_rows,
+        }
+
+    payload: dict[str, Any] = {
+        "defaults": {
+            "default_period": uni.defaults.default_period.value,
+            "warmup_bars": int(uni.defaults.warmup_bars),
+        },
+        "markets": markets_payload,
+    }
+    text = yaml.safe_dump(
+        payload,
+        allow_unicode=True,
+        sort_keys=False,
+        default_flow_style=False,
+    )
+    tmp = target.with_suffix(".yaml.tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, target)
+    return target
+
+
 def load_strategies_config(path: Path | str | None = None) -> StrategiesConfig:
     target = Path(path) if path is not None else (resolve_cairn_home() / "config" / "strategies.yaml")
     with open(target, "r", encoding="utf-8") as f:

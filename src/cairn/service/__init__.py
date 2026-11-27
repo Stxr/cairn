@@ -4,6 +4,7 @@ from cairn.service.ai_service import AiService, GeminiProvider, LLMProvider, bui
 from cairn.service.auth_service import AuthService
 from cairn.service.news_service import NewsService
 from cairn.service.runtime_manager import RuntimeManager
+from cairn.service.watchlist_service import WatchlistService
 
 __all__ = [
     "AiService",
@@ -12,5 +13,6 @@ __all__ = [
     "LLMProvider",
     "NewsService",
     "RuntimeManager",
+    "WatchlistService",
     "build_llm_provider",
 ]

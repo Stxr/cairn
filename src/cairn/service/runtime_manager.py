@@ -32,6 +32,7 @@ from cairn.notify.dispatcher import (
 from cairn.notify.lark_bot import LarkAppNotifier, LarkCommandRouter, LarkWsBot
 from cairn.service.ai_service import AiService
 from cairn.service.auth_service import AuthService
+from cairn.service.watchlist_service import WatchlistService
 from cairn.strategy import create_strategy
 
 
@@ -66,6 +67,7 @@ class RuntimeManager:
         strategies_path: Path | None = None,
         console: Console | None = None,
         ai_service: AiService | None = None,
+        watchlist_service: WatchlistService | None = None,
     ) -> None:
         self.auth_service = auth_service
         self.state_db = state_db
@@ -74,6 +76,10 @@ class RuntimeManager:
         self.strategies_path = strategies_path if strategies_path is not None else auth_service.settings.strategies_file
         self.console = console or Console()
         self.ai_service = ai_service or AiService.from_auth_service(auth_service)
+        self.watchlist_service = watchlist_service or WatchlistService(
+            universe_path=self.universe_path,
+            state_db=self.state_db,
+        )
 
         self.lock_path = self.auth_service.settings.cairn_data_dir / ".monitor.lock"
         self._lock = asyncio.Lock()
@@ -299,6 +305,9 @@ class RuntimeManager:
             },
             ai_status_provider=self.ai_service.get_status,
             ai_config_updater=self.ai_service.update_config,
+            watchlist_provider=self.watchlist_service.list_watchlist,
+            watchlist_adder=self.watchlist_service.add_symbol,
+            watchlist_remover=self.watchlist_service.remove_symbol,
         )
         ws_bot = LarkWsBot(
             app_id=s.cairn_feishu_app_id,

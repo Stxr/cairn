@@ -74,7 +74,7 @@ pnpm --dir web dev
 1. **回测工作台（Backtest Workbench）**
    - **缓存优先 + 缺失自动拉取**：本地有缓存时直接走 DuckDB 零 API 消耗；本地无缓存且开启「缓存缺失时自动拉取」（默认开启）时，后端自动通过 Longbridge HTTP 通道（`HistorySyncer`，严格受配额账本与 55/30s 限流保护，不抢占实盘 WS）拉取落盘并无缝完成回测。
    - **分组策略库**：涵盖主流**量价结合策略**（`VWAP 量价通道回归`、`VPA 量价动能突破`、`MFI 资金流量共振`）、**AI 融合策略**（`AI 量价资讯融合`，基于可插拔 `LLMProvider` 抽象，默认接入 Google Gemini，严格过滤 `published_at <= bar.timestamp` 防未来函数）以及**经典技术策略**（`EMA 双均线`、`ORB 开盘区间突破`、`RSI + 布林带`）。
-   - 支持动态前复权 / 原始不复权切换、日期窗口裁剪与滑点/初始资金配置；底部内置「完整回合」「成交流水」「长桥资讯」「多标的横向对比」四视图联动。
+   - 支持动态前复权 / 原始不复权切换、日期窗口裁剪与滑点/初始资金配置；底部内置「完整回合」「成交流水」「长桥资讯」「策略横评 · 选最优策略」「标的横评 · 选最优股票」五视图联动，支持单只股票横向对比全部或自选策略（一次读盘零重复 IO）以及单一策略对比任意自选股票池，并按夏普/总收益/超额 α/卡玛/胜率/最小回撤即时重排与一键载入最优组合出图。
    - **联动体验**：K 线主图自动叠加 Python 策略实际计算出的指标线与买卖点箭头；点击底部「完整回合」或「成交流水」的任意一行，K 线图会**平滑定位到该笔成交对应的 K 线**。
 2. **参数网格寻优（Grid Optimizer）**
    - 支持一维（柱状图）或二维（ECharts 热力图）参数扫描，内置安全上限（单次最多 200 组）并自动跳过非法组合（如 `fast_period >= slow_period`、`oversold >= overbought`）与不支持网格扫描的 AI 策略。
@@ -90,6 +90,7 @@ pnpm --dir web dev
    - 内置交互式历史 K 线浏览器，支持实时切换前复权/不复权查看分红除权前后价格曲线。
 5. **实时监控看板（Live Monitor）**
    - 支持**网页一键启动 / 停止 `QuoteHub` 实时监控**（安全锁定 `SIGNAL_ONLY`）与**飞书 WS 机器人**，内置 `data/.monitor.lock` 跨进程单 WebSocket 防冲突锁（如终端已跑 `cairn monitor`，自动切换为只读实时观测）。
+   - 内置**三地观察池管理条**（基于统一 `WatchlistService`），支持按名称/代码搜索补全一键添加与单行移除港/美/A 观察标的（原子写入 `universe.yaml`，A 股自动强制只读），与 CLI `cairn watchlist`、飞书 `/watch` 三端完全同步，并支持实时过滤浏览。
    - 通过 SSE（`/api/monitor/stream`，默认 3 秒间隔）持续推送最新快照、三地观察池最新价与**实时确认 K 线 / 系统事件流**。
    - 支持一键发送测试通知，实时查看 `signals_log` 信号审计流与 `orders_log` 风控流水，点击任意历史信号可一键跳转 K 线复盘。
 6. **连接与体检（System & Doctor）**
@@ -123,8 +124,10 @@ pnpm --dir web dev
 | `POST /api/ai/config` | 持久化修改默认 AI Provider / 模型 / 推理思考档位至 `~/.cairn/.env` 并热生效（与 CLI `cairn ai config`、飞书 `/ai` 卡片同步） |
 | `POST /api/ai/analyze` | 综合 K 线量价特征 + 长桥资讯与市场温度生成结构化 AI 研判报告 |
 | `POST /api/backtest/run` | 单标的完整回测（支持 `auto_sync=true` 缺失自动拉取） |
-| `POST /api/backtest/batch` | 多标的同策略横向回测对比（支持 `auto_sync=true`） |
+| `POST /api/backtest/compare-strategies` | 单标的多策略横向对比择优（支持全选或自选策略列表、多指标排序，单次读盘零重复 IO） |
+| `POST /api/backtest/batch` | 同策略多自选标的横向回测对比择优（支持 `auto_sync=true` 与多指标排序） |
 | `POST /api/backtest/grid` | 1D/2D 参数网格寻优与热力图数据（支持 `auto_sync=true`） |
+| `GET /api/watchlist` / `POST /api/watchlist` / `DELETE /api/watchlist/{symbol}` | 查询、添加或移除三地观察池（原子写入 `universe.yaml`，与 CLI `cairn watchlist`、飞书 `/watch` 三端共享） |
 | `GET /api/monitor/snapshot` / `GET /api/monitor/stream` | 实时监控看板快照与 SSE 推送流（含运行态与实时日志流） |
 | `POST /api/monitor/start` / `POST /api/monitor/stop` | 启停 `QuoteHub` 单长连接监控（Web 强制锁定 `SIGNAL_ONLY`） |
 | `POST /api/monitor/bot/start` / `POST /api/monitor/bot/stop` | 独立启停飞书 WebSocket 长连接机器人 |

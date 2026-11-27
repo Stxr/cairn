@@ -538,3 +538,43 @@ async def test_three_adapter_ai_model_config_web_cli_feishu(tmp_path: Path, monk
     assert "gemini-4-neon" in res_st.output
     assert "medium" in res_st.output
     assert "AIza_fake_key_for_test" not in res_st.output
+
+
+def test_news_service_content_url_normalization() -> None:
+    from types import SimpleNamespace
+
+    from cairn.service.news_service import _serialize_content_item
+
+    # Absolute URL kept as-is
+    n1 = _serialize_content_item(
+        SimpleNamespace(id="307057494", title="Title", description="", url="https://longbridge.com/news/307057494"),
+        "news",
+    )
+    assert n1["url"] == "https://longbridge.com/news/307057494"
+
+    # Relative path & protocol-relative URLs normalized to https
+    n2 = _serialize_content_item(
+        SimpleNamespace(id="123", title="Rel", description="", url="/news/123"),
+        "news",
+    )
+    assert n2["url"] == "https://longbridge.com/news/123"
+
+    n3 = _serialize_content_item(
+        SimpleNamespace(id="124", title="Proto", description="", url="//longbridge.com/topics/124"),
+        "topic",
+    )
+    assert n3["url"] == "https://longbridge.com/topics/124"
+
+    # Missing URL falls back to canonical Longbridge URL using id
+    n4 = _serialize_content_item(
+        SimpleNamespace(id="45427949", title="", description="讨论内容", url=""),
+        "topic",
+    )
+    assert n4["url"] == "https://longbridge.com/topics/45427949"
+
+    # Unsafe schemes rejected
+    n5 = _serialize_content_item(
+        SimpleNamespace(id="999", title="Bad", description="", url="javascript:alert(1)"),
+        "news",
+    )
+    assert n5["url"] == ""

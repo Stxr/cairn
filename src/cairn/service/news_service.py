@@ -30,13 +30,30 @@ def _to_utc_iso(dt: Any) -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _normalize_content_url(raw_url: Any, item_id: str, kind: str) -> str:
+    url = str(raw_url or "").strip()
+    if url:
+        if url.startswith(("http://", "https://")):
+            return url
+        if url.startswith("//"):
+            return f"https:{url}"
+        if url.startswith("/"):
+            return f"https://longbridge.com{url}"
+        return ""
+    if item_id:
+        path = "news" if kind == "news" else "topics"
+        return f"https://longbridge.com/{path}/{item_id}"
+    return ""
+
+
 def _serialize_content_item(item: Any, kind: str) -> dict[str, Any]:
+    item_id = str(getattr(item, "id", "") or "").strip()
     return {
-        "id": str(getattr(item, "id", "")),
+        "id": item_id,
         "kind": kind,
         "title": str(getattr(item, "title", "") or ""),
         "description": str(getattr(item, "description", "") or ""),
-        "url": str(getattr(item, "url", "") or ""),
+        "url": _normalize_content_url(getattr(item, "url", None), item_id, kind),
         "published_at": _to_utc_iso(getattr(item, "published_at", None)),
         "comments_count": int(getattr(item, "comments_count", 0) or 0),
         "likes_count": int(getattr(item, "likes_count", 0) or 0),

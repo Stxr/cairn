@@ -33,6 +33,7 @@ class BacktestBatchRequest(BaseModel):
     period: Period = Period.MIN_1
     strategy_type: str = "ema_cross"
     params: dict[str, Any] = Field(default_factory=dict)
+    metric: str = Field(default="sharpe_ratio", description="排序指标")
     start: str | None = None
     end: str | None = None
     days: int | None = Field(default=None, ge=1, le=3650)
@@ -41,6 +42,30 @@ class BacktestBatchRequest(BaseModel):
     adjust: AdjustMode = AdjustMode.FORWARD
     session: TradeSessionFilter = TradeSessionFilter.INTRADAY
     auto_sync: bool = True
+
+
+class BacktestCompareStrategiesRequest(BaseModel):
+    symbol: str = Field(..., min_length=3, description="如 700.HK / AAPL.US / 600519.SH")
+    period: Period = Period.MIN_1
+    strategy_types: list[str] | None = Field(
+        default=None,
+        description="待对比策略列表；留空表示对比全部内置确定性策略",
+    )
+    params_by_strategy: dict[str, dict[str, Any]] = Field(
+        default_factory=dict,
+        description="可选按策略覆写的参数映射",
+    )
+    metric: str = Field(default="sharpe_ratio", description="排序指标")
+    start: str | None = None
+    end: str | None = None
+    days: int | None = Field(default=None, ge=1, le=3650)
+    capital: float = Field(default=100_000.0, gt=0)
+    slippage_bps: float = Field(default=2.0, ge=0.0, le=500.0)
+    adjust: AdjustMode = AdjustMode.FORWARD
+    session: TradeSessionFilter = TradeSessionFilter.INTRADAY
+    auto_sync: bool = True
+    ai_model: str | None = None
+    ai_thinking_level: str | None = None
 
 
 class GridSearchRequest(BaseModel):
@@ -124,3 +149,9 @@ class AiConfigUpdateRequest(BaseModel):
 
 class CatalogSyncRequest(BaseModel):
     markets: list[str] = Field(default_factory=lambda: ["CN", "HK", "US"])
+
+
+class WatchlistAddRequest(BaseModel):
+    symbol: str = Field(..., min_length=3, description="如 700.HK / AAPL.US / 600519.SH")
+    name: str = Field(default="", description="可选显示名称；留空自动从本地目录/元数据补全")
+    session: TradeSessionFilter | None = Field(default=None, description="可选交易时段覆写: intraday | all")

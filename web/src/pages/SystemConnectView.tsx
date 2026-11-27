@@ -3,7 +3,6 @@ import {
   Activity,
   AlertTriangle,
   Bell,
-  BrainCircuit,
   CheckCircle2,
   Link2,
   Loader2,
@@ -11,6 +10,7 @@ import {
   Save,
   Send,
   ShieldCheck,
+  Sparkles,
   Stethoscope,
 } from "lucide-react";
 import { KpiCard } from "../components/ui/KpiCard";
@@ -277,7 +277,7 @@ export function SystemConnectView({
           <div className="space-y-2.5">
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2">
-                <BrainCircuit className="w-4 h-4 text-indigo-400" />
+                <Sparkles className="w-4 h-4 text-indigo-400" />
                 <h3 className="text-sm font-semibold text-slate-100">AI 引擎与模型配置</h3>
               </div>
               <span

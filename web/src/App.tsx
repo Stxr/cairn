@@ -4,10 +4,10 @@ import {
   Database,
   Grid3X3,
   Link2,
-  Newspaper,
   Radio,
   RefreshCw,
   Shield,
+  Sparkles,
   Stethoscope,
 } from "lucide-react";
 import { AuthConnectModal } from "./components/AuthConnectModal";
@@ -31,7 +31,7 @@ import type {
 const TABS: { id: TabId; label: string; icon: typeof CandlestickChart }[] = [
   { id: "backtest", label: "回测工作台", icon: CandlestickChart },
   { id: "grid", label: "参数网格寻优", icon: Grid3X3 },
-  { id: "intel", label: "资讯与 AI", icon: Newspaper },
+  { id: "intel", label: "资讯与 AI", icon: Sparkles },
   { id: "cache", label: "缓存与配额", icon: Database },
   { id: "monitor", label: "实时监控看板", icon: Radio },
   { id: "system", label: "连接与体检", icon: Stethoscope },
@@ -39,6 +39,7 @@ const TABS: { id: TabId; label: string; icon: typeof CandlestickChart }[] = [
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<TabId>("backtest");
+  const [mountedTabs, setMountedTabs] = useState<TabId[]>(["backtest"]);
   const [overview, setOverview] = useState<OverviewResponse | null>(null);
   const [cacheData, setCacheData] = useState<CacheResponse | null>(null);
   const [quotaData, setQuotaData] = useState<QuotaResponse | null>(null);
@@ -93,10 +94,18 @@ export default function App() {
     return () => setAuthRequiredHandler(null);
   }, []);
 
-  const handleOpenInWorkbench = useCallback((nextPreset: WorkbenchPreset) => {
-    setPreset(nextPreset);
-    setActiveTab("backtest");
+  const switchTab = useCallback((nextTab: TabId) => {
+    setMountedTabs((prev) => (prev.includes(nextTab) ? prev : [...prev, nextTab]));
+    setActiveTab(nextTab);
   }, []);
+
+  const handleOpenInWorkbench = useCallback(
+    (nextPreset: WorkbenchPreset) => {
+      setPreset({ ...nextPreset });
+      switchTab("backtest");
+    },
+    [switchTab]
+  );
 
   const handleAuthenticated = useCallback(
     (nextStatus: AuthStatus) => {
@@ -162,7 +171,7 @@ export default function App() {
                 <button
                   key={t.id}
                   type="button"
-                  onClick={() => setActiveTab(t.id)}
+                  onClick={() => switchTab(t.id)}
                   className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap transition cursor-pointer ${
                     active
                       ? "bg-slate-800 text-cyan-300 shadow-sm ring-1 ring-cyan-500/25"
@@ -224,72 +233,87 @@ export default function App() {
         </div>
       </header>
 
-      {/* Main Content Container */}
+      {/* Main Content Container (lazy-mounted & kept alive across tab switches so state/results are never lost) */}
       <main className="flex-1 max-w-[1600px] w-full mx-auto px-4 sm:px-6 py-5">
-        {activeTab === "backtest" && (
-          <BacktestWorkbench
-            cacheItems={cacheData?.items ?? []}
-            universeSymbols={cacheData?.universe_symbols ?? []}
-            symbolNames={symbolNameMap}
-            strategies={strategiesData?.builtins ?? []}
-            aiStatus={strategiesData?.ai_status ?? null}
-            preset={preset}
-            onPresetConsumed={() => setPreset(null)}
-            onResolveSymbolName={rememberSymbolName}
-            onDataChanged={() => void loadBootstrap()}
-          />
+        {mountedTabs.includes("backtest") && (
+          <div className={activeTab === "backtest" ? "" : "hidden"}>
+            <BacktestWorkbench
+              cacheItems={cacheData?.items ?? []}
+              universeSymbols={cacheData?.universe_symbols ?? []}
+              symbolNames={symbolNameMap}
+              strategies={strategiesData?.builtins ?? []}
+              aiStatus={strategiesData?.ai_status ?? null}
+              preset={preset}
+              onPresetConsumed={() => setPreset(null)}
+              onResolveSymbolName={rememberSymbolName}
+              onDataChanged={() => void loadBootstrap()}
+            />
+          </div>
         )}
-        {activeTab === "grid" && (
-          <GridOptimizer
-            cacheItems={cacheData?.items ?? []}
-            universeSymbols={cacheData?.universe_symbols ?? []}
-            symbolNames={symbolNameMap}
-            strategies={strategiesData?.builtins ?? []}
-            onLoadPreset={handleOpenInWorkbench}
-            onResolveSymbolName={rememberSymbolName}
-            onDataChanged={() => void loadBootstrap()}
-          />
+        {mountedTabs.includes("grid") && (
+          <div className={activeTab === "grid" ? "" : "hidden"}>
+            <GridOptimizer
+              cacheItems={cacheData?.items ?? []}
+              universeSymbols={cacheData?.universe_symbols ?? []}
+              symbolNames={symbolNameMap}
+              strategies={strategiesData?.builtins ?? []}
+              onLoadPreset={handleOpenInWorkbench}
+              onResolveSymbolName={rememberSymbolName}
+              onDataChanged={() => void loadBootstrap()}
+            />
+          </div>
         )}
-        {activeTab === "intel" && (
-          <NewsAiView
-            cacheItems={cacheData?.items ?? []}
-            universeSymbols={cacheData?.universe_symbols ?? []}
-            symbolNames={symbolNameMap}
-            strategies={strategiesData?.builtins ?? []}
-            aiStatus={strategiesData?.ai_status ?? null}
-            onOpenInWorkbench={handleOpenInWorkbench}
-            onResolveSymbolName={rememberSymbolName}
-            onAiConfigSaved={() => void loadBootstrap()}
-          />
+        {mountedTabs.includes("intel") && (
+          <div className={activeTab === "intel" ? "" : "hidden"}>
+            <NewsAiView
+              cacheItems={cacheData?.items ?? []}
+              universeSymbols={cacheData?.universe_symbols ?? []}
+              symbolNames={symbolNameMap}
+              strategies={strategiesData?.builtins ?? []}
+              aiStatus={strategiesData?.ai_status ?? null}
+              onOpenInWorkbench={handleOpenInWorkbench}
+              onResolveSymbolName={rememberSymbolName}
+              onAiConfigSaved={() => void loadBootstrap()}
+            />
+          </div>
         )}
-        {activeTab === "cache" && (
-          <CacheQuotaView
-            cacheData={cacheData}
-            quotaData={quotaData}
-            symbolNames={symbolNameMap}
-            onJumpBacktest={handleOpenInWorkbench}
-            onResolveSymbolName={rememberSymbolName}
-            onDataChanged={() => void loadBootstrap()}
-          />
+        {mountedTabs.includes("cache") && (
+          <div className={activeTab === "cache" ? "" : "hidden"}>
+            <CacheQuotaView
+              cacheData={cacheData}
+              quotaData={quotaData}
+              symbolNames={symbolNameMap}
+              onJumpBacktest={handleOpenInWorkbench}
+              onResolveSymbolName={rememberSymbolName}
+              onDataChanged={() => void loadBootstrap()}
+            />
+          </div>
         )}
-        {activeTab === "monitor" && (
-          <LiveMonitorView
-            symbolNames={symbolNameMap}
-            onInspectSignal={handleOpenInWorkbench}
-          />
+        {mountedTabs.includes("monitor") && (
+          <div className={activeTab === "monitor" ? "" : "hidden"}>
+            <LiveMonitorView
+              active={activeTab === "monitor"}
+              symbolNames={symbolNameMap}
+              onInspectSignal={handleOpenInWorkbench}
+              onResolveSymbolName={rememberSymbolName}
+              onDataChanged={() => void loadBootstrap()}
+            />
+          </div>
         )}
-        {activeTab === "system" && (
-          <SystemConnectView
-            authStatus={authStatus}
-            symbolNames={symbolNameMap}
-            aiStatus={strategiesData?.ai_status ?? null}
-            onOpenAuthModal={() => {
-              setAuthModalReason(null);
-              setAuthModalOpen(true);
-            }}
-            onResolveSymbolName={rememberSymbolName}
-            onDataChanged={() => void loadBootstrap()}
-          />
+        {mountedTabs.includes("system") && (
+          <div className={activeTab === "system" ? "" : "hidden"}>
+            <SystemConnectView
+              authStatus={authStatus}
+              symbolNames={symbolNameMap}
+              aiStatus={strategiesData?.ai_status ?? null}
+              onOpenAuthModal={() => {
+                setAuthModalReason(null);
+                setAuthModalOpen(true);
+              }}
+              onResolveSymbolName={rememberSymbolName}
+              onDataChanged={() => void loadBootstrap()}
+            />
+          </div>
         )}
       </main>
 

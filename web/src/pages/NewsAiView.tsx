@@ -2,7 +2,6 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
   ArrowUpRight,
-  BrainCircuit,
   ExternalLink,
   Flame,
   Loader2,
@@ -17,7 +16,13 @@ import {
 } from "lucide-react";
 import { Select } from "../components/ui/Select";
 import { SymbolInput } from "../components/ui/SymbolInput";
-import { api, formatIsoShort, marketBadgeStyle } from "../lib/api";
+import {
+  api,
+  cleanLongbridgeText,
+  formatIsoShort,
+  marketBadgeStyle,
+  safeExternalUrl,
+} from "../lib/api";
 import type {
   AiAnalysisResponse,
   AiStatus,
@@ -190,8 +195,8 @@ export function NewsAiView({
       <div className="rounded-xl border border-slate-800/80 bg-[#0d1424]/95 p-4 flex flex-wrap items-center justify-between gap-4">
         <div className="flex flex-wrap items-center gap-3 flex-1 min-w-[260px]">
           <div className="flex items-center gap-2">
-            <span className="inline-flex h-8 w-8 items-center justify-center rounded-lg bg-cyan-500/15 text-cyan-300 border border-cyan-500/30">
-              <Newspaper className="w-4 h-4" />
+            <span className="inline-flex h-8 w-8 items-center justify-center rounded-lg bg-indigo-500/15 text-indigo-300 border border-indigo-500/30">
+              <Sparkles className="w-4 h-4" />
             </span>
             <div>
               <h2 className="text-sm font-semibold text-slate-100">长桥资讯与 AI 投研中心</h2>
@@ -349,43 +354,72 @@ export function NewsAiView({
                 暂无 {symbol} 的{feedTab === "news" ? "个股资讯" : "社区讨论"}，可切换标的或点击「拉取资讯」重试
               </div>
             ) : (
-              activeFeed.map((item) => (
-                <article
-                  key={`${item.kind}-${item.id}`}
-                  className="px-4 py-3.5 hover:bg-slate-800/35 transition space-y-1.5"
-                >
-                  <div className="flex items-start justify-between gap-3">
-                    <a
-                      href={item.url || "#"}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="text-[13px] font-medium text-slate-100 hover:text-cyan-300 leading-snug transition inline-flex items-start gap-1.5"
-                    >
-                      <span>{item.title}</span>
-                      {item.url && <ExternalLink className="w-3 h-3 shrink-0 mt-1 opacity-60" />}
-                    </a>
-                    <span className="text-[11px] text-slate-500 font-mono-num whitespace-nowrap shrink-0">
-                      {formatIsoShort(item.published_at)}
-                    </span>
-                  </div>
-                  {item.description && (
-                    <p className="text-xs text-slate-400 leading-relaxed line-clamp-3">
-                      {item.description}
-                    </p>
-                  )}
-                  <div className="flex items-center gap-4 pt-0.5 text-[11px] text-slate-500 font-mono-num">
-                    <span className="inline-flex items-center gap-1">
-                      <ThumbsUp className="w-3 h-3" /> {item.likes_count}
-                    </span>
-                    <span className="inline-flex items-center gap-1">
-                      <MessageSquare className="w-3 h-3" /> {item.comments_count}
-                    </span>
-                    <span className="inline-flex items-center gap-1">
-                      <Share2 className="w-3 h-3" /> {item.shares_count}
-                    </span>
-                  </div>
-                </article>
-              ))
+              activeFeed.map((item) => {
+                const href = safeExternalUrl(item.url);
+                const cleanTitle = cleanLongbridgeText(item.title);
+                const cleanDesc = cleanLongbridgeText(item.description);
+                const headline = cleanTitle || cleanDesc || `${intel?.symbol ?? symbol} 长桥动态`;
+                const bodyText = cleanTitle ? cleanDesc : "";
+
+                const inner = (
+                  <>
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="text-[13px] font-medium text-slate-100 group-hover:text-cyan-300 group-hover:underline underline-offset-2 leading-snug transition inline-flex items-start gap-1.5 min-w-0">
+                        <span className={cleanTitle ? "" : "line-clamp-2"}>{headline}</span>
+                        {href && (
+                          <ExternalLink className="w-3.5 h-3.5 shrink-0 mt-0.5 text-slate-400 group-hover:text-cyan-300 transition" />
+                        )}
+                      </div>
+                      <span className="text-[11px] text-slate-500 font-mono-num whitespace-nowrap shrink-0">
+                        {formatIsoShort(item.published_at)}
+                      </span>
+                    </div>
+                    {bodyText && (
+                      <p className="text-xs text-slate-400 leading-relaxed line-clamp-3">
+                        {bodyText}
+                      </p>
+                    )}
+                    <div className="flex items-center justify-between gap-4 pt-0.5 text-[11px] text-slate-500 font-mono-num">
+                      <div className="flex items-center gap-4">
+                        <span className="inline-flex items-center gap-1">
+                          <ThumbsUp className="w-3 h-3" /> {item.likes_count}
+                        </span>
+                        <span className="inline-flex items-center gap-1">
+                          <MessageSquare className="w-3 h-3" /> {item.comments_count}
+                        </span>
+                        <span className="inline-flex items-center gap-1">
+                          <Share2 className="w-3 h-3" /> {item.shares_count}
+                        </span>
+                      </div>
+                      {href && (
+                        <span className="font-sans text-[10px] text-cyan-400/0 group-hover:text-cyan-300/90 transition">
+                          在新标签打开原文 ↗
+                        </span>
+                      )}
+                    </div>
+                  </>
+                );
+
+                return href ? (
+                  <a
+                    key={`${item.kind}-${item.id}`}
+                    href={href}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    title={href}
+                    className="group block px-4 py-3.5 hover:bg-slate-800/45 transition space-y-1.5 cursor-pointer no-underline"
+                  >
+                    {inner}
+                  </a>
+                ) : (
+                  <article
+                    key={`${item.kind}-${item.id}`}
+                    className="px-4 py-3.5 space-y-1.5"
+                  >
+                    {inner}
+                  </article>
+                );
+              })
             )}
           </div>
         </section>
@@ -395,7 +429,7 @@ export function NewsAiView({
           <div className="flex items-center justify-between border-b border-slate-800/80 pb-3">
             <div className="flex items-center gap-2">
               <span className="inline-flex h-7 w-7 items-center justify-center rounded-lg bg-indigo-500/20 text-indigo-300 border border-indigo-500/35">
-                <BrainCircuit className="w-4 h-4" />
+                <Sparkles className="w-4 h-4" />
               </span>
               <div>
                 <h3 className="text-sm font-semibold text-slate-100">AI 量价 + 资讯深度研判</h3>
@@ -620,7 +654,7 @@ export function NewsAiView({
                   onClick={() =>
                     onOpenInWorkbench({
                       symbol: analysis.symbol,
-                      period: aiPeriod,
+                      period: (analysis.period as Period) || aiPeriod,
                       strategyType: analysis.recommended_strategy.type,
                     })
                   }
@@ -637,7 +671,12 @@ export function NewsAiView({
                 点击上方按钮，自动结合 {symbol} 的本地/实时 K 线量价特征与长桥资讯生成深度研判
               </p>
               <p className="text-[11px] text-slate-500">
-                也可在「回测工作台」中选择 <code className="text-indigo-300">AI 量价资讯融合 (ai_fusion)</code> 直接执行历史回测验证
+                也可在「回测工作台」中选择{" "}
+                <code className="inline-flex items-center gap-1 text-indigo-300">
+                  <Sparkles className="w-3 h-3 shrink-0" />
+                  AI 量价资讯融合 (ai_fusion)
+                </code>{" "}
+                直接执行历史回测验证
               </p>
             </div>
           )}

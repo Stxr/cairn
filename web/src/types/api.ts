@@ -377,7 +377,18 @@ export interface AiAnalysisResponse {
   sync_info?: SyncInfo;
 }
 
+export type CompareMetric =
+  | "sharpe_ratio"
+  | "total_return_pct"
+  | "alpha_pct"
+  | "calmar_ratio"
+  | "sortino_ratio"
+  | "win_rate_pct"
+  | "profit_factor"
+  | "max_drawdown_pct";
+
 export interface BacktestSummary {
+  rank?: number;
   symbol: string;
   market: Market;
   timezone: string;
@@ -472,9 +483,30 @@ export interface BacktestRunResponse {
 export interface BacktestBatchResponse {
   strategy_type: string;
   params: Record<string, number>;
+  metric?: CompareMetric | string;
+  best?: BacktestSummary | null;
   results: BacktestSummary[];
   missing_symbols: string[];
   synced_symbols?: string[];
+}
+
+export interface StrategyCompareRow extends BacktestSummary {
+  strategy_type: string;
+  display_name: string;
+  category?: StrategyCategory;
+  rank: number;
+}
+
+export interface BacktestCompareStrategiesResponse {
+  symbol: string;
+  market: Market;
+  period: Period;
+  metric: CompareMetric | string;
+  bars_count: number;
+  best: StrategyCompareRow | null;
+  results: StrategyCompareRow[];
+  skipped: { strategy_type: string; reason: string }[];
+  sync_info?: SyncInfo;
 }
 
 export interface GridCell {
@@ -544,6 +576,19 @@ export interface OrderLogRecord {
   status: string;
   message: string;
   created_at: string;
+}
+
+export interface WatchlistMutationResponse {
+  universe_path: string;
+  total_count: number;
+  by_market: Record<string, number>;
+  action: "add" | "remove";
+  symbol: string;
+  name: string;
+  market: Market;
+  added?: boolean;
+  already_exists?: boolean;
+  removed?: boolean;
 }
 
 export interface WatchlistItem {

@@ -9,22 +9,35 @@ import {
   Lock,
   Pause,
   Play,
+  Plus,
   Radio,
   RefreshCw,
+  Search,
   Send,
   ShieldCheck,
   Square,
   Terminal,
+  Trash2,
 } from "lucide-react";
+import { SymbolInput } from "../components/ui/SymbolInput";
 import { api, formatIsoShort, marketBadgeStyle } from "../lib/api";
 import type { MonitorSnapshot, Period, WorkbenchPreset } from "../types/api";
 
 interface LiveMonitorViewProps {
+  active?: boolean;
   symbolNames?: Record<string, string>;
   onInspectSignal: (preset: WorkbenchPreset) => void;
+  onResolveSymbolName?: (symbol: string, name: string) => void;
+  onDataChanged?: () => void;
 }
 
-export function LiveMonitorView({ symbolNames, onInspectSignal }: LiveMonitorViewProps) {
+export function LiveMonitorView({
+  active = true,
+  symbolNames,
+  onInspectSignal,
+  onResolveSymbolName,
+  onDataChanged,
+}: LiveMonitorViewProps) {
   const [snapshot, setSnapshot] = useState<MonitorSnapshot | null>(null);
   const [streaming, setStreaming] = useState(true);
   const [connected, setConnected] = useState(false);
@@ -33,6 +46,10 @@ export function LiveMonitorView({ symbolNames, onInspectSignal }: LiveMonitorVie
   const [sideFilter, setSideFilter] = useState<string>("ALL");
   const [actionBusy, setActionBusy] = useState<string | null>(null);
   const [actionMsg, setActionMsg] = useState<{ tone: "ok" | "err"; text: string } | null>(null);
+  const [newWatchSymbol, setNewWatchSymbol] = useState<string>("");
+  const [newWatchName, setNewWatchName] = useState<string>("");
+  const [watchFilter, setWatchFilter] = useState<string>("");
+  const [removingSymbol, setRemovingSymbol] = useState<string | null>(null);
 
   const fetchOnce = async () => {
     try {
@@ -111,12 +128,58 @@ export function LiveMonitorView({ symbolNames, onInspectSignal }: LiveMonitorVie
     }
   };
 
+  const handleAddWatchlist = async (explicitSymbol?: string, explicitName?: string) => {
+    const sym = (explicitSymbol ?? newWatchSymbol).trim().toUpperCase();
+    if (!sym) return;
+    setActionBusy("watch_add");
+    setActionMsg(null);
+    try {
+      const res = await api.addWatchlistSymbol({
+        symbol: sym,
+        name: (explicitName ?? newWatchName).trim(),
+      });
+      if (res.name) onResolveSymbolName?.(res.symbol, res.name);
+      setNewWatchSymbol("");
+      setNewWatchName("");
+      setActionMsg({
+        tone: "ok",
+        text: res.added
+          ? `已添加 ${res.symbol}${res.name ? ` ${res.name}` : ""} 至 ${res.market} 观察池（三端同步生效，共 ${res.total_count} 只）`
+          : `${res.symbol}${res.name ? ` ${res.name}` : ""} 已在 ${res.market} 观察池中`,
+      });
+      await fetchOnce();
+      onDataChanged?.();
+    } catch (err) {
+      setActionMsg({ tone: "err", text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setActionBusy(null);
+    }
+  };
+
+  const handleRemoveWatchlist = async (sym: string) => {
+    setRemovingSymbol(sym);
+    setActionMsg(null);
+    try {
+      const res = await api.removeWatchlistSymbol(sym);
+      setActionMsg({
+        tone: "ok",
+        text: `已从 ${res.market} 观察池移除 ${res.symbol}${res.name ? ` ${res.name}` : ""}（剩余 ${res.total_count} 只）`,
+      });
+      await fetchOnce();
+      onDataChanged?.();
+    } catch (err) {
+      setActionMsg({ tone: "err", text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setRemovingSymbol(null);
+    }
+  };
+
   useEffect(() => {
     void fetchOnce();
   }, []);
 
   useEffect(() => {
-    if (!streaming) {
+    if (!streaming || !active) {
       setConnected(false);
       return;
     }
@@ -138,7 +201,7 @@ export function LiveMonitorView({ symbolNames, onInspectSignal }: LiveMonitorVie
       es.close();
       setConnected(false);
     };
-  }, [streaming]);
+  }, [streaming, active]);
 
   const filteredSignals = useMemo(() => {
     if (!snapshot) return [];
@@ -320,10 +383,69 @@ export function LiveMonitorView({ symbolNames, onInspectSignal }: LiveMonitorVie
         )}
       </div>
 
+      {/* Watchlist Management Toolbar (Unified with CLI `cairn watchlist` & Feishu `/watch`) */}
+      <div className="rounded-xl border border-slate-800/80 bg-[#0d1424]/95 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-2.5 flex-1 min-w-[280px]">
+          <span className="text-xs font-semibold text-slate-200 shrink-0">管理三地观察池</span>
+          <SymbolInput
+            className="w-64"
+            inputClassName="py-1.5"
+            value={newWatchSymbol}
+            symbolName={newWatchName || symbolNames?.[newWatchSymbol.trim().toUpperCase()]}
+            onChange={(val) => {
+              setNewWatchSymbol(val);
+              setNewWatchName("");
+            }}
+            onSelectItem={(item) => {
+              setNewWatchSymbol(item.symbol);
+              setNewWatchName(item.name);
+              if (item.name) onResolveSymbolName?.(item.symbol, item.name);
+            }}
+            onCatalogSynced={onDataChanged}
+            placeholder="搜索代码或名称添加，如 工业富联 / NVDA / 腾讯"
+          />
+          <button
+            type="button"
+            disabled={actionBusy === "watch_add" || !newWatchSymbol.trim()}
+            onClick={() => void handleAddWatchlist()}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-cyan-500/20 border border-cyan-500/40 px-3 py-1.5 text-xs font-semibold text-cyan-200 hover:bg-cyan-500/30 disabled:opacity-45 transition cursor-pointer"
+          >
+            {actionBusy === "watch_add" ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            ) : (
+              <Plus className="w-3.5 h-3.5" />
+            )}
+            添加到观察池
+          </button>
+          <span className="text-[11px] text-slate-500 hidden xl:inline">
+            自动按代码后缀归类 HK / US / CN，与 CLI <code className="text-slate-400">cairn watchlist</code> 及飞书 <code className="text-slate-400">/watch</code> 共享
+          </span>
+        </div>
+
+        <div className="relative w-56">
+          <Search className="w-3.5 h-3.5 text-slate-500 pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2" />
+          <input
+            type="text"
+            value={watchFilter}
+            onChange={(e) => setWatchFilter(e.target.value)}
+            placeholder="筛选观察池标的或名称..."
+            className="w-full rounded-lg border border-slate-700/80 bg-slate-900/90 pl-8 pr-3 py-1.5 text-xs text-slate-100 placeholder:text-slate-500 focus:border-cyan-500 focus:outline-none"
+          />
+        </div>
+      </div>
+
       {/* Three-Market Watchlist Matrix */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
         {(["HK", "US", "CN"] as const).map((mkt) => {
-          const items = groupedWatchlist[mkt] ?? [];
+          const allItems = groupedWatchlist[mkt] ?? [];
+          const q = watchFilter.trim().toLowerCase();
+          const items = q
+            ? allItems.filter(
+                (w) =>
+                  w.symbol.toLowerCase().includes(q) ||
+                  (w.name || "").toLowerCase().includes(q)
+              )
+            : allItems;
           const mktTitle = mkt === "HK" ? "港股观察池 (HK)" : mkt === "US" ? "美股观察池 (US)" : "A 股观察池 (CN · 15m 延迟)";
           return (
             <div key={mkt} className="rounded-xl border border-slate-800/80 bg-[#0d1424] p-4 space-y-3">
@@ -334,55 +456,78 @@ export function LiveMonitorView({ symbolNames, onInspectSignal }: LiveMonitorVie
                   </span>
                   <h3 className="text-xs font-semibold text-slate-100">{mktTitle}</h3>
                 </div>
-                <span className="text-[11px] text-slate-500 font-mono-num">{items.length} 只</span>
+                <span className="text-[11px] text-slate-500 font-mono-num">
+                  {q ? `${items.length} / ${allItems.length} 只` : `${allItems.length} 只`}
+                </span>
               </div>
 
-              <div className="space-y-2">
+              <div className="space-y-2 max-h-[460px] overflow-y-auto pr-1">
                 {items.length === 0 ? (
-                  <p className="text-xs text-slate-500 py-3 text-center">未在 universe.yaml 中配置标的</p>
+                  <p className="text-xs text-slate-500 py-3 text-center">
+                    {q ? "无匹配标的" : "未在 universe.yaml 中配置标的"}
+                  </p>
                 ) : (
-                  items.map((w) => (
-                    <div
-                      key={w.symbol}
-                      className="rounded-lg border border-slate-800/80 bg-slate-900/55 px-3 py-2.5 flex items-center justify-between gap-2 hover:border-slate-700 transition"
-                    >
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-2">
-                          <span className="font-mono-num text-xs font-semibold text-slate-100">{w.symbol}</span>
-                          {w.name && <span className="text-[11px] text-slate-400 truncate">{w.name}</span>}
-                          {w.cn_hard_locked && (
-                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/10 text-amber-300 border border-amber-500/25">
-                              只读
-                            </span>
-                          )}
+                  items.map((w) => {
+                    const isDeleting = removingSymbol === w.symbol;
+                    return (
+                      <div
+                        key={w.symbol}
+                        className="group rounded-lg border border-slate-800/80 bg-slate-900/55 px-3 py-2.5 flex items-center justify-between gap-2 hover:border-slate-700 transition"
+                      >
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2">
+                            <span className="font-mono-num text-xs font-semibold text-slate-100">{w.symbol}</span>
+                            {w.name && <span className="text-[11px] text-slate-400 truncate">{w.name}</span>}
+                            {w.cn_hard_locked && (
+                              <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/10 text-amber-300 border border-amber-500/25 shrink-0">
+                                只读
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-[11px] text-slate-500 font-mono-num mt-0.5">
+                            {w.cached_period
+                              ? `${w.cached_period} · ${w.bar_count.toLocaleString()} bars · ${formatIsoShort(w.latest_bar_ts)}`
+                              : "尚未同步本地缓存"}
+                          </div>
                         </div>
-                        <div className="text-[11px] text-slate-500 font-mono-num mt-0.5">
-                          {w.cached_period
-                            ? `${w.cached_period} · ${w.bar_count.toLocaleString()} bars · ${formatIsoShort(w.latest_bar_ts)}`
-                            : "尚未同步本地缓存"}
-                        </div>
-                      </div>
-                      <div className="text-right shrink-0">
-                        <div className="font-mono-num text-sm font-semibold text-slate-100">
-                          {w.latest_close !== null ? w.latest_close.toFixed(3) : "—"}
-                        </div>
-                        {w.cached_period && (
+                        <div className="flex items-center gap-2 shrink-0">
+                          <div className="text-right">
+                            <div className="font-mono-num text-sm font-semibold text-slate-100">
+                              {w.latest_close !== null ? w.latest_close.toFixed(3) : "—"}
+                            </div>
+                            {w.cached_period && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  onInspectSignal({
+                                    symbol: w.symbol,
+                                    period: w.cached_period as Period,
+                                  })
+                                }
+                                className="text-[11px] text-cyan-400 hover:text-cyan-300 inline-flex items-center gap-0.5 cursor-pointer"
+                              >
+                                看图 <ArrowUpRight className="w-3 h-3" />
+                              </button>
+                            )}
+                          </div>
                           <button
                             type="button"
-                            onClick={() =>
-                              onInspectSignal({
-                                symbol: w.symbol,
-                                period: w.cached_period as Period,
-                              })
-                            }
-                            className="text-[11px] text-cyan-400 hover:text-cyan-300 inline-flex items-center gap-0.5 cursor-pointer"
+                            disabled={isDeleting}
+                            onClick={() => void handleRemoveWatchlist(w.symbol)}
+                            title={`从观察池移除 ${w.symbol}`}
+                            aria-label={`移除 ${w.symbol}`}
+                            className="p-1.5 rounded-md text-slate-500 hover:text-rose-300 hover:bg-rose-500/15 opacity-70 group-hover:opacity-100 disabled:opacity-40 transition cursor-pointer"
                           >
-                            看图 <ArrowUpRight className="w-3 h-3" />
+                            {isDeleting ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin text-rose-400" />
+                            ) : (
+                              <Trash2 className="w-3.5 h-3.5" />
+                            )}
                           </button>
-                        )}
+                        </div>
                       </div>
-                    </div>
-                  ))
+                    );
+                  })
                 )}
               </div>
             </div>

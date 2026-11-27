@@ -434,3 +434,211 @@ def test_symbol_catalog_normalization_and_search_api(tmp_path: Path) -> None:
     assert r_us.status_code == 200
     assert r_us.json()["items"][0]["symbol"] == "AMD.US"
     assert r_us.json()["items"][0]["name"] == "超威半导体"
+
+
+def test_web_api_compare_strategies_and_ranked_batch_symbols(tmp_path: Path) -> None:
+    settings = CairnSettings(
+        CAIRN_HOME=tmp_path,
+        CAIRN_DATA_DIR=tmp_path / "data",
+        CAIRN_REPORTS_DIR=tmp_path / "reports",
+        GEMINI_API_KEY="",
+    )
+    settings.ensure_dirs()
+    state_db = StateDatabase(settings.cairn_data_dir / "cairn_state.sqlite")
+    store = MarketDataStore(settings.cairn_data_dir, state_db)
+    store.save_bars(_make_oscillating_bars("AAPL.US", count=180))
+    store.save_bars(_make_oscillating_bars("700.HK", count=180))
+
+    app = create_app(
+        settings=settings,
+        state_db=state_db,
+        store=store,
+        universe_path=Path("config/universe.yaml"),
+        strategies_path=Path("config/strategies.yaml"),
+        dist_dir=tmp_path / "nonexistent_dist",
+    )
+    client = TestClient(app)
+
+    # 1. Compare all deterministic strategies for a single symbol
+    r_all = client.post(
+        "/api/backtest/compare-strategies",
+        json={
+            "symbol": "AAPL.US",
+            "period": "1m",
+            "metric": "total_return_pct",
+            "auto_sync": False,
+        },
+    )
+    assert r_all.status_code == 200, r_all.text
+    d_all = r_all.json()
+    assert d_all["symbol"] == "AAPL.US"
+    assert d_all["metric"] == "total_return_pct"
+    assert len(d_all["results"]) >= 6
+    assert d_all["best"] == d_all["results"][0]
+    assert d_all["results"][0]["rank"] == 1
+    returns = [r["total_return_pct"] for r in d_all["results"]]
+    assert returns == sorted(returns, reverse=True)
+
+    # 2. Compare a user-selected subset of strategies, sorted by min max_drawdown_pct ascending,
+    #    and verify unconfigured ai_fusion is gracefully skipped rather than failing the request
+    r_sub = client.post(
+        "/api/backtest/compare-strategies",
+        json={
+            "symbol": "AAPL.US",
+            "period": "1m",
+            "strategy_types": ["ema_cross", "vpa_breakout", "rsi_reversion", "ai_fusion"],
+            "params_by_strategy": {"ema_cross": {"fast_period": 5, "slow_period": 15}},
+            "metric": "max_drawdown_pct",
+            "auto_sync": False,
+        },
+    )
+    assert r_sub.status_code == 200, r_sub.text
+    d_sub = r_sub.json()
+    assert {r["strategy_type"] for r in d_sub["results"]} == {"ema_cross", "vpa_breakout", "rsi_reversion"}
+    drawdowns = [r["max_drawdown_pct"] for r in d_sub["results"]]
+    assert drawdowns == sorted(drawdowns)
+    ema_row = next(r for r in d_sub["results"] if r["strategy_type"] == "ema_cross")
+    assert ema_row["params"]["fast_period"] == 5
+    assert ema_row["params"]["slow_period"] == 15
+    assert any(s["strategy_type"] == "ai_fusion" for s in d_sub["skipped"])
+
+    # 3. Compare selected symbols for a single strategy with deduplication & metric ranking
+    r_batch = client.post(
+        "/api/backtest/batch",
+        json={
+            "symbols": ["AAPL.US", "700.HK", "AAPL.US"],
+            "period": "1m",
+            "strategy_type": "ema_cross",
+            "params": {"fast_period": 5, "slow_period": 15},
+            "metric": "total_return_pct",
+            "auto_sync": False,
+        },
+    )
+    assert r_batch.status_code == 200, r_batch.text
+    d_batch = r_batch.json()
+    assert d_batch["metric"] == "total_return_pct"
+    assert len(d_batch["results"]) == 2
+    assert d_batch["best"] == d_batch["results"][0]
+    assert d_batch["results"][0]["rank"] == 1
+    b_returns = [r["total_return_pct"] for r in d_batch["results"]]
+    assert b_returns == sorted(b_returns, reverse=True)
+
+
+async def test_three_adapter_watchlist_web_cli_feishu(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify Web API, CLI (`cairn watchlist`), and Feishu (`/watch`) share one `WatchlistService` & `universe.yaml`."""
+    from typer.testing import CliRunner
+
+    from cairn.cli.main import app as cli_app
+    from cairn.notify.lark_bot import LarkCommandRouter
+    from cairn.service.watchlist_service import WatchlistService
+
+    monkeypatch.setenv("CAIRN_HOME", str(tmp_path))
+    settings = CairnSettings(
+        CAIRN_HOME=tmp_path,
+        CAIRN_DATA_DIR=tmp_path / "data",
+        CAIRN_REPORTS_DIR=tmp_path / "reports",
+    )
+    settings.ensure_dirs()
+    uni_path = settings.universe_file
+    state_db = StateDatabase(settings.cairn_data_dir / "cairn_state.sqlite")
+    store = MarketDataStore(settings.cairn_data_dir, state_db)
+    state_db.upsert_catalog_entries(
+        [
+            {
+                "symbol": "NVDA.US",
+                "code": "NVDA",
+                "market": "US",
+                "name_zh": "英伟达",
+                "name_en": "NVIDIA Corporation",
+                "pinyin": "YWD",
+                "asset_type": "STOCK",
+                "source": "test",
+            },
+            {
+                "symbol": "601138.SH",
+                "code": "601138",
+                "market": "CN",
+                "name_zh": "工业富联",
+                "name_en": "Foxconn Industrial Internet",
+                "pinyin": "GYFL",
+                "asset_type": "STOCK",
+                "source": "test",
+            },
+        ]
+    )
+
+    app = create_app(
+        settings=settings,
+        state_db=state_db,
+        store=store,
+        universe_path=uni_path,
+        strategies_path=settings.strategies_file,
+        dist_dir=tmp_path / "nonexistent_dist",
+    )
+    client = TestClient(app)
+
+    # 1. Web API add (auto-resolves name from catalog & enforces CN read-only) + delete dot-prefixed index
+    r_add_us = client.post("/api/watchlist", json={"symbol": "nvda.us"})
+    assert r_add_us.status_code == 200, r_add_us.text
+    d_us = r_add_us.json()
+    assert d_us["added"] is True
+    assert d_us["symbol"] == "NVDA.US"
+    assert d_us["name"] == "英伟达"
+    assert d_us["market"] == "US"
+
+    r_add_cn = client.post("/api/watchlist", json={"symbol": "601138.sh"})
+    assert r_add_cn.status_code == 200, r_add_cn.text
+    r_list_cn = client.get("/api/watchlist", params={"market": "CN"})
+    assert r_list_cn.status_code == 200
+    cn_item = next(x for x in r_list_cn.json()["items"] if x["symbol"] == "601138.SH")
+    assert cn_item["name"] == "工业富联"
+    assert cn_item["tradeable"] is False
+    assert cn_item["cn_hard_locked"] is True
+
+    # Dot-prefixed symbol round-trip
+    assert client.post("/api/watchlist", json={"symbol": ".NDX.US", "name": "纳指100"}).status_code == 200
+    r_del_dot = client.delete("/api/watchlist/.NDX.US")
+    assert r_del_dot.status_code == 200
+    assert r_del_dot.json()["removed"] is True
+    assert client.delete("/api/watchlist/.NDX.US").status_code == 404
+
+    # 2. CLI `cairn watchlist` reads & mutates the exact same universe.yaml
+    runner = CliRunner()
+    res_list = runner.invoke(cli_app, ["watchlist", "list", "--market", "US"])
+    assert res_list.exit_code == 0, res_list.output
+    assert "NVDA.US" in res_list.output
+
+    res_add = runner.invoke(cli_app, ["watchlist", "add", "9988.HK", "--name", "阿里巴巴"])
+    assert res_add.exit_code == 0, res_add.output
+    assert "9988.HK" in res_add.output
+
+    res_rm = runner.invoke(cli_app, ["watchlist", "rm", "601138.SH"])
+    assert res_rm.exit_code == 0, res_rm.output
+    assert "601138.SH" in res_rm.output
+
+    # 3. Feishu `/watch` commands read & mutate the exact same universe.yaml
+    wl_svc = WatchlistService(universe_path=uni_path, state_db=state_db)
+    router = LarkCommandRouter(
+        state_db=state_db,
+        store=store,
+        quota_budget=380,
+        watchlist_provider=wl_svc.list_watchlist,
+        watchlist_adder=wl_svc.add_symbol,
+        watchlist_remover=wl_svc.remove_symbol,
+    )
+    c_list = await router.handle_text_command("/watch", sender_open_id="ou_owner")
+    assert c_list is not None and c_list["schema"] == "2.0"
+    assert "9988.HK" in str(c_list)
+
+    c_add = await router.handle_text_command("/watch add AMD.US 超威半导体", sender_open_id="ou_owner")
+    assert c_add is not None and "AMD.US" in str(c_add)
+
+    c_rm = await router.handle_text_command("/watch rm NVDA.US", sender_open_id="ou_owner")
+    assert c_rm is not None and "已从 US 观察池移除" in str(c_rm)
+
+    # Confirm final state visible from Web API
+    final_syms = {x["symbol"] for x in client.get("/api/watchlist").json()["items"]}
+    assert "9988.HK" in final_syms
+    assert "AMD.US" in final_syms
+    assert "NVDA.US" not in final_syms
+    assert "601138.SH" not in final_syms

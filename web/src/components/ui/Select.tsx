@@ -1,4 +1,4 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { type ReactNode, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Check, ChevronDown } from "lucide-react";
 
@@ -6,6 +6,7 @@ export interface SelectOption<T extends string = string> {
   value: T;
   label: string;
   hint?: string;
+  icon?: ReactNode;
 }
 
 interface SelectProps<T extends string = string> {
@@ -178,8 +179,11 @@ export function Select<T extends string = string>({
             : "border-slate-700/80 hover:border-slate-600/90 hover:bg-slate-900"
         } ${buttonClassName}`}
       >
-        <span className="truncate text-left">
-          {selectedOption ? selectedOption.label : <span className="text-slate-500">{placeholder}</span>}
+        <span className="inline-flex items-center gap-1.5 min-w-0 text-left">
+          {selectedOption?.icon}
+          <span className="truncate">
+            {selectedOption ? selectedOption.label : <span className="text-slate-500">{placeholder}</span>}
+          </span>
         </span>
         <ChevronDown
           className={`w-3.5 h-3.5 shrink-0 transition-transform duration-150 ${
@@ -235,6 +239,7 @@ export function Select<T extends string = string>({
                     <span className="w-3.5 shrink-0 flex items-center justify-center">
                       {isSelected && <Check className="w-3.5 h-3.5 text-cyan-400" />}
                     </span>
+                    {opt.icon}
                     <span className="truncate">{opt.label}</span>
                   </span>
                   {opt.hint && (

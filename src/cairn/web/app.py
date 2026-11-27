@@ -38,11 +38,13 @@ from cairn.service.ai_service import AiService
 from cairn.service.auth_service import AuthService
 from cairn.service.news_service import NewsService
 from cairn.service.runtime_manager import RuntimeManager
+from cairn.service.watchlist_service import WatchlistService
 from cairn.strategy import STRATEGY_REGISTRY, create_strategy, list_strategy_metadata
 from cairn.web.schemas import (
     AiAnalyzeRequest,
     AiConfigUpdateRequest,
     BacktestBatchRequest,
+    BacktestCompareStrategiesRequest,
     BacktestRunRequest,
     CatalogSyncRequest,
     ConnectionPrefsRequest,
@@ -53,7 +55,39 @@ from cairn.web.schemas import (
     QuotaSeedRequest,
     SyncRequest,
     TokenConfigRequest,
+    WatchlistAddRequest,
 )
+
+
+COMPARE_METRICS: tuple[str, ...] = (
+    "sharpe_ratio",
+    "total_return_pct",
+    "alpha_pct",
+    "calmar_ratio",
+    "sortino_ratio",
+    "win_rate_pct",
+    "profit_factor",
+    "max_drawdown_pct",
+)
+
+
+def _rank_backtest_summaries(summaries: list[dict[str, Any]], metric: str) -> str:
+    """Sort serialized backtest summary dicts in-place by metric (ascending for drawdown, descending otherwise)."""
+    eff_metric = metric.strip().lower() if metric else "sharpe_ratio"
+    if eff_metric not in COMPARE_METRICS:
+        eff_metric = "sharpe_ratio"
+    reverse = eff_metric != "max_drawdown_pct"
+    summaries.sort(
+        key=lambda row: (
+            float(row.get(eff_metric, 0.0) or 0.0),
+            float(row.get("sharpe_ratio", 0.0) or 0.0),
+            float(row.get("total_return_pct", 0.0) or 0.0),
+        ),
+        reverse=reverse,
+    )
+    for idx, row in enumerate(summaries, start=1):
+        row["rank"] = idx
+    return eff_metric
 
 
 def _default_dist_dir() -> Path:
@@ -298,6 +332,7 @@ def create_app(
     news_svc = news_service or NewsService(auth_service=auth_svc)
     news_svc_holder["instance"] = news_svc
     ai_svc = ai_service or AiService.from_auth_service(auth_svc)
+    watchlist_svc = WatchlistService(universe_path=eff_universe_path, state_db=db)
 
     runtime_mgr = runtime_manager or RuntimeManager(
         auth_service=auth_svc,
@@ -306,9 +341,12 @@ def create_app(
         universe_path=eff_universe_path,
         strategies_path=eff_strategies_path,
         ai_service=ai_svc,
+        watchlist_service=watchlist_svc,
     )
     if runtime_manager is not None and ai_service is not None:
         runtime_mgr.ai_service = ai_svc
+    if runtime_manager is not None:
+        runtime_mgr.watchlist_service = watchlist_svc
 
     async def _get_syncer() -> HistorySyncer:
         if cached_syncer["instance"] is not None:
@@ -1326,10 +1364,12 @@ def create_app(
         synced_symbols: list[str] = []
         first_domain_err: CairnDomainError | None = None
 
+        seen_syms: set[str] = set()
         for raw_sym in req.symbols:
             sym = raw_sym.strip().upper()
-            if not sym:
+            if not sym or sym in seen_syms:
                 continue
+            seen_syms.add(sym)
             try:
                 Market.from_symbol(sym)
             except ValueError:
@@ -1373,14 +1413,152 @@ def create_app(
         if not summaries and first_domain_err is not None:
             raise first_domain_err
 
-        summaries.sort(key=lambda x: x["sharpe_ratio"], reverse=True)
+        eff_metric = _rank_backtest_summaries(summaries, req.metric)
         return {
             "strategy_type": req.strategy_type,
             "params": merged_params,
+            "metric": eff_metric,
+            "best": summaries[0] if summaries else None,
             "results": summaries,
             "missing_symbols": missing,
             "synced_symbols": synced_symbols,
         }
+
+    @app.post("/api/backtest/compare-strategies")
+    async def run_backtest_compare_strategies(
+        req: BacktestCompareStrategiesRequest,
+    ) -> dict[str, Any]:
+        sym = req.symbol.strip().upper()
+        try:
+            market = Market.from_symbol(sym)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        if req.strategy_types:
+            raw_types = [s.strip().lower() for s in req.strategy_types if s and s.strip()]
+            target_types = list(dict.fromkeys(raw_types))
+        else:
+            target_types = [
+                key for key, cls in STRATEGY_REGISTRY.items() if cls.SUPPORTS_GRID
+            ]
+
+        if not target_types:
+            raise HTTPException(status_code=400, detail="请至少选择一个策略进行横向对比。")
+
+        bars, sync_info = await _load_or_auto_sync_bars(
+            symbol=sym,
+            period=req.period,
+            session=req.session,
+            adjust=req.adjust,
+            start=req.start,
+            end=req.end,
+            days=req.days,
+            auto_sync=req.auto_sync,
+        )
+
+        # Prepare optional AI evaluator only if ai_fusion is explicitly requested
+        ai_initial_state: dict[str, Any] | None = None
+        ai_skip_reason: str | None = None
+        if "ai_fusion" in target_types:
+            ai_status = ai_svc.get_status()
+            if not ai_status["configured"]:
+                ai_skip_reason = ai_svc.provider.missing_config_hint()
+            else:
+                eff_model = (req.ai_model or "").strip() or ai_status["model"]
+                eff_thinking = (req.ai_thinking_level or "").strip() or ai_status.get("thinking_level", "medium")
+                news_items: list[dict[str, Any]] = []
+                try:
+                    news_items = await news_svc.get_news(sym, limit=30)
+                except Exception:
+                    news_items = []
+
+                class _CompareAiEvaluator:
+                    def evaluate_bar(self, **kwargs: Any):
+                        return ai_svc.evaluate_bar(
+                            model=eff_model,
+                            thinking_level=eff_thinking,
+                            **kwargs,
+                        )
+
+                ai_initial_state = {
+                    "ai_evaluator": _CompareAiEvaluator(),
+                    "news_items": news_items,
+                    "ai_stats": {
+                        "calls": 0,
+                        "cache_hits": 0,
+                        "buy_votes": 0,
+                        "sell_votes": 0,
+                        "hold_votes": 0,
+                        "errors": 0,
+                        "provider": ai_status["provider"],
+                        "provider_label": ai_status["provider_label"],
+                        "model": eff_model,
+                        "thinking_level": eff_thinking,
+                        "news_loaded": len(news_items),
+                    },
+                }
+
+        def _run_all() -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
+            st = db.get_static(sym)
+            lot_size = st.lot_size if st else None
+            rows: list[dict[str, Any]] = []
+            skipped: list[dict[str, str]] = []
+
+            for strat_key in target_types:
+                strat_cls = STRATEGY_REGISTRY.get(strat_key)
+                if strat_cls is None:
+                    skipped.append({"strategy_type": strat_key, "reason": f"未知策略类型 '{strat_key}'"})
+                    continue
+                if strat_key == "ai_fusion" and ai_skip_reason is not None:
+                    skipped.append({"strategy_type": strat_key, "reason": ai_skip_reason})
+                    continue
+
+                overrides = req.params_by_strategy.get(strat_key) or {}
+                merged_params = {**strat_cls.default_params(), **overrides}
+                if not strat_cls.validate_params(merged_params):
+                    skipped.append({"strategy_type": strat_key, "reason": f"策略参数不合法: {merged_params}"})
+                    continue
+
+                strategy = create_strategy(strat_key, name=strat_key, params=merged_params)
+                engine = BacktestEngine(
+                    initial_capital=req.capital,
+                    slippage_bps=req.slippage_bps,
+                    lot_size=lot_size,
+                )
+                res = engine.run(
+                    sym,
+                    req.period,
+                    bars,
+                    strategy,
+                    record_indicators=False,
+                    initial_state=ai_initial_state if strat_key == "ai_fusion" else None,
+                )
+                summary_row = _serialize_backtest_result(res, params=merged_params, include_series=False)
+                summary_row["strategy_type"] = strat_key
+                summary_row["display_name"] = strat_cls.DISPLAY_NAME or strat_key
+                summary_row["category"] = strat_cls.CATEGORY
+                rows.append(summary_row)
+            return rows, skipped
+
+        rows, skipped = await asyncio.to_thread(_run_all)
+        if not rows:
+            detail = skipped[0]["reason"] if skipped else "无可执行策略。"
+            raise HTTPException(status_code=400, detail=detail)
+
+        eff_metric = _rank_backtest_summaries(rows, req.metric)
+        payload: dict[str, Any] = {
+            "symbol": sym,
+            "market": market.value,
+            "period": req.period.value,
+            "metric": eff_metric,
+            "bars_count": len(bars),
+            "best": rows[0] if rows else None,
+            "results": rows,
+            "skipped": skipped,
+        }
+        if sync_info is not None:
+            payload["sync_info"] = sync_info
+        return payload
 
     @app.post("/api/backtest/grid")
     async def run_grid(req: GridSearchRequest) -> dict[str, Any]:
@@ -1452,6 +1630,40 @@ def create_app(
         order_limit: int = Query(default=100, ge=1, le=500),
     ) -> dict[str, Any]:
         return await asyncio.to_thread(_build_monitor_snapshot, signal_limit, order_limit)
+
+    @app.get("/api/watchlist")
+    async def get_watchlist(
+        market: str | None = Query(default=None, description="可选按市场过滤: HK | US | CN"),
+    ) -> dict[str, Any]:
+        mkt_enum: Market | None = None
+        if market and market.strip():
+            try:
+                mkt_enum = Market(market.strip().upper())
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=f"无效市场参数 '{market}'") from exc
+        return await asyncio.to_thread(watchlist_svc.list_watchlist, market=mkt_enum)
+
+    @app.post("/api/watchlist")
+    async def add_watchlist_symbol(req: WatchlistAddRequest) -> dict[str, Any]:
+        try:
+            return await asyncio.to_thread(
+                watchlist_svc.add_symbol,
+                req.symbol,
+                name=req.name,
+                session=req.session,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.delete("/api/watchlist/{symbol}")
+    async def delete_watchlist_symbol(symbol: str) -> dict[str, Any]:
+        try:
+            res = await asyncio.to_thread(watchlist_svc.remove_symbol, symbol)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if not res.get("removed"):
+            raise HTTPException(status_code=404, detail=f"观察池中未找到标的 '{symbol.upper()}'")
+        return res
 
     @app.post("/api/monitor/start")
     async def monitor_start(req: MonitorStartRequest) -> dict[str, Any]:
