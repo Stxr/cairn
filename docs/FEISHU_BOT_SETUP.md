@@ -13,7 +13,19 @@
 
 1. 打开 [飞书开放平台](https://open.feishu.cn/app) → 创建「企业自建应用」（如命名 `Cairn 叠石量化`）。
 2. 在「应用能力」中开启 **机器人**。
-3. 在「权限管理」中申请并开通以下权限：
+3. 在「权限管理」中点击 **「批量导入/导出权限」**，直接粘贴以下 JSON 一键勾选全部必需权限：
+   ```json
+   {
+     "scopes": {
+       "tenant": [
+         "im:message:send_as_bot",
+         "im:message.p2p_msg:readonly",
+         "im:message.group_at_msg:readonly"
+       ],
+       "user": []
+     }
+   }
+   ```
    - `im:message:send_as_bot`（必须：以机器人身份发送消息与信号卡片）
    - `im:message.p2p_msg:readonly`（必须：接收你与机器人的单聊指令）
    - `im:message.group_at_msg:readonly`（可选：在群聊中 `@机器人` 触发指令）
