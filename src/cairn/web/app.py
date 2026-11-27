@@ -246,6 +246,8 @@ def create_app(
     auth_service: AuthService | None = None,
     runtime_manager: RuntimeManager | None = None,
     syncer_factory: Callable[[], Awaitable[HistorySyncer]] | None = None,
+    auto_start_monitor: bool = False,
+    auto_monitor_mode: ExecutionMode = ExecutionMode.SIGNAL_ONLY,
 ) -> FastAPI:
     """Create and wire the Cairn FastAPI web application."""
     cfg = settings or load_settings()
@@ -422,6 +424,19 @@ def create_app(
 
     @asynccontextmanager
     async def _lifespan(_app: FastAPI):
+        if auto_start_monitor:
+            try:
+                await runtime_mgr.start_monitor(
+                    mode=auto_monitor_mode,
+                    start_feishu_ws=cfg.cairn_feishu_ws_enabled,
+                    source="daemon",
+                    allow_interactive_oauth=False,
+                )
+            except Exception as exc:
+                runtime_mgr._emit_status_event(
+                    "warning",
+                    f"后台自动启动实时监控已跳过（Web 工作台正常可用，可在页面完成授权后启动）: {exc}",
+                )
         try:
             yield
         finally:

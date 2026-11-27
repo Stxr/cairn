@@ -3,12 +3,22 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 from pathlib import Path
 
 import pytest
 
-from cairn.live.daemon import DaemonError, DaemonManager, DaemonTarget, format_uptime
+from cairn.live.daemon import (
+    DaemonError,
+    DaemonManager,
+    DaemonTarget,
+    format_uptime,
+    format_web_url,
+    read_web_runtime,
+    remove_web_runtime,
+    write_web_runtime,
+)
 
 _SLEEP_SCRIPT = (
     "import signal, sys, time; "
@@ -161,9 +171,37 @@ def test_daemon_log_rotation_and_build_command_and_uptime(tmp_path: Path) -> Non
     assert cmd_bot[-2:] == ["cairn.cli.main", "bot"]
     cmd_mon = DaemonManager.build_command(target=DaemonTarget.MONITOR, mode="signal_only")
     assert "monitor" in cmd_mon and "--mode" in cmd_mon and "signal_only" in cmd_mon
+    cmd_web = DaemonManager.build_command(target=DaemonTarget.WEB, host="127.0.0.1", port=9001)
+    assert "web" in cmd_web and "--no-open" in cmd_web and "9001" in cmd_web and "--auto-monitor" not in cmd_web
+    cmd_all = DaemonManager.build_command(target=DaemonTarget.ALL, mode="signal_only", host="0.0.0.0", port=8787)
+    assert "web" in cmd_all and "--auto-monitor" in cmd_all and "8787" in cmd_all
+
+    assert format_web_url("127.0.0.1", 8787) == "http://127.0.0.1:8787"
+    assert format_web_url("0.0.0.0", 9000) == "http://127.0.0.1:9000"
 
     assert format_uptime(None) == "-"
     assert format_uptime(45) == "45s"
     assert format_uptime(125) == "2m 5s"
     assert format_uptime(3665) == "1h 1m 5s"
     assert format_uptime(90061) == "1d 1h 1m"
+
+
+def test_web_runtime_metadata_and_stale_cleanup(tmp_path: Path) -> None:
+    data_dir = tmp_path / "data"
+    # Live PID (current test process)
+    write_web_runtime(data_dir, pid=os.getpid(), host="127.0.0.1", port=8787)
+    info = read_web_runtime(data_dir)
+    assert info is not None
+    assert info["url"] == "http://127.0.0.1:8787"
+    assert info["api_docs_url"] == "http://127.0.0.1:8787/api/docs"
+
+    # Guarded removal with mismatched PID keeps file
+    remove_web_runtime(data_dir, pid=os.getpid() + 1)
+    assert read_web_runtime(data_dir) is not None
+    remove_web_runtime(data_dir, pid=os.getpid())
+    assert read_web_runtime(data_dir) is None
+
+    # Stale dead PID auto-cleaned
+    write_web_runtime(data_dir, pid=999999, host="127.0.0.1", port=8787)
+    assert read_web_runtime(data_dir, clean_stale=True) is None
+    assert not (data_dir / ".web.json").exists()

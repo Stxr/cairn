@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import shutil
 import signal
 import subprocess
@@ -37,7 +38,18 @@ from cairn.core.models import (
 from cairn.data.quota import QuotaBudgetExceededError, StateDatabase
 from cairn.data.storage import MarketDataStore
 from cairn.data.syncer import HistorySyncer
-from cairn.live.daemon import DaemonError, DaemonManager, DaemonTarget, format_uptime
+from cairn.live.daemon import (
+    DaemonError,
+    DaemonManager,
+    DaemonTarget,
+    format_uptime,
+    format_web_url,
+    is_port_in_use,
+    probe_local_cairn_web,
+    read_web_runtime,
+    remove_web_runtime,
+    write_web_runtime,
+)
 from cairn.service.auth_service import AuthService
 from cairn.service.runtime_manager import RuntimeManager
 from cairn.strategy import STRATEGY_REGISTRY, create_strategy
@@ -179,11 +191,13 @@ def upgrade_cmd(
                 prev_state.argv,
                 target=prev_state.target,
                 mode=prev_state.mode,
+                web_url=prev_state.web_url,
                 startup_wait=1.5,
             )
             console.print(
                 f"[bold green]✓ 已自动重启后台 daemon[/bold green] "
                 f"(PID=[bold cyan]{new_state.pid}[/bold cyan], target={new_state.target})"
+                + (f" · Web: [cyan]{new_state.web_url}[/cyan]" if new_state.web_url else "")
             )
         except DaemonError as exc:
             console.print(f"[bold red]✗ 全局命令已更新，但重启 daemon 失败：{exc}[/bold red]")
@@ -565,6 +579,8 @@ def web_cmd(
     host: str = typer.Option("127.0.0.1", help="监听地址（默认仅本机 127.0.0.1）"),
     port: int = typer.Option(8787, help="监听端口"),
     open_browser: bool = typer.Option(True, "--open/--no-open", help="启动后自动打开浏览器"),
+    auto_monitor: bool = typer.Option(False, "--auto-monitor/--no-auto-monitor", help="启动时自动开启实时监控与飞书 WS 机器人"),
+    mode: ExecutionMode = typer.Option(ExecutionMode.SIGNAL_ONLY, help="auto-monitor 执行模式: signal_only | paper | live"),
     universe_file: Optional[Path] = typer.Option(None, help="观察池配置文件（默认 ~/.cairn/config/universe.yaml）"),
     strategies_file: Optional[Path] = typer.Option(None, help="策略配置文件（默认 ~/.cairn/config/strategies.yaml）"),
 ) -> None:
@@ -589,15 +605,22 @@ def web_cmd(
         env_path=auth_svc.env_path,
         auth_service=auth_svc,
         runtime_manager=rt_mgr,
+        auto_start_monitor=auto_monitor,
+        auto_monitor_mode=mode,
     )
-    url = f"http://{host}:{port}"
+    url = format_web_url(host, port)
     console.print(f"[bold cyan]Cairn Web 工作台已启动：[/bold cyan]{url}")
     console.print(f"[dim]主目录: {settings.cairn_home} · API 文档: {url}/api/docs · 按 Ctrl+C 停止[/dim]")
 
     if open_browser:
         threading.Timer(0.8, lambda: webbrowser.open(url)).start()
 
-    uvicorn.run(web_app, host=host, port=port, log_level="warning")
+    my_pid = os.getpid()
+    write_web_runtime(settings.cairn_data_dir, pid=my_pid, host=host, port=port)
+    try:
+        uvicorn.run(web_app, host=host, port=port, log_level="warning")
+    finally:
+        remove_web_runtime(settings.cairn_data_dir, pid=my_pid)
 
 
 def _build_daemon_manager(settings: CairnSettings | None = None) -> tuple[CairnSettings, DaemonManager]:
@@ -611,44 +634,89 @@ def _build_daemon_manager(settings: CairnSettings | None = None) -> tuple[CairnS
     return s, mgr
 
 
+def _daemon_web_url(target: DaemonTarget, host: str, port: int) -> str:
+    return format_web_url(host, port) if target in (DaemonTarget.ALL, DaemonTarget.WEB) else ""
+
+
+def _ensure_web_port_free(host: str, port: int) -> None:
+    if not is_port_in_use(host, port):
+        return
+    existing = probe_local_cairn_web(host, port)
+    hint = (
+        f"检测到本机已有 Cairn Web 服务正在监听 {existing['url']}。"
+        if existing is not None
+        else f"本地端口 {host}:{port} 已被其他进程占用。"
+    )
+    console.print(
+        f"[bold red]✗ 启动失败：{hint}[/bold red]\n"
+        f"  可选方案：\n"
+        f"  1) 换端口启动：`cairn daemon start --port {port + 1}`\n"
+        f"  2) 以无头监控模式启动（复用现有 Web）：`cairn daemon start --target monitor`\n"
+        f"  3) 或先停掉占用 {port} 端口的旧进程（可用 `lsof -iTCP:{port} -sTCP:LISTEN` 查看）后再启动。"
+    )
+    raise typer.Exit(code=1)
+
+
+def _format_external_web_row(live_web: dict) -> str:
+    pid = int(live_web.get("pid", 0))
+    suffix = f"(独立进程 PID={pid})" if pid > 0 else "(本机已有 cairn-web 实例)"
+    return f"[bold cyan]{live_web['url']}[/bold cyan]  [dim]{suffix}[/dim]"
+
+
 @daemon_app.command("start")
 def daemon_start(
     target: DaemonTarget = typer.Option(
-        DaemonTarget.MONITOR,
-        help="后台运行目标: monitor（实时行情+飞书WS，默认）| bot（仅飞书WS机器人）",
+        DaemonTarget.ALL,
+        help="后台运行目标: all（Web工作台+实时监控+飞书WS，默认）| web（仅Web工作台）| monitor（无头监控+飞书WS）| bot（仅飞书WS）",
     ),
     mode: ExecutionMode = typer.Option(
         ExecutionMode.SIGNAL_ONLY,
-        help="monitor 执行模式: signal_only | paper | live",
+        help="实时监控执行模式: signal_only | paper | live（all / monitor 生效）",
     ),
+    host: str = typer.Option("127.0.0.1", help="Web 服务监听地址（all / web 生效）"),
+    port: int = typer.Option(8787, help="Web 服务监听端口（all / web 生效）"),
     universe_file: Optional[Path] = typer.Option(None, help="观察池配置（默认 ~/.cairn/config/universe.yaml）"),
     strategies_file: Optional[Path] = typer.Option(None, help="策略配置（默认 ~/.cairn/config/strategies.yaml）"),
     startup_wait: float = typer.Option(1.5, help="启动健康检查等待秒数"),
 ) -> None:
-    """在后台启动 Cairn 守护进程（默认同时运行实盘分钟线监控与飞书 WS 机器人）。"""
+    """在后台启动 Cairn 守护进程（默认三合一：Web 工作台 + 实时分钟线监控 + 飞书 WS 机器人）。"""
     settings, mgr = _build_daemon_manager()
-    uni_path = (universe_file.expanduser().resolve() if universe_file else settings.universe_file)
-    strat_path = (strategies_file.expanduser().resolve() if strategies_file else settings.strategies_file)
+    uni_path = universe_file.expanduser().resolve() if universe_file else settings.universe_file
+    strat_path = strategies_file.expanduser().resolve() if strategies_file else settings.strategies_file
     argv = mgr.build_command(
         target=target,
         mode=mode.value,
         universe_file=uni_path,
         strategies_file=strat_path,
+        host=host,
+        port=port,
     )
+    web_url = _daemon_web_url(target, host, port)
+    if web_url:
+        _ensure_web_port_free(host, port)
     try:
-        state = mgr.start(argv, target=target.value, mode=mode.value, startup_wait=startup_wait)
+        state = mgr.start(
+            argv,
+            target=target.value,
+            mode=mode.value,
+            web_url=web_url,
+            startup_wait=startup_wait,
+        )
     except DaemonError as exc:
         console.print(f"[bold red]✗ {exc}[/bold red]")
         raise typer.Exit(code=1)
 
-    console.print(
-        f"[bold green]✓ Cairn daemon 已在后台启动[/bold green]\n"
+    lines = [
+        "[bold green]✓ Cairn daemon 已在后台启动[/bold green]",
         f"  PID: [bold cyan]{state.pid}[/bold cyan] · 目标: [bold]{state.target}[/bold]"
-        + (f" · 模式: [bold]{state.mode}[/bold]" if state.target == DaemonTarget.MONITOR.value else "")
-        + f"\n  主目录: [dim]{settings.cairn_home}[/dim]\n"
-        f"  日志: [dim]{state.log_file}[/dim]\n"
-        f"  查看状态: `cairn daemon status` · 实时日志: `cairn daemon logs -f`"
-    )
+        + (f" · 模式: [bold]{state.mode}[/bold]" if state.target in (DaemonTarget.ALL.value, DaemonTarget.MONITOR.value) else ""),
+    ]
+    if state.web_url:
+        lines.append(f"  Web 工作台: [bold cyan]{state.web_url}[/bold cyan]  [dim](API 文档: {state.web_url}/api/docs )[/dim]")
+    lines.append(f"  主目录: [dim]{settings.cairn_home}[/dim]")
+    lines.append(f"  日志: [dim]{state.log_file}[/dim]")
+    lines.append("  查看状态: `cairn daemon status` · 实时日志: `cairn daemon logs -f`")
+    console.print("\n".join(lines))
 
 
 @daemon_app.command("stop")
@@ -676,12 +744,14 @@ def daemon_stop(
 def daemon_restart(
     target: Optional[DaemonTarget] = typer.Option(
         None,
-        help="可选切换运行目标: monitor | bot（留空沿用上次配置，默认 monitor）",
+        help="可选切换运行目标: all | web | monitor | bot（留空沿用上次配置，默认 all）",
     ),
     mode: Optional[ExecutionMode] = typer.Option(
         None,
         help="可选切换执行模式: signal_only | paper | live（留空沿用上次配置）",
     ),
+    host: Optional[str] = typer.Option(None, help="可选覆盖 Web 监听地址（默认 127.0.0.1）"),
+    port: Optional[int] = typer.Option(None, help="可选覆盖 Web 监听端口（默认 8787）"),
     universe_file: Optional[Path] = typer.Option(None, help="可选覆盖观察池配置"),
     strategies_file: Optional[Path] = typer.Option(None, help="可选覆盖策略配置"),
     timeout: float = typer.Option(10.0, help="停止旧进程等待秒数"),
@@ -692,16 +762,20 @@ def daemon_restart(
     settings, mgr = _build_daemon_manager()
     prev = mgr.read_state()
 
-    explicit_override = any(x is not None for x in (target, mode, universe_file, strategies_file))
+    explicit_override = any(
+        x is not None for x in (target, mode, host, port, universe_file, strategies_file)
+    )
     argv: list[str] | None = None
     eff_target_str: str | None = None
     eff_mode_str: str | None = None
+    eff_web_url: str | None = None
 
+    eff_host = host or "127.0.0.1"
+    eff_port = port or 8787
     if explicit_override:
+        valid_targets = {t.value for t in DaemonTarget}
         eff_target = target or (
-            DaemonTarget(prev.target)
-            if prev and prev.target in (DaemonTarget.MONITOR.value, DaemonTarget.BOT.value)
-            else DaemonTarget.MONITOR
+            DaemonTarget(prev.target) if prev and prev.target in valid_targets else DaemonTarget.ALL
         )
         eff_mode = mode.value if mode else (prev.mode if prev else ExecutionMode.SIGNAL_ONLY.value)
         uni_path = universe_file.expanduser().resolve() if universe_file else settings.universe_file
@@ -711,15 +785,32 @@ def daemon_restart(
             mode=eff_mode,
             universe_file=uni_path,
             strategies_file=strat_path,
+            host=eff_host,
+            port=eff_port,
         )
         eff_target_str = eff_target.value
         eff_mode_str = eff_mode
+        eff_web_url = _daemon_web_url(eff_target, eff_host, eff_port)
 
     try:
-        stopped, started = mgr.restart(
+        stopped = mgr.stop(timeout=timeout, force=force)
+    except DaemonError as exc:
+        console.print(f"[bold red]✗ {exc}[/bold red]")
+        raise typer.Exit(code=1)
+
+    if stopped is not None:
+        console.print(f"[dim]已停止旧进程 PID={stopped.pid} (target={stopped.target})[/dim]")
+
+    check_web_url = eff_web_url if eff_web_url is not None else (prev.web_url if prev else format_web_url(eff_host, eff_port))
+    if check_web_url:
+        _ensure_web_port_free(eff_host, eff_port)
+
+    try:
+        _, started = mgr.restart(
             argv,
             target=eff_target_str,
             mode=eff_mode_str,
+            web_url=eff_web_url,
             timeout=timeout,
             force=force,
             startup_wait=startup_wait,
@@ -727,22 +818,23 @@ def daemon_restart(
     except DaemonError as exc:
         console.print(f"[bold red]✗ {exc}[/bold red]")
         raise typer.Exit(code=1)
-
-    if stopped is not None:
-        console.print(f"[dim]已停止旧进程 PID={stopped.pid} (target={stopped.target})[/dim]")
-    console.print(
-        f"[bold green]✓ Cairn daemon 已重启[/bold green]\n"
+    lines = [
+        "[bold green]✓ Cairn daemon 已重启[/bold green]",
         f"  PID: [bold cyan]{started.pid}[/bold cyan] · 目标: [bold]{started.target}[/bold]"
-        + (f" · 模式: [bold]{started.mode}[/bold]" if started.target == DaemonTarget.MONITOR.value else "")
-        + f"\n  日志: [dim]{started.log_file}[/dim]"
-    )
+        + (f" · 模式: [bold]{started.mode}[/bold]" if started.target in (DaemonTarget.ALL.value, DaemonTarget.MONITOR.value) else ""),
+    ]
+    if started.web_url:
+        lines.append(f"  Web 工作台: [bold cyan]{started.web_url}[/bold cyan]  [dim](API 文档: {started.web_url}/api/docs )[/dim]")
+    lines.append(f"  日志: [dim]{started.log_file}[/dim]")
+    console.print("\n".join(lines))
 
 
 @daemon_app.command("status")
 def daemon_status() -> None:
-    """查看后台 Cairn 守护进程运行状态。"""
+    """查看后台 Cairn 守护进程运行状态与本地 Web 服务链接。"""
     settings, mgr = _build_daemon_manager()
     st = mgr.status(clean_stale=True)
+    live_web = read_web_runtime(settings.cairn_data_dir, clean_stale=True, probe_default_port=True)
 
     tbl = Table(title="Cairn 后台守护进程状态")
     tbl.add_column("项目", style="bold cyan")
@@ -752,6 +844,11 @@ def daemon_status() -> None:
         tbl.add_row("状态", "[yellow]未运行 (STOPPED)[/yellow]")
         if st.stale_cleaned:
             tbl.add_row("清理记录", "已自动清理残留的过期 PID 文件")
+        if live_web is not None:
+            tbl.add_row("Web 工作台", _format_external_web_row(live_web))
+            tbl.add_row("API 文档", f"[dim]{live_web['api_docs_url']}[/dim]")
+        else:
+            tbl.add_row("Web 工作台", "[dim]未运行（执行 `cairn daemon start` 启动）[/dim]")
         tbl.add_row("主目录", str(settings.cairn_home))
         if (src_root := find_repo_root()) is not None:
             tbl.add_row("当前链接源码", str(src_root))
@@ -763,8 +860,25 @@ def daemon_status() -> None:
     tbl.add_row("状态", "[bold green]运行中 (RUNNING)[/bold green]")
     tbl.add_row("PID", str(s.pid))
     tbl.add_row("运行目标", s.target)
-    if s.target == DaemonTarget.MONITOR.value:
+    if s.target in (DaemonTarget.ALL.value, DaemonTarget.MONITOR.value):
         tbl.add_row("执行模式", s.mode)
+
+    # Resolve local Web URL from daemon state or live `.web.json` / health probe
+    daemon_web_url = s.web_url or (
+        str(live_web["url"]) if live_web is not None and int(live_web.get("pid", 0)) == s.pid else ""
+    )
+    if daemon_web_url:
+        tbl.add_row("Web 工作台", f"[bold cyan]{daemon_web_url}[/bold cyan]")
+        tbl.add_row("API 文档", f"[dim]{daemon_web_url}/api/docs[/dim]")
+    elif live_web is not None:
+        tbl.add_row("Web 工作台", _format_external_web_row(live_web))
+        tbl.add_row("API 文档", f"[dim]{live_web['api_docs_url']}[/dim]")
+    else:
+        tbl.add_row(
+            "Web 工作台",
+            "[dim]未启动（当前为无头模式，执行 `cairn daemon restart --target all` 开启 Web）[/dim]",
+        )
+
     tbl.add_row("启动时间", s.started_at)
     tbl.add_row("运行时长", format_uptime(st.uptime_seconds))
     tbl.add_row("主目录", s.cwd)

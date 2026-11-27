@@ -14,9 +14,11 @@ from __future__ import annotations
 import json
 import os
 import signal
+import socket
 import subprocess
 import sys
 import time
+import urllib.request
 from collections import deque
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
@@ -26,12 +28,135 @@ from typing import Any
 
 
 class DaemonTarget(str, Enum):
+    ALL = "all"
+    WEB = "web"
     MONITOR = "monitor"
     BOT = "bot"
 
 
 class DaemonError(RuntimeError):
     """Raised when a daemon lifecycle operation fails."""
+
+
+def format_web_url(host: str, port: int) -> str:
+    display_host = "127.0.0.1" if host.strip() in ("", "0.0.0.0", "::") else host.strip()
+    return f"http://{display_host}:{port}"
+
+
+def is_port_in_use(host: str, port: int) -> bool:
+    """Fast local TCP check to detect whether `(host, port)` is already bound."""
+    probe_host = "127.0.0.1" if host.strip() in ("", "0.0.0.0", "::") else host.strip()
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.settimeout(0.25)
+        return sock.connect_ex((probe_host, port)) == 0
+
+
+def probe_local_cairn_web(host: str = "127.0.0.1", port: int = 8787) -> dict[str, Any] | None:
+    """Probe `http://<host>:<port>/api/health` to detect an already-running Cairn Web instance."""
+    url = format_web_url(host, port)
+    try:
+        req = urllib.request.Request(f"{url}/api/health", method="GET")
+        with urllib.request.urlopen(req, timeout=0.35) as resp:
+            if resp.status != 200:
+                return None
+            data = json.loads(resp.read().decode("utf-8"))
+            if isinstance(data, dict) and data.get("service") == "cairn-web":
+                return {
+                    "pid": 0,
+                    "host": host,
+                    "port": port,
+                    "url": url,
+                    "api_docs_url": f"{url}/api/docs",
+                    "detected_via": "health_probe",
+                }
+    except Exception:
+        return None
+    return None
+
+
+def _is_posix_pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    except OSError:
+        return False
+
+    try:
+        res = subprocess.run(
+            ["ps", "-p", str(pid), "-o", "stat="],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+        if res.returncode != 0:
+            return False
+        stat = res.stdout.strip()
+        return bool(stat) and not stat.startswith("Z")
+    except Exception:
+        return True
+
+
+def write_web_runtime(data_dir: Path, *, pid: int, host: str, port: int) -> Path:
+    """Atomically record active local Cairn Web server endpoint in `<data_dir>/.web.json`."""
+    web_file = data_dir.resolve() / ".web.json"
+    web_file.parent.mkdir(parents=True, exist_ok=True)
+    url = format_web_url(host, port)
+    payload = {
+        "pid": pid,
+        "host": host,
+        "port": port,
+        "url": url,
+        "api_docs_url": f"{url}/api/docs",
+        "started_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+    }
+    tmp = web_file.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, web_file)
+    return web_file
+
+
+def remove_web_runtime(data_dir: Path, *, pid: int | None = None) -> None:
+    """Remove `<data_dir>/.web.json` (guarded by PID match when provided)."""
+    web_file = data_dir.resolve() / ".web.json"
+    if not web_file.exists():
+        return
+    try:
+        if pid is not None:
+            raw = json.loads(web_file.read_text(encoding="utf-8"))
+            if int(raw.get("pid", 0)) != pid:
+                return
+        web_file.unlink(missing_ok=True)
+    except Exception:
+        pass
+
+
+def read_web_runtime(
+    data_dir: Path,
+    *,
+    clean_stale: bool = True,
+    probe_default_port: bool = False,
+) -> dict[str, Any] | None:
+    """Return active local Cairn Web server metadata if its PID is still alive."""
+    web_file = data_dir.resolve() / ".web.json"
+    if web_file.exists():
+        try:
+            raw = json.loads(web_file.read_text(encoding="utf-8"))
+            if isinstance(raw, dict) and _is_posix_pid_alive(int(raw.get("pid", 0))):
+                return raw
+        except Exception:
+            pass
+        if clean_stale:
+            web_file.unlink(missing_ok=True)
+
+    if probe_default_port:
+        return probe_local_cairn_web("127.0.0.1", 8787)
+    return None
 
 
 @dataclass(frozen=True)
@@ -43,6 +168,7 @@ class DaemonState:
     cwd: str
     log_file: str
     started_at: str
+    web_url: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -51,12 +177,13 @@ class DaemonState:
     def from_dict(cls, data: dict[str, Any]) -> DaemonState:
         return cls(
             pid=int(data["pid"]),
-            target=str(data.get("target", DaemonTarget.MONITOR.value)),
+            target=str(data.get("target", DaemonTarget.ALL.value)),
             mode=str(data.get("mode", "signal_only")),
             argv=[str(x) for x in data.get("argv", [])],
             cwd=str(data.get("cwd", "")),
             log_file=str(data.get("log_file", "")),
             started_at=str(data.get("started_at", "")),
+            web_url=str(data.get("web_url", "")),
         )
 
 
@@ -109,10 +236,43 @@ class DaemonManager:
         mode: str = "signal_only",
         universe_file: Path = Path("config/universe.yaml"),
         strategies_file: Path = Path("config/strategies.yaml"),
+        host: str = "127.0.0.1",
+        port: int = 8787,
     ) -> list[str]:
         base = [sys.executable, "-m", "cairn.cli.main"]
         if target == DaemonTarget.BOT:
             return [*base, "bot"]
+        if target == DaemonTarget.WEB:
+            return [
+                *base,
+                "web",
+                "--host",
+                host,
+                "--port",
+                str(port),
+                "--no-open",
+                "--universe-file",
+                str(universe_file),
+                "--strategies-file",
+                str(strategies_file),
+            ]
+        if target == DaemonTarget.ALL:
+            return [
+                *base,
+                "web",
+                "--host",
+                host,
+                "--port",
+                str(port),
+                "--no-open",
+                "--auto-monitor",
+                "--mode",
+                mode,
+                "--universe-file",
+                str(universe_file),
+                "--strategies-file",
+                str(strategies_file),
+            ]
         return [
             *base,
             "monitor",
@@ -233,6 +393,7 @@ class DaemonManager:
         *,
         target: str,
         mode: str = "signal_only",
+        web_url: str = "",
         startup_wait: float = 1.0,
     ) -> DaemonState:
         st = self.status(clean_stale=True)
@@ -291,6 +452,7 @@ class DaemonManager:
             cwd=str(self.work_dir),
             log_file=str(self.log_file),
             started_at=now_str,
+            web_url=web_url,
         )
         self._write_state(state)
         return state
@@ -341,6 +503,7 @@ class DaemonManager:
         *,
         target: str | None = None,
         mode: str | None = None,
+        web_url: str | None = None,
         timeout: float = 10.0,
         force: bool = False,
         startup_wait: float = 1.0,
@@ -350,23 +513,31 @@ class DaemonManager:
 
         if argv is not None:
             next_argv = list(argv)
-            next_target = target or (prev.target if prev else DaemonTarget.MONITOR.value)
+            next_target = target or (prev.target if prev else DaemonTarget.ALL.value)
             next_mode = mode or (prev.mode if prev else "signal_only")
+            next_web_url = web_url if web_url is not None else (prev.web_url if prev else "")
         elif prev is not None and prev.argv:
             next_argv = list(prev.argv)
             next_target = target or prev.target
             next_mode = mode or prev.mode
+            next_web_url = web_url if web_url is not None else prev.web_url
         else:
-            eff_target = DaemonTarget(target) if target else DaemonTarget.MONITOR
+            eff_target = DaemonTarget(target) if target else DaemonTarget.ALL
             eff_mode = mode or "signal_only"
             next_argv = self.build_command(target=eff_target, mode=eff_mode)
             next_target = eff_target.value
             next_mode = eff_mode
+            next_web_url = (
+                web_url
+                if web_url is not None
+                else (format_web_url("127.0.0.1", 8787) if eff_target in (DaemonTarget.ALL, DaemonTarget.WEB) else "")
+            )
 
         started = self.start(
             next_argv,
             target=next_target,
             mode=next_mode,
+            web_url=next_web_url,
             startup_wait=startup_wait,
         )
         return stopped, started
