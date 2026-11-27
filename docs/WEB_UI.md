@@ -26,8 +26,12 @@
 pnpm --dir web install
 pnpm --dir web build
 
-# 2. 单命令启动 Cairn Web 工作台（默认监听 127.0.0.1:8787 并自动打开浏览器）
-uv run cairn web
+# 2. 前台启动 Cairn Web 工作台（默认监听 127.0.0.1:8787 并自动打开浏览器）
+cairn web
+
+# 或作为后台守护进程常驻（Web 工作台 + 实时监控 + 飞书 WS 三合一，并在 status 中展示本地链接）
+cairn daemon start
+cairn daemon status
 ```
 
 常用参数：

@@ -42,15 +42,17 @@ cairn cache
 # 5. 基于本地缓存运行三地回测并导出 HTML 报告
 cairn backtest --strategy ema_cross --symbols 700.HK,AAPL.US,600519.SH,510300.SH --period 1m --days 15 --html ~/.cairn/reports/backtest.html
 
-# 6. 后台守护进程管理（任意目录下可执行）
-cairn daemon start                     # 后台启动 monitor（行情监控 + 飞书WS双向机器人）
-cairn daemon start --target bot        # 或仅后台启动飞书WS机器人
-cairn daemon status                    # 查看 PID、模式、运行时长与日志路径
+# 6. 后台守护进程管理（任意目录下可执行，默认三合一：Web 工作台 + 实时监控 + 飞书机器人）
+cairn daemon start                     # 默认 target=all：Web 工作台(8787) + QuoteHub + 飞书WS
+cairn daemon start --target web        # 仅后台启动 Web 工作台（网页内按需一键启停监控）
+cairn daemon start --target monitor    # 无头纯监控 + 飞书WS（不监听 HTTP 端口）
+cairn daemon start --target bot        # 仅后台启动飞书WS机器人
+cairn daemon status                    # 查看 PID、本地 Web 服务链接、运行时长与日志路径
 cairn daemon logs -f                   # 追踪 ~/.cairn/logs/cairn-daemon.log
-cairn daemon restart                   # 沿用原配置平滑重启（支持 --target 切换）
+cairn daemon restart                   # 沿用原配置平滑重启（支持 --target / --port 切换）
 cairn daemon stop                      # 优雅停止（SIGTERM，支持 --force）
 
-# 7. 构建并启动 Web 量化可视化工作台（回测 / 参数寻优热力图 / 缓存配额 / 实时监控 / 连接体检）
+# 7. 或前台构建并直接运行 Web 量化可视化工作台
 pnpm --dir web install && pnpm --dir web build
 cairn web
 ```
