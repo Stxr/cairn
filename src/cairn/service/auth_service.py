@@ -67,7 +67,7 @@ class AuthService:
         settings: CairnSettings,
         state_db: StateDatabase,
         store: MarketDataStore,
-        env_path: Path = Path(".env"),
+        env_path: Path | None = None,
         on_credentials_changed: Callable[[], None] | None = None,
         register_fn: Callable[[str, str], Awaitable[str]] | None = None,
         oauth_runner_fn: Callable[[str, Callable[[str], None]], Awaitable[Any]] | None = None,
@@ -77,7 +77,7 @@ class AuthService:
         self.settings = settings
         self.state_db = state_db
         self.store = store
-        self.env_path = env_path
+        self.env_path = env_path if env_path is not None else settings.env_file_path
         self._on_credentials_changed = on_credentials_changed
         self._register_fn = register_fn or (
             lambda name, region: register_oauth_client(client_name=name, region=region)
@@ -91,7 +91,9 @@ class AuthService:
         self._flow_lock = asyncio.Lock()
 
         # Preserve caller-injected directories across `.env` reloads (important for tests/custom paths)
+        self._fixed_home = settings.cairn_home
         self._fixed_data_dir = settings.cairn_data_dir
+        self._fixed_logs_dir = settings.cairn_logs_dir
         self._fixed_reports_dir = settings.cairn_reports_dir
 
     @staticmethod
@@ -100,8 +102,12 @@ class AuthService:
 
     def reload_settings(self) -> CairnSettings:
         """Reload CairnSettings from `.env` into memory without restarting the server."""
-        fresh = CairnSettings(_env_file=self.env_path)  # type: ignore[call-arg]
+        fresh = CairnSettings(
+            _env_file=self.env_path if self.env_path.exists() else None,  # type: ignore[call-arg]
+            CAIRN_HOME=self._fixed_home,
+        )
         fresh.cairn_data_dir = self._fixed_data_dir
+        fresh.cairn_logs_dir = self._fixed_logs_dir
         fresh.cairn_reports_dir = self._fixed_reports_dir
         self.settings = fresh
         if self._on_credentials_changed is not None:

@@ -95,6 +95,7 @@ def test_parameter_grid_skips_invalid_pairs_and_ranks() -> None:
 
 def test_web_api_full_offline_workflow(tmp_path: Path) -> None:
     settings = CairnSettings(
+        CAIRN_HOME=tmp_path,
         CAIRN_DATA_DIR=tmp_path / "data",
         CAIRN_REPORTS_DIR=tmp_path / "reports",
         CAIRN_FEISHU_APP_SECRET="super_secret_should_never_leak",
@@ -234,6 +235,7 @@ def test_web_api_auto_sync_on_cache_miss_and_manual_sync(tmp_path: Path) -> None
     from cairn.data.syncer import SyncReport
 
     settings = CairnSettings(
+        CAIRN_HOME=tmp_path,
         CAIRN_DATA_DIR=tmp_path / "data",
         CAIRN_REPORTS_DIR=tmp_path / "reports",
     )

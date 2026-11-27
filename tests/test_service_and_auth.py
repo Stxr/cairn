@@ -23,6 +23,7 @@ def _make_runtime(tmp_path: Path) -> tuple[CairnSettings, StateDatabase, MarketD
     env_path.write_text("CAIRN_AUTH_MODE=oauth\n", encoding="utf-8")
     settings = CairnSettings(
         _env_file=env_path,  # type: ignore[call-arg]
+        CAIRN_HOME=tmp_path,
         CAIRN_DATA_DIR=tmp_path / "data",
         CAIRN_REPORTS_DIR=tmp_path / "reports",
         CAIRN_NOTIFY_CONSOLE=False,

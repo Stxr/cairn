@@ -21,6 +21,7 @@ from cairn.data.storage import MarketDataStore
 from cairn.execution.oms import OrderManager
 from cairn.execution.risk import RiskManager
 from cairn.live.quote_hub import QuoteHub
+from cairn.notify.cards import QuoteSnapshot
 from cairn.notify.dispatcher import (
     BaseNotifier,
     ConsoleNotifier,
@@ -60,15 +61,15 @@ class RuntimeManager:
         auth_service: AuthService,
         state_db: StateDatabase,
         store: MarketDataStore,
-        universe_path: Path = Path("config/universe.yaml"),
-        strategies_path: Path = Path("config/strategies.yaml"),
+        universe_path: Path | None = None,
+        strategies_path: Path | None = None,
         console: Console | None = None,
     ) -> None:
         self.auth_service = auth_service
         self.state_db = state_db
         self.store = store
-        self.universe_path = universe_path
-        self.strategies_path = strategies_path
+        self.universe_path = universe_path if universe_path is not None else auth_service.settings.universe_file
+        self.strategies_path = strategies_path if strategies_path is not None else auth_service.settings.strategies_file
         self.console = console or Console()
 
         self.lock_path = self.auth_service.settings.cairn_data_dir / ".monitor.lock"
@@ -202,17 +203,23 @@ class RuntimeManager:
         )
         qctx = AsyncQuoteContext.create(cfg)
 
-        async def _fetch(symbol: str) -> str:
-            quotes = await qctx.quote([symbol.upper()])
+        async def _fetch(symbol: str) -> QuoteSnapshot | None:
+            sym = symbol.upper()
+            quotes = await qctx.quote([sym])
             if not quotes:
-                return f"未找到标的 {symbol} 的行情数据"
+                return None
             q = quotes[0]
-            return (
-                f"{q.symbol} 实时快照\n"
-                f"最新价: {q.last_done} | 昨收: {q.prev_close}\n"
-                f"今开: {q.open} | 最高: {q.high} | 最低: {q.low}\n"
-                f"成交量(原值): {q.volume:,} | 成交额: {q.turnover}\n"
-                f"行情时间: {q.timestamp}"
+            return QuoteSnapshot(
+                symbol=q.symbol.upper(),
+                market=Market.from_symbol(q.symbol),
+                last_done=float(q.last_done),
+                prev_close=float(q.prev_close),
+                open=float(q.open),
+                high=float(q.high),
+                low=float(q.low),
+                volume=int(q.volume),
+                turnover=float(q.turnover),
+                timestamp_str=str(q.timestamp),
             )
 
         return _fetch

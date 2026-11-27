@@ -36,7 +36,7 @@ flowchart TB
         SVC["service/<br/>(AuthService + RuntimeManager<br/>统一认证/体检/监控/飞书启停 + 单WS锁)"]
         WEB["web/<br/>(FastAPI REST+SSE + 静态 SPA 托管)"]
         HUB["live/quote_hub.py<br/>(Confirmed 1m Bar 实时中心)"]
-        DISP["notify/dispatcher.py + lark_bot.py<br/>(飞书 / 终端 / macOS + 冷却/静默)"]
+        DISP["notify/dispatcher.py + lark_bot.py + cards.py<br/>(飞书 Card 2.0 / 终端 / macOS + 冷却/静默)"]
         OMS["execution/risk.py + oms.py<br/>(A股硬拦截 + 港美股事前风控)"]
     end
 
@@ -88,12 +88,12 @@ cairn/
 │   ├── data/                   # quota.py (SQLite WAL + 双限流), storage.py (Parquet+DuckDB), syncer.py
 │   ├── strategy/               # base.py + builtins/{ema_cross, rsi_reversion, orb_breakout}.py
 │   ├── backtest/               # market_rules.py, engine.py, metrics.py, grid.py (参数网格寻优)
-│   ├── notify/                 # dispatcher.py (Console/macOS/Webhook), lark_bot.py (lark-oapi + WS)
+│   ├── notify/                 # cards.py (Card 2.0 卡片/原生表格), dispatcher.py, lark_bot.py (lark-oapi + WS)
 │   ├── execution/              # risk.py (A股硬禁/美股合规), oms.py (幂等下单/TradePush)
-│   ├── live/                   # quote_hub.py (单 WS 预热/实盘落盘/A股延迟告警)
+│   ├── live/                   # quote_hub.py (单 WS 预热/实盘落盘/A股延迟告警), daemon.py (后台 start/stop/restart)
 │   ├── service/                # auth_service.py (OAuth/Token热重载+Doctor), runtime_manager.py (单WS锁+监控/Bot托管)
 │   ├── web/                    # app.py, schemas.py (FastAPI REST+SSE 与 web/dist 托管)
-│   └── cli/                    # main.py (cairn 命令入口，与 Web 共享 service/)
+│   └── cli/                    # main.py (cairn 命令入口，含 init/upgrade/daemon/web，与 Web 共享 service/)
 └── tests/                      # 全链路离线单元测试（零外部网络依赖）
 ```
 
@@ -103,10 +103,12 @@ cairn/
 
 ### 4.1 分离“不可变行情分片”与“可变状态元数据”
 
-| 存储层 | 路径 | 引擎 | 职责与优势 |
+| 存储层 | 路径（默认在 `~/.cairn/`，支持 `CAIRN_HOME` 覆盖） | 引擎 | 职责与优势 |
 | :--- | :--- | :--- | :--- |
-| **K 线列式缓存** | `data/cache/bars/{market}/{period}/{session}/{symbol}/{year}.parquet` | Polars 写（原子 `.tmp` 替换）+ DuckDB 读（内存实例） | Zstd 压缩比高（20,000 根 1m Bar 仅约 `0.44 MB`）；`monitor` 写入与 `backtest` 查询互不锁库。 |
-| **元数据与审计库** | `data/cairn_state.sqlite` | SQLite WAL 模式 | 维护 `monthly_symbol_quota`、`sync_coverage`（水位线与账户历史下限）、`security_static`、`corp_actions`、`signals_log`、`orders_log`。 |
+| **配置与凭证** | `~/.cairn/.env`、`~/.cairn/config/{universe,strategies}.yaml` | Pydantic Settings + YAML | 任意目录调用 `cairn` 均读取同一份配置与密钥（`cairn init` 自动初始化模板）。 |
+| **K 线列式缓存** | `~/.cairn/data/cache/bars/{market}/{period}/{session}/{symbol}/{year}.parquet` | Polars 写（原子 `.tmp` 替换）+ DuckDB 读（内存实例） | Zstd 压缩比高（20,000 根 1m Bar 仅约 `0.44 MB`）；`monitor` 写入与 `backtest` 查询互不锁库。 |
+| **元数据与审计库** | `~/.cairn/data/cairn_state.sqlite`、`~/.cairn/data/daemon.json` | SQLite WAL 模式 + 原子 JSON | 维护 `monthly_symbol_quota`、`sync_coverage`（水位线与账户历史下限）、`security_static`、`corp_actions`、`signals_log`、`orders_log` 与后台进程状态。 |
+| **守护进程日志** | `~/.cairn/logs/cairn-daemon.log` | 标准库自动 20 MB 轮转 | 记录后台 `monitor` / `bot` 实时输出，支持 `cairn daemon logs -f`。 |
 
 ### 4.2 不可变缓存 + 动态前复权
 

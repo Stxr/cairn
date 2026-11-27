@@ -201,7 +201,11 @@ class QuoteHub:
         quote_ctx.set_on_candlestick(self._handle_candlestick_push)
 
         for sym, period, sess in subs:
+            if self._stop_event.is_set():
+                break
             warmed = await self._warmup_symbol(quote_ctx, sym, period, sess)
+            if self._stop_event.is_set():
+                break
             await quote_ctx.subscribe_candlesticks(sym, to_lb_period(period), to_lb_session(sess))
             self.console.print(
                 f"  [green]✓[/green] 已订阅 [bold]{sym}[/bold] ({period.value}, {sess.value}) · 预热 {warmed} 根"

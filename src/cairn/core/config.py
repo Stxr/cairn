@@ -1,23 +1,199 @@
-"""Configuration loading from .env and YAML files."""
+"""Configuration loading and ~/.cairn home management.
+
+Directory layout (default `CAIRN_HOME=~/.cairn`):
+    ~/.cairn/
+    ├── .env                  # Longbridge / Feishu credentials and runtime flags
+    ├── config/
+    │   ├── universe.yaml     # HK / US / CN watchlist and trading sessions
+    │   └── strategies.yaml   # Enabled strategy instances and parameters
+    ├── data/
+    │   ├── cairn_state.sqlite
+    │   ├── daemon.json
+    │   └── cache/bars/...    # Zstd Parquet minute-bar cache
+    ├── logs/
+    │   └── cairn-daemon.log
+    └── reports/              # Backtest HTML reports
+"""
 
 from __future__ import annotations
 
+import os
+import shutil
 from pathlib import Path
 from typing import Any
 
 import yaml
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from cairn.core.models import ExecutionMode, Market, Period, TradeSessionFilter
 
+DEFAULT_UNIVERSE_YAML = """\
+defaults:
+  default_period: "1m"
+  warmup_bars: 200
+
+markets:
+  HK:
+    execution: auto
+    session: intraday
+    symbols:
+      - symbol: "700.HK"
+        name: "腾讯控股"
+
+  US:
+    execution: auto
+    session: intraday
+    symbols:
+      - symbol: "AAPL.US"
+        name: "Apple Inc."
+
+  CN:
+    execution: signal_only
+    session: intraday
+    symbols:
+      - symbol: "600519.SH"
+        name: "贵州茅台"
+      - symbol: "510300.SH"
+        name: "沪深300ETF"
+"""
+
+DEFAULT_STRATEGIES_YAML = """\
+strategies:
+  - name: "ema_cross_fast"
+    type: "ema_cross"
+    enabled: true
+    period: "1m"
+    symbols:
+      - "700.HK"
+      - "AAPL.US"
+      - "600519.SH"
+      - "510300.SH"
+    params:
+      fast_period: 9
+      slow_period: 21
+      vol_ma_period: 20
+      min_vol_ratio: 1.0
+
+  - name: "rsi_reversion_1m"
+    type: "rsi_reversion"
+    enabled: true
+    period: "1m"
+    symbols:
+      - "700.HK"
+      - "AAPL.US"
+      - "600519.SH"
+      - "510300.SH"
+    params:
+      rsi_period: 14
+      oversold: 30.0
+      overbought: 70.0
+      bb_period: 20
+      bb_std: 2.0
+"""
+
+DEFAULT_ENV_TEMPLATE = """\
+# Cairn configuration (~/.cairn/.env)
+CAIRN_AUTH_MODE=oauth
+CAIRN_OAUTH_CLIENT_ID=
+LONGBRIDGE_REGION=
+LONGBRIDGE_ENABLE_OVERNIGHT=true
+
+CAIRN_EXECUTION_MODE=signal_only
+CAIRN_CONFIRM_MEMBER_ID=
+CAIRN_MONTHLY_QUOTA_BUDGET=380
+
+CAIRN_NOTIFY_CONSOLE=true
+CAIRN_NOTIFY_MACOS=true
+CAIRN_FEISHU_APP_ID=
+CAIRN_FEISHU_APP_SECRET=
+CAIRN_FEISHU_RECEIVE_ID=
+CAIRN_FEISHU_RECEIVE_ID_TYPE=auto
+CAIRN_FEISHU_DOMAIN=feishu
+CAIRN_FEISHU_WS_ENABLED=true
+CAIRN_FEISHU_ALLOWED_OPEN_IDS=
+CAIRN_SIGNAL_COOLDOWN_SECONDS=300
+
+CAIRN_DATA_DIR=data
+CAIRN_LOGS_DIR=logs
+CAIRN_REPORTS_DIR=reports
+"""
+
+
+def resolve_cairn_home(home: Path | str | None = None) -> Path:
+    """Resolve Cairn's canonical home directory (`CAIRN_HOME` env or `~/.cairn`)."""
+    if home is not None:
+        return Path(home).expanduser().resolve()
+    env_home = os.environ.get("CAIRN_HOME", "").strip()
+    if env_home:
+        return Path(env_home).expanduser().resolve()
+    return (Path.home() / ".cairn").resolve()
+
+
+def find_repo_root() -> Path | None:
+    """Locate source repository root when running from an editable checkout."""
+    candidate = Path(__file__).resolve().parents[3]
+    if (candidate / "pyproject.toml").exists() and (candidate / "src" / "cairn").is_dir():
+        return candidate
+    return None
+
+
+def _seed_file(dst: Path, repo_src: Path | None, fallback_text: str, *, overwrite: bool = False, mode: int | None = None) -> str:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    existed = dst.exists()
+    if existed and not overwrite:
+        return "exists"
+    if repo_src is not None and repo_src.exists():
+        shutil.copy2(repo_src, dst)
+    else:
+        dst.write_text(fallback_text, encoding="utf-8")
+    if mode is not None:
+        try:
+            os.chmod(dst, mode)
+        except OSError:
+            pass
+    return "overwritten" if existed else "created"
+
+
+def init_cairn_home(home: Path | str | None = None, *, overwrite: bool = False) -> tuple[Path, dict[str, str]]:
+    """Initialize `~/.cairn` directory structure and default config files without clobbering existing ones."""
+    root = resolve_cairn_home(home)
+    for sub in ("config", "data/cache/bars", "logs", "reports"):
+        (root / sub).mkdir(parents=True, exist_ok=True)
+
+    repo = find_repo_root()
+    statuses = {
+        ".env": _seed_file(
+            root / ".env",
+            (repo / ".env.example") if repo else None,
+            DEFAULT_ENV_TEMPLATE,
+            overwrite=overwrite,
+            mode=0o600,
+        ),
+        "config/universe.yaml": _seed_file(
+            root / "config" / "universe.yaml",
+            (repo / "config" / "universe.yaml") if repo else None,
+            DEFAULT_UNIVERSE_YAML,
+            overwrite=overwrite,
+        ),
+        "config/strategies.yaml": _seed_file(
+            root / "config" / "strategies.yaml",
+            (repo / "config" / "strategies.yaml") if repo else None,
+            DEFAULT_STRATEGIES_YAML,
+            overwrite=overwrite,
+        ),
+    }
+    return root, statuses
+
 
 class CairnSettings(BaseSettings):
     model_config = SettingsConfigDict(
-        env_file=".env",
         env_file_encoding="utf-8",
         extra="ignore",
     )
+
+    # Canonical Cairn home (defaults to ~/.cairn or CAIRN_HOME)
+    cairn_home: Path = Field(default_factory=resolve_cairn_home, alias="CAIRN_HOME")
 
     # Auth
     cairn_auth_mode: str = Field(default="oauth", alias="CAIRN_AUTH_MODE")
@@ -54,14 +230,66 @@ class CairnSettings(BaseSettings):
     cairn_feishu_secret: str = Field(default="", alias="CAIRN_FEISHU_SECRET")
     cairn_signal_cooldown_seconds: int = Field(default=300, alias="CAIRN_SIGNAL_COOLDOWN_SECONDS")
 
-    # Paths
+    # Paths (relative paths resolve against cairn_home, never arbitrary CWD)
     cairn_data_dir: Path = Field(default=Path("data"), alias="CAIRN_DATA_DIR")
+    cairn_logs_dir: Path = Field(default=Path("logs"), alias="CAIRN_LOGS_DIR")
     cairn_reports_dir: Path = Field(default=Path("reports"), alias="CAIRN_REPORTS_DIR")
 
+    @model_validator(mode="after")
+    def _resolve_paths(self) -> CairnSettings:
+        home = self.cairn_home.expanduser().resolve()
+        self.cairn_home = home
+        for attr in ("cairn_data_dir", "cairn_logs_dir", "cairn_reports_dir"):
+            raw = getattr(self, attr).expanduser()
+            resolved = raw.resolve() if raw.is_absolute() else (home / raw).resolve()
+            setattr(self, attr, resolved)
+        return self
+
+    @property
+    def env_file_path(self) -> Path:
+        return self.cairn_home / ".env"
+
+    @property
+    def config_dir(self) -> Path:
+        return self.cairn_home / "config"
+
+    @property
+    def universe_file(self) -> Path:
+        return self.config_dir / "universe.yaml"
+
+    @property
+    def strategies_file(self) -> Path:
+        return self.config_dir / "strategies.yaml"
+
     def ensure_dirs(self) -> None:
+        self.cairn_home.mkdir(parents=True, exist_ok=True)
+        self.config_dir.mkdir(parents=True, exist_ok=True)
         self.cairn_data_dir.mkdir(parents=True, exist_ok=True)
         (self.cairn_data_dir / "cache" / "bars").mkdir(parents=True, exist_ok=True)
+        self.cairn_logs_dir.mkdir(parents=True, exist_ok=True)
         self.cairn_reports_dir.mkdir(parents=True, exist_ok=True)
+
+        # Auto-seed default YAML templates if missing so commands work from any directory
+        repo = find_repo_root()
+        if not self.universe_file.exists():
+            _seed_file(
+                self.universe_file,
+                (repo / "config" / "universe.yaml") if repo else None,
+                DEFAULT_UNIVERSE_YAML,
+            )
+        if not self.strategies_file.exists():
+            _seed_file(
+                self.strategies_file,
+                (repo / "config" / "strategies.yaml") if repo else None,
+                DEFAULT_STRATEGIES_YAML,
+            )
+
+
+def load_settings(home: Path | str | None = None) -> CairnSettings:
+    """Load `CairnSettings` anchored to `CAIRN_HOME` (default `~/.cairn`)."""
+    resolved_home = resolve_cairn_home(home)
+    env_path = resolved_home / ".env"
+    return CairnSettings(_env_file=env_path if env_path.exists() else None, CAIRN_HOME=resolved_home)
 
 
 class SymbolEntry(BaseModel):
@@ -108,13 +336,15 @@ class StrategiesConfig(BaseModel):
     strategies: list[StrategyInstanceConfig] = Field(default_factory=list)
 
 
-def load_universe(path: Path | str = "config/universe.yaml") -> UniverseConfig:
-    with open(path, "r", encoding="utf-8") as f:
+def load_universe(path: Path | str | None = None) -> UniverseConfig:
+    target = Path(path) if path is not None else (resolve_cairn_home() / "config" / "universe.yaml")
+    with open(target, "r", encoding="utf-8") as f:
         raw = yaml.safe_load(f) or {}
     return UniverseConfig.model_validate(raw)
 
 
-def load_strategies_config(path: Path | str = "config/strategies.yaml") -> StrategiesConfig:
-    with open(path, "r", encoding="utf-8") as f:
+def load_strategies_config(path: Path | str | None = None) -> StrategiesConfig:
+    target = Path(path) if path is not None else (resolve_cairn_home() / "config" / "strategies.yaml")
+    with open(target, "r", encoding="utf-8") as f:
         raw = yaml.safe_load(f) or {}
     return StrategiesConfig.model_validate(raw)

@@ -24,6 +24,7 @@ from cairn.core.config import (
     CairnSettings,
     StrategiesConfig,
     UniverseConfig,
+    load_settings,
     load_strategies_config,
     load_universe,
 )
@@ -238,17 +239,20 @@ def create_app(
     settings: CairnSettings | None = None,
     state_db: StateDatabase | None = None,
     store: MarketDataStore | None = None,
-    universe_path: Path = Path("config/universe.yaml"),
-    strategies_path: Path = Path("config/strategies.yaml"),
-    env_path: Path = Path(".env"),
+    universe_path: Path | None = None,
+    strategies_path: Path | None = None,
+    env_path: Path | None = None,
     dist_dir: Path | None = None,
     auth_service: AuthService | None = None,
     runtime_manager: RuntimeManager | None = None,
     syncer_factory: Callable[[], Awaitable[HistorySyncer]] | None = None,
 ) -> FastAPI:
     """Create and wire the Cairn FastAPI web application."""
-    cfg = settings or CairnSettings()
+    cfg = settings or load_settings()
     cfg.ensure_dirs()
+    eff_universe_path = universe_path if universe_path is not None else cfg.universe_file
+    eff_strategies_path = strategies_path if strategies_path is not None else cfg.strategies_file
+    eff_env_path = env_path if env_path is not None else cfg.env_file_path
     db = state_db or StateDatabase(cfg.cairn_data_dir / "cairn_state.sqlite")
     data_store = store or MarketDataStore(cfg.cairn_data_dir, db)
     static_dist = dist_dir if dist_dir is not None else _default_dist_dir()
@@ -265,7 +269,7 @@ def create_app(
         settings=cfg,
         state_db=db,
         store=data_store,
-        env_path=env_path,
+        env_path=eff_env_path,
         on_credentials_changed=_reset_syncer,
     )
     if auth_service is not None:
@@ -282,8 +286,8 @@ def create_app(
         auth_service=auth_svc,
         state_db=db,
         store=data_store,
-        universe_path=universe_path,
-        strategies_path=strategies_path,
+        universe_path=eff_universe_path,
+        strategies_path=eff_strategies_path,
     )
 
     async def _get_syncer() -> HistorySyncer:
@@ -449,7 +453,7 @@ def create_app(
     )
 
     def _build_cache_items() -> list[dict[str, Any]]:
-        uni = _safe_load_universe(universe_path)
+        uni = _safe_load_universe(eff_universe_path)
         uni_names: dict[str, str] = {}
         for _, grp in uni.markets.items():
             for entry in grp.symbols:
@@ -488,8 +492,8 @@ def create_app(
         return items
 
     def _build_monitor_snapshot(signal_limit: int = 100, order_limit: int = 100) -> dict[str, Any]:
-        uni = _safe_load_universe(universe_path)
-        strat_cfg = _safe_load_strategies(strategies_path)
+        uni = _safe_load_universe(eff_universe_path)
+        strat_cfg = _safe_load_strategies(eff_strategies_path)
         coverage_rows = db.list_sync_coverage()
         statics = {s.symbol.upper(): s for s in db.list_all_statics()}
 
@@ -603,7 +607,7 @@ def create_app(
         cache_items = _build_cache_items()
         quota_rows = db.get_month_symbols()
         sig_summary = db.get_signal_summary()
-        strat_cfg = _safe_load_strategies(strategies_path)
+        strat_cfg = _safe_load_strategies(eff_strategies_path)
         disk_mb = round(data_store.disk_usage_bytes() / (1024 * 1024), 2)
         total_bars = sum(item["bar_count"] for item in cache_items)
         unique_symbols = sorted({item["symbol"] for item in cache_items})
@@ -678,7 +682,7 @@ def create_app(
     @app.get("/api/cache")
     async def get_cache() -> dict[str, Any]:
         items = _build_cache_items()
-        uni = _safe_load_universe(universe_path)
+        uni = _safe_load_universe(eff_universe_path)
         uni_symbols = [
             {
                 "symbol": entry.symbol.upper(),
@@ -713,7 +717,7 @@ def create_app(
                     raise HTTPException(status_code=400, detail=str(exc)) from exc
                 target_list.append((sym, req.session))
         else:
-            uni = _safe_load_universe(universe_path)
+            uni = _safe_load_universe(eff_universe_path)
             for sym, _, sym_sess, _ in uni.all_symbols():
                 target_list.append((sym, sym_sess))
 
@@ -837,7 +841,7 @@ def create_app(
 
     @app.get("/api/strategies")
     async def get_strategies() -> dict[str, Any]:
-        strat_cfg = _safe_load_strategies(strategies_path)
+        strat_cfg = _safe_load_strategies(eff_strategies_path)
         return {
             "builtins": list_strategy_metadata(),
             "objectives": sorted(SUPPORTED_OBJECTIVES),
@@ -923,6 +927,7 @@ def create_app(
         summaries: list[dict[str, Any]] = []
         missing: list[str] = []
         synced_symbols: list[str] = []
+        first_domain_err: CairnDomainError | None = None
 
         for raw_sym in req.symbols:
             sym = raw_sym.strip().upper()
@@ -946,6 +951,11 @@ def create_app(
                 )
                 if sync_info is not None:
                     synced_symbols.append(sym)
+            except CairnDomainError as exc:
+                if first_domain_err is None:
+                    first_domain_err = exc
+                missing.append(sym)
+                continue
             except HTTPException:
                 missing.append(sym)
                 continue
@@ -962,6 +972,9 @@ def create_app(
                 return _serialize_backtest_result(res, params=merged_params, include_series=False)
 
             summaries.append(await asyncio.to_thread(_run_one))
+
+        if not summaries and first_domain_err is not None:
+            raise first_domain_err
 
         summaries.sort(key=lambda x: x["sharpe_ratio"], reverse=True)
         return {

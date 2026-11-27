@@ -3,8 +3,7 @@
 Architecture (same dual-channel pattern as lark-cli / botmux):
 - Outbound (Cairn -> Feishu): Official OpenAPI `POST /open-apis/im/v1/messages`
   via `lark.Client` (`App ID` + `App Secret` auto-managed `tenant_access_token`).
-  Supports direct messages (`ou_xxx`), group chats (`oc_xxx`), interactive cards
-  with action buttons, and idempotent `uuid` keys.
+  Sends Feishu Card 2.0 interactive cards with KPI rows, native tables, and action buttons.
 - Inbound (Feishu -> Cairn): Official WebSocket long connection (`lark.ws.Client`)
   for `im.message.receive_v1` and `card.action.trigger` — zero public IP / ngrok
   required! Runs on a dedicated daemon thread with an isolated event loop so it
@@ -21,7 +20,6 @@ import threading
 from collections import deque
 from collections.abc import Awaitable, Callable
 from typing import Any
-from zoneinfo import ZoneInfo
 
 import lark_oapi as lark
 from lark_oapi.api.im.v1 import (
@@ -31,18 +29,29 @@ from lark_oapi.api.im.v1 import (
     ReplyMessageRequestBody,
 )
 from lark_oapi.event.callback.model.p2_card_action_trigger import (
+    CallBackCard,
     CallBackToast,
     P2CardActionTrigger,
     P2CardActionTriggerResponse,
 )
 from rich.console import Console
 
-from cairn.core.models import Market, Signal, SignalSide
+from cairn.core.models import Signal
 from cairn.data.quota import StateDatabase
 from cairn.data.storage import MarketDataStore
+from cairn.notify.cards import (
+    QuoteSnapshot,
+    build_cache_card,
+    build_help_card,
+    build_notice_card,
+    build_ping_card,
+    build_quota_card,
+    build_quote_card,
+    build_signal_card,
+    build_status_card,
+)
 from cairn.notify.dispatcher import BaseNotifier, SignalDispatcher
 
-SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 MENTION_RE = re.compile(r"@_user_\d+\s*")
 
 
@@ -62,64 +71,6 @@ def infer_receive_id_type(receive_id: str, configured: str = "auto") -> str:
     if rid.startswith("on_"):
         return "union_id"
     return "user_id"
-
-
-def build_signal_card(signal: Signal) -> dict[str, Any]:
-    """Build Feishu interactive card payload with action buttons (ack / mute_1h)."""
-    local_time = signal.timestamp.astimezone(SHANGHAI_TZ).strftime("%Y-%m-%d %H:%M:%S CST")
-    template = "green" if signal.side == SignalSide.BUY else "red"
-    side_label = "买入信号 BUY" if signal.side == SignalSide.BUY else "卖出信号 SELL"
-    exec_note = "仅信号推送（A股锁定只读）" if signal.market == Market.CN else "信号提醒"
-    ind_lines = "\n".join(f"- **{k}**: `{v}`" for k, v in signal.indicators.items()) or "- 无"
-
-    return {
-        "config": {"wide_screen_mode": True},
-        "header": {
-            "template": template,
-            "title": {
-                "tag": "plain_text",
-                "content": f"[Cairn] {side_label} · {signal.symbol} ({signal.market.value})",
-            },
-        },
-        "elements": [
-            {
-                "tag": "markdown",
-                "content": (
-                    f"**触发价格**: `{signal.price:.4f}`  |  **周期**: `{signal.period.value}`\n"
-                    f"**策略**: `{signal.strategy}`  |  **模式**: {exec_note}\n"
-                    f"**K线时间**: `{local_time}`\n"
-                    f"**触发原因**: {signal.reason}\n\n"
-                    f"**指标快照**:\n{ind_lines}"
-                ),
-            },
-            {"tag": "hr"},
-            {
-                "tag": "action",
-                "actions": [
-                    {
-                        "tag": "button",
-                        "text": {"tag": "plain_text", "content": "已知悉"},
-                        "type": "primary",
-                        "value": {
-                            "action": "ack",
-                            "symbol": signal.symbol,
-                            "signal_id": signal.signal_id,
-                        },
-                    },
-                    {
-                        "tag": "button",
-                        "text": {"tag": "plain_text", "content": f"静默 {signal.symbol} 1小时"},
-                        "type": "default",
-                        "value": {
-                            "action": "mute_1h",
-                            "symbol": signal.symbol,
-                            "signal_id": signal.signal_id,
-                        },
-                    },
-                ],
-            },
-        ],
-    }
 
 
 class LarkAppNotifier(BaseNotifier):
@@ -165,6 +116,18 @@ class LarkAppNotifier(BaseNotifier):
             idem_uuid=idem_uuid,
         )
 
+    async def send_card(self, card: dict[str, Any], receive_id: str | None = None) -> bool:
+        target = (receive_id or self.receive_id).strip()
+        if not target:
+            self.last_error = "Missing receive_id"
+            return False
+        return await self.send_raw(
+            receive_id=target,
+            msg_type="interactive",
+            content=json.dumps(card, ensure_ascii=False),
+            receive_id_type=self.receive_id_type if receive_id is None else "auto",
+        )
+
     async def send_raw(
         self,
         *,
@@ -197,24 +160,15 @@ class LarkAppNotifier(BaseNotifier):
         self.last_error = f"code={resp.code}, msg={resp.msg}"
         return False
 
-    async def send_text(self, receive_id: str, text: str, receive_id_type: str = "auto") -> bool:
-        content = json.dumps({"text": text}, ensure_ascii=False)
-        return await self.send_raw(
-            receive_id=receive_id,
-            msg_type="text",
-            content=content,
-            receive_id_type=receive_id_type,
-        )
-
-    def reply_text_sync(self, message_id: str, text: str) -> bool:
-        """Synchronous reply helper called from the Feishu WebSocket handler thread."""
-        content = json.dumps({"text": text}, ensure_ascii=False)
+    def reply_card_sync(self, message_id: str, card: dict[str, Any]) -> bool:
+        """Reply with a Feishu Card 2.0 interactive card from the WS handler thread."""
+        content = json.dumps(card, ensure_ascii=False)
         req = (
             ReplyMessageRequest.builder()
             .message_id(message_id)
             .request_body(
                 ReplyMessageRequestBody.builder()
-                .msg_type("text")
+                .msg_type("interactive")
                 .content(content)
                 .build()
             )
@@ -229,7 +183,7 @@ class LarkAppNotifier(BaseNotifier):
 
 
 class LarkCommandRouter:
-    """Pure command & card-action router for inbound Feishu WebSocket events."""
+    """Pure command & card-action router returning Feishu Card 2.0 payloads."""
 
     def __init__(
         self,
@@ -239,7 +193,7 @@ class LarkCommandRouter:
         execution_mode: str = "signal_only",
         dispatcher: SignalDispatcher | None = None,
         allowed_open_ids: set[str] | None = None,
-        quote_fetcher: Callable[[str], Awaitable[str]] | None = None,
+        quote_fetcher: Callable[[str], Awaitable[QuoteSnapshot | None]] | None = None,
         status_provider: Callable[[], dict[str, Any]] | None = None,
     ) -> None:
         self.state_db = state_db
@@ -258,9 +212,22 @@ class LarkCommandRouter:
 
     @staticmethod
     def clean_command_text(raw_text: str) -> str:
-        # Remove group @bot placeholders like "@_user_1 "
-        cleaned = MENTION_RE.sub("", raw_text).strip()
-        return cleaned
+        return MENTION_RE.sub("", raw_text).strip()
+
+    def _make_status_card(self) -> dict[str, Any]:
+        used = len(self.state_db.get_month_symbols())
+        mb = self.store.disk_usage_bytes() / (1024 * 1024)
+        paused = self.dispatcher.paused if self.dispatcher else False
+        extra = self.status_provider() if self.status_provider else {}
+        return build_status_card(
+            execution_mode=self.execution_mode,
+            paused=paused,
+            quota_used=used,
+            quota_budget=self.quota_budget,
+            cache_mb=mb,
+            subscribed_count=int(extra.get("subscribed_count", 0)),
+            bars_received=int(extra.get("bars_received", 0)),
+        )
 
     async def handle_text_command(
         self,
@@ -268,7 +235,7 @@ class LarkCommandRouter:
         *,
         sender_open_id: str = "",
         chat_id: str = "",
-    ) -> str | None:
+    ) -> dict[str, Any] | None:
         text = self.clean_command_text(raw_text)
         if not text:
             return None
@@ -278,114 +245,120 @@ class LarkCommandRouter:
         args = parts[1:]
 
         if cmd in ("/ping", "ping"):
-            return (
-                "Cairn Pong! 飞书 WebSocket 长连接在线。\n"
-                f"你的 open_id: {sender_open_id or '-'}\n"
-                f"当前 chat_id: {chat_id or '-'}\n"
-                "提示：将上述 open_id 或 chat_id 填入 .env 的 CAIRN_FEISHU_RECEIVE_ID 即可接收实时交易信号卡片。"
-            )
+            return build_ping_card(sender_open_id, chat_id)
 
         if not self.is_authorized(sender_open_id):
-            return f"未授权操作：open_id ({sender_open_id}) 不在 CAIRN_FEISHU_ALLOWED_OPEN_IDS 白名单内。"
-
-        if cmd in ("/help", "help", "帮助"):
-            return (
-                "Cairn（叠石量化）飞书指令列表：\n"
-                "• /ping — 连通测试并显示你的 open_id / chat_id\n"
-                "• /status 或 状态 — 查看运行模式、缓存体积与配额\n"
-                "• /quota 或 配额 — 查看本月免费独立标的配额账本\n"
-                "• /cache 或 缓存 — 查看本地 Parquet 分钟线缓存清单\n"
-                "• /quote <标的> 或 行情 <标的> — 查询三地实时快照（如 /quote 600519.SH）\n"
-                "• /pause — 暂停信号推送\n"
-                "• /resume — 恢复信号推送"
+            return build_notice_card(
+                "未授权操作",
+                f"`open_id` (`{sender_open_id}`) 不在 `CAIRN_FEISHU_ALLOWED_OPEN_IDS` 白名单内。",
+                template="red",
             )
 
+        if cmd in ("/help", "help", "帮助"):
+            return build_help_card()
+
         if cmd in ("/status", "status", "状态"):
-            used = len(self.state_db.get_month_symbols())
-            mb = self.store.disk_usage_bytes() / (1024 * 1024)
-            paused = self.dispatcher.paused if self.dispatcher else False
-            extra = self.status_provider() if self.status_provider else {}
-            lines = [
-                f"Cairn 运行状态 | 模式: {self.execution_mode} | 信号推送: {'已暂停' if paused else '运行中'}",
-                f"本月配额: {used}/{self.quota_budget} 只 | 本地缓存: {mb:.2f} MB",
-            ]
-            if extra:
-                lines.append(
-                    f"监控标的数: {extra.get('subscribed_count', 0)} | 已收 Confirmed Bar: {extra.get('bars_received', 0)}"
-                )
-            return "\n".join(lines)
+            return self._make_status_card()
 
         if cmd in ("/quota", "quota", "配额"):
             rows = self.state_db.get_month_symbols()
             month = self.state_db.current_month_key()
-            syms = ", ".join(r["symbol"] for r in rows[:25]) or "暂无"
-            if len(rows) > 25:
-                syms += f" ... 等 {len(rows)} 只"
-            return f"月度独立标的配额 ({month}): {len(rows)} / {self.quota_budget}\n已查标的: {syms}"
+            return build_quota_card(month, rows, self.quota_budget)
 
         if cmd in ("/cache", "cache", "缓存"):
             rows = self.state_db.list_sync_coverage()
             mb = self.store.disk_usage_bytes() / (1024 * 1024)
-            if not rows:
-                return "本地分钟线缓存为空，请先运行 `uv run cairn sync`。"
-            lines = [f"本地 Parquet 分钟线缓存（总占用 {mb:.2f} MB）："]
-            for r in rows[:20]:
-                lines.append(
-                    f"• {r['symbol']} ({r['period']}/{r['session']}): {int(r['bar_count']):,} 根 "
-                    f"[{(r['earliest_ts'] or '-')[:10]} ~ {(r['latest_ts'] or '-')[:10]}]"
-                )
-            return "\n".join(lines)
+            return build_cache_card(rows, mb)
 
         if cmd in ("/quote", "quote", "行情"):
             if not args:
-                return "请提供标的代码，例如：/quote 600519.SH 或 /quote AAPL.US"
+                return build_notice_card(
+                    "缺少标的代码",
+                    "请提供标的代码，例如：`/quote 600519.SH`、`/quote 700.HK` 或 `/quote AAPL.US`。",
+                    template="orange",
+                )
             symbol = args[0].upper()
             if self.quote_fetcher is None:
-                return "当前模式未挂载行情查询器。"
+                return build_notice_card("行情查询未挂载", "当前模式未连接 Longbridge 行情。", template="orange")
             try:
-                return await self.quote_fetcher(symbol)
+                snap = await self.quote_fetcher(symbol)
+                if snap is None:
+                    return build_notice_card("未找到标的", f"未查询到 `{symbol}` 的行情数据。", template="orange")
+                return build_quote_card(snap)
             except Exception as exc:
-                return f"查询 {symbol} 行情失败: {exc}"
+                return build_notice_card("行情查询失败", f"查询 `{symbol}` 失败：`{exc}`", template="red")
 
         if cmd in ("/pause", "pause", "暂停"):
             if self.dispatcher is None:
-                return "当前未挂载信号分发器。"
+                return build_notice_card("操作不可用", "当前未挂载信号分发器。", template="orange")
             self.dispatcher.paused = True
-            return "已暂停 Cairn 信号推送（本地 K 线缓存继续记录，发送 /resume 恢复推送）。"
+            return self._make_status_card()
 
         if cmd in ("/resume", "resume", "恢复"):
             if self.dispatcher is None:
-                return "当前未挂载信号分发器。"
+                return build_notice_card("操作不可用", "当前未挂载信号分发器。", template="orange")
             self.dispatcher.paused = False
-            return "已恢复 Cairn 信号推送。"
+            return self._make_status_card()
 
-        # Only reply to unknown slash commands; ignore casual group chat chatter
         if text.startswith("/"):
-            return f"未知指令 `{cmd}`，发送 /help 查看可用命令。"
+            return build_notice_card(
+                "未知指令",
+                f"无法识别指令 `{cmd}`，发送 `/help` 查看支持的全部命令。",
+                template="orange",
+            )
         return None
 
-    def handle_card_action(self, value: dict[str, Any], operator_open_id: str = "") -> tuple[str, str]:
-        """Handle interactive signal card button click. Returns (toast_type, toast_message)."""
+    async def handle_card_action(
+        self,
+        value: dict[str, Any],
+        operator_open_id: str = "",
+    ) -> tuple[str, str, dict[str, Any] | None]:
+        """Handle Card 2.0 callback button click.
+
+        Returns `(toast_type, toast_message, optional_updated_card_dict)`.
+        """
         if not self.is_authorized(operator_open_id):
-            return ("warning", "未授权操作：你不在允许操作白名单内")
+            return ("warning", "未授权操作：你不在允许操作白名单内", None)
 
         action = str(value.get("action", ""))
         symbol = str(value.get("symbol", "")).upper()
+
         if action == "ack":
-            return ("success", f"已确认 {symbol} 信号")
+            return ("success", f"已确认 {symbol} 信号", None)
+
         if action == "mute_1h":
             if self.dispatcher and symbol:
                 self.dispatcher.mute_symbol(symbol, seconds=3600)
-                return ("info", f"已静默 {symbol} 信号推送 1 小时")
-            return ("warning", "无法静默：未找到标的信息")
-        return ("info", "已收到操作")
+                return ("info", f"已静默 {symbol} 信号推送 1 小时", None)
+            return ("warning", "无法静默：未找到标的信息", None)
+
+        if action == "toggle_pause":
+            if self.dispatcher is None:
+                return ("warning", "当前未挂载信号分发器", None)
+            self.dispatcher.paused = not self.dispatcher.paused
+            msg = "已暂停信号推送" if self.dispatcher.paused else "已恢复信号推送"
+            return ("info", msg, self._make_status_card())
+
+        if action == "refresh_status":
+            return ("success", "状态已刷新", self._make_status_card())
+
+        if action == "refresh_quote" and symbol and self.quote_fetcher is not None:
+            try:
+                snap = await self.quote_fetcher(symbol)
+                if snap is not None:
+                    return ("success", f"已刷新 {symbol}", build_quote_card(snap))
+            except Exception as exc:
+                return ("error", f"刷新失败: {exc}", None)
+
+        return ("info", "已收到操作", None)
 
 
 class LarkWsBot:
     """Runs Feishu's official `lark.ws.Client` in an isolated background thread.
 
-    Safely isolates `lark_oapi.ws.client.loop` so it coexists cleanly with Cairn's
-    main `asyncio` event loop running Longbridge `QuoteHub`.
+    - Isolates `lark_oapi.ws.client.loop` so it coexists cleanly with Cairn's main asyncio loop.
+    - Registers a no-op handler for `im.message.message_read_v1` to suppress noisy SDK errors.
+    - Gracefully disconnects WebSocket tasks on shutdown to prevent exit tracebacks.
     """
 
     def __init__(
@@ -410,6 +383,14 @@ class LarkWsBot:
         self._seen_msg_ids: deque[str] = deque(maxlen=500)
         self._thread: threading.Thread | None = None
         self._ws_loop: asyncio.AbstractEventLoop | None = None
+        self._ws_client: Any | None = None
+        self._stopping: bool = False
+
+    def _run_coro(self, coro: Any) -> Any:
+        if self.main_loop is not None and self.main_loop.is_running():
+            fut = asyncio.run_coroutine_threadsafe(coro, self.main_loop)
+            return fut.result(timeout=15.0)
+        return asyncio.run(coro)
 
     def _on_im_message(self, data: Any) -> None:
         try:
@@ -430,19 +411,19 @@ class LarkWsBot:
             sender_open_id = str(getattr(getattr(event.sender, "sender_id", None), "open_id", "") or "")
             chat_id = str(getattr(msg, "chat_id", "") or "")
 
-            coro = self.router.handle_text_command(
-                text,
-                sender_open_id=sender_open_id,
-                chat_id=chat_id,
+            card = self._run_coro(
+                self.router.handle_text_command(
+                    text,
+                    sender_open_id=sender_open_id,
+                    chat_id=chat_id,
+                )
             )
-            if self.main_loop is not None and self.main_loop.is_running():
-                fut = asyncio.run_coroutine_threadsafe(coro, self.main_loop)
-                reply = fut.result(timeout=15.0)
-            else:
-                reply = asyncio.run(coro)
-
-            if reply and msg_id:
-                self.notifier.reply_text_sync(msg_id, reply)
+            if card and msg_id:
+                ok = self.notifier.reply_card_sync(msg_id, card)
+                status = "[green]已回复卡片[/green]" if ok else f"[red]回复失败: {self.notifier.last_error}[/red]"
+                self.console.print(
+                    f"[cyan][飞书WS][/cyan] 收到指令 `{text.strip()[:40]}` (open_id={sender_open_id}) → {status}"
+                )
         except Exception as exc:
             self.console.print(f"[yellow]飞书 WS 消息处理异常: {exc}[/yellow]")
 
@@ -452,12 +433,19 @@ class LarkWsBot:
             action = getattr(event, "action", None)
             val = getattr(action, "value", None) or {}
             op_id = str(getattr(getattr(event, "operator", None), "open_id", "") or "")
-            toast_type, toast_msg = self.router.handle_card_action(val, operator_open_id=op_id)
+            toast_type, toast_msg, updated_card = self._run_coro(
+                self.router.handle_card_action(val, operator_open_id=op_id)
+            )
             resp = P2CardActionTriggerResponse()
             toast = CallBackToast()
             toast.type = toast_type
             toast.content = toast_msg
             resp.toast = toast
+            if updated_card is not None:
+                cb_card = CallBackCard()
+                cb_card.type = "raw"
+                cb_card.data = updated_card
+                resp.card = cb_card
             return resp
         except Exception as exc:
             resp = P2CardActionTriggerResponse()
@@ -470,6 +458,7 @@ class LarkWsBot:
     def start_in_background(self) -> None:
         if self._thread is not None and self._thread.is_alive():
             return
+        self._stopping = False
 
         def _worker() -> None:
             import lark_oapi.ws.client as ws_mod
@@ -482,6 +471,7 @@ class LarkWsBot:
             handler = (
                 lark.EventDispatcherHandler.builder("", "")
                 .register_p2_im_message_receive_v1(self._on_im_message)
+                .register_p2_im_message_message_read_v1(lambda _d: None)
                 .register_p2_card_action_trigger(self._on_card_action)
                 .build()
             )
@@ -493,20 +483,53 @@ class LarkWsBot:
                 domain=self.domain_url,
                 auto_reconnect=True,
             )
+            self._ws_client = ws_client
             try:
                 ws_client.start()
             except Exception as exc:
-                self.console.print(f"[bold yellow]⚠ 飞书 WebSocket 长连接停止: {exc}[/bold yellow]")
+                if not self._stopping:
+                    self.console.print(f"[bold yellow]⚠ 飞书 WebSocket 长连接停止: {exc}[/bold yellow]")
 
         self._thread = threading.Thread(target=_worker, name="cairn-lark-ws", daemon=True)
         self._thread.start()
         self.console.print(
-            f"[bold green]✓ 飞书 WebSocket 长连接已启动[/bold green] (app_id={self.app_id[:10]}... · 无需公网IP，支持双向指令与卡片回调)"
+            f"[bold green]✓ 飞书 WebSocket 长连接已启动[/bold green] (app_id={self.app_id[:10]}... · 无需公网IP，Card 2.0 双向交互)"
         )
 
     def stop(self) -> None:
-        if self._ws_loop is not None and self._ws_loop.is_running():
+        self._stopping = True
+        ws_loop = self._ws_loop
+        ws_client = self._ws_client
+        if ws_loop is None or not ws_loop.is_running():
+            return
+
+        async def _graceful_close() -> None:
+            if ws_client is not None:
+                ws_client._auto_reconnect = False
+                try:
+                    await ws_client._disconnect()
+                except Exception:
+                    pass
+            current = asyncio.current_task()
+            for t in asyncio.all_tasks(ws_loop):
+                if t is not current and not t.done():
+                    t.cancel()
+            ws_loop.stop()
+
+        try:
+            asyncio.run_coroutine_threadsafe(_graceful_close(), ws_loop)
+        except Exception:
             try:
-                self._ws_loop.call_soon_threadsafe(self._ws_loop.stop)
+                ws_loop.call_soon_threadsafe(ws_loop.stop)
             except Exception:
                 pass
+
+
+__all__ = [
+    "LarkAppNotifier",
+    "LarkCommandRouter",
+    "LarkWsBot",
+    "QuoteSnapshot",
+    "build_signal_card",
+    "infer_receive_id_type",
+]

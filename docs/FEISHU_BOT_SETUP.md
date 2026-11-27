@@ -13,7 +13,19 @@
 
 1. 打开 [飞书开放平台](https://open.feishu.cn/app) → 创建「企业自建应用」（如命名 `Cairn 叠石量化`）。
 2. 在「应用能力」中开启 **机器人**。
-3. 在「权限管理」中申请并开通以下权限：
+3. 在「权限管理」中点击 **「批量导入/导出权限」**，直接粘贴以下 JSON 一键勾选全部必需权限：
+   ```json
+   {
+     "scopes": {
+       "tenant": [
+         "im:message:send_as_bot",
+         "im:message.p2p_msg:readonly",
+         "im:message.group_at_msg:readonly"
+       ],
+       "user": []
+     }
+   }
+   ```
    - `im:message:send_as_bot`（必须：以机器人身份发送消息与信号卡片）
    - `im:message.p2p_msg:readonly`（必须：接收你与机器人的单聊指令）
    - `im:message.group_at_msg:readonly`（可选：在群聊中 `@机器人` 触发指令）
@@ -24,18 +36,20 @@
 
 ---
 
-## 2. 本地 `.env` 配置与首次获取 `open_id`
+## 2. 本地 `~/.cairn/.env` 配置与首次获取 `open_id`
 
-1. 在 `.env` 中先填入应用凭证：
+1. 先运行 `cairn init` 初始化主目录，再在 `~/.cairn/.env` 中填入应用凭证：
    ```env
    CAIRN_FEISHU_APP_ID=cli_xxxxxxxxxxxx
    CAIRN_FEISHU_APP_SECRET=xxxxxxxxxxxxxxxxxxxx
    CAIRN_FEISHU_DOMAIN=feishu
    CAIRN_FEISHU_WS_ENABLED=true
    ```
-2. 启动独立飞书长连接机器人：
+2. 启动飞书长连接机器人（前台联调，或直接用 `daemon` 放后台常驻）：
    ```bash
-   uv run cairn bot
+   uv run cairn bot                         # 前台运行（Ctrl+C 停止）
+   uv run cairn daemon start --target bot   # 或仅后台常驻飞书机器人
+   uv run cairn daemon start                # 或后台常驻 monitor（行情监控 + 飞书机器人一体化）
    ```
 3. 在飞书里搜索你的应用机器人，私聊发送 `/ping`，机器人会立即回复：
    - 你的 `open_id`（`ou_xxx`）
@@ -53,22 +67,24 @@
 
 ---
 
-## 3. 支持的飞书双向指令与卡片交互
+## 3. 支持的飞书双向指令与 Card 2.0 卡片交互
+
+全部指令回复与交易信号均采用 **飞书 Card 2.0 交互卡片**（KPI 指标栏、双列明细、原生多列表格 `table` 与交互按钮）：
 
 ### 文本指令（私聊直接发，群聊 `@机器人` 后发）
 
-| 指令 | 功能 |
+| 指令 | 回复样式与功能 |
 | :--- | :--- |
-| `/ping` | 连通性检测，回显你的 `open_id` 与当前 `chat_id` |
-| `/help` 或 `帮助` | 查看全部可用指令 |
-| `/status` 或 `状态` | 查看当前运行模式、推送是否暂停、本月配额、缓存体积与已收 Bar 数 |
-| `/quota` 或 `配额` | 查看本月免费独立标的配额账本明细 |
-| `/cache` 或 `缓存` | 查看本地 Parquet 分钟线缓存清单与磁盘占用 |
-| `/quote <标的>` 或 `行情 <标的>` | 实时拉取港/美/A 三地行情快照（走长桥 HTTP，不干扰实盘 WS） |
-| `/pause` / `/resume` | 远程暂停或恢复实盘信号推送（本地缓存继续记录） |
+| `/ping` | 状态卡片：连通性检测，回显你的 `open_id` 与当前 `chat_id` |
+| `/help` 或 `帮助` | 表格卡片：展示全部可用指令、说明与示例 |
+| `/status` 或 `状态` | KPI 仪表盘卡片：运行模式、配额、缓存体积、实时订阅数，附带 **暂停/恢复推送** 与 **刷新状态** 原地刷新按钮 |
+| `/quota` 或 `配额` | KPI + 原生表格卡片：展示本月免费独立标的配额余量与调用明细 |
+| `/cache` 或 `缓存` | KPI + 原生表格卡片：展示本地 Parquet 分钟线缓存标的、K 线数与覆盖区间 |
+| `/quote <标的>` 或 `行情 <标的>` | 涨跌配色 KPI 卡片：展示最新价、涨跌幅、OHLC、万/亿单位成交量额，附带 **刷新行情** 原地刷新按钮 |
+| `/pause` / `/resume` | 远程暂停或恢复实盘信号推送（本地缓存继续记录），返回最新状态卡片 |
 
-### 信号卡片交互按钮
+### 卡片交互按钮（`card.action.trigger`）
 
-每张推送到飞书的策略信号卡片底部自带两个按钮：
-- **已知悉**（`ack`）：返回确认 Toast 提示；
-- **静默 `<标的>` 1 小时**（`mute_1h`）：立刻在内存 `SignalDispatcher` 中对该标的加 3,600 秒静默，避免震荡行情反复提醒。
+- **信号卡片**：**已知悉**（`ack`）返回确认 Toast；**静默 `<标的>` 1 小时**（`mute_1h`）立即在内存 `SignalDispatcher` 中对该标的静默 3,600 秒。
+- **状态卡片**：**暂停/恢复信号推送**（`toggle_pause`）与 **刷新状态**（`refresh_status`）点击后原地刷新卡片。
+- **行情卡片**：**刷新 `<标的>` 行情**（`refresh_quote`）点击后走长桥 HTTP 拉取最新快照并原地刷新卡片。
