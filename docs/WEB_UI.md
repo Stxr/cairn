@@ -4,16 +4,26 @@
 
 ---
 
-## 1. 技术选型与架构定位
+## 1. 技术选型与架构定位（ADR 摘要）
 
 | 层级 | 技术栈 | 职责 |
 | :--- | :--- | :--- |
+| **统一应用服务层** | `src/cairn/service/` (`AuthService` + `RuntimeManager`) | 与 CLI、飞书共享 OAuth/Token 认证热重载、Doctor 体检、单 WS 进程锁与实时监控生命周期 |
 | **后端 API 与静态托管** | `FastAPI` + `Uvicorn` (`src/cairn/web/`) | 复用 `MarketDataStore`（DuckDB 零锁读 Parquet）、`StateDatabase`（SQLite WAL）、`BacktestEngine` 与 `run_parameter_grid`，提供 REST + SSE 接口并托管 `web/dist/` 静态产物 |
 | **前端应用** | `React 19` + `Vite` + `TypeScript` + `Tailwind CSS v4` (`web/`) | 纯展示与交互工作台，**零策略/指标计算逻辑分叉**，所有指标序列与回测结果均由 Python 内核统一产出 |
 | **金融 K 线主图** | `TradingView Lightweight Charts v5` | Canvas 渲染，支持多副图（主图 K 线 + EMA/布林带/ORB 叠加 + 买卖点箭头 Marker；副图成交量 + RSI/量比），自动折叠非交易时段空隙 |
 | **绩效与寻优分析图** | `Apache ECharts` | 净值 vs 基准与水下回撤双图联动、单笔回合盈亏分布、日收益柱状图、2D 参数寻优热力图 |
 
-> **与实时监控共存**：得益于 Parquet 不可变分片 + DuckDB 内存读 + SQLite WAL，你可以在终端运行 `uv run cairn monitor` 持续收实时 K 线与发飞书卡片的同时，在浏览器里打开 `uv run cairn web` 进行回测、网格寻优和实时看板监控，互不锁库且不抢占 Longbridge 唯一行情 WebSocket。
+### 为什么这样选型？
+
+1. **图表双引擎组合（Lightweight Charts v5 + ECharts）**：
+   - 分钟级回测往往包含上万根 K 线，SVG 渲染容易卡顿；Lightweight Charts v5 基于 Canvas 60fps 渲染、原生支持多副图与插件化买卖点 Marker，且横轴天然按 Bar 索引折叠港/A 股午休与美股跨夜空隙。
+   - ECharts 补齐金融统计分析短板（水下回撤双图联动、回合盈亏分布、2D 参数寻优热力图），相比 Plotly 体积更轻、深色金融终端视觉质感与交互响应更优。
+2. **前后端分离 + 单进程静态托管（FastAPI + React vs NiceGUI / Streamlit）**：
+   - Streamlit 的整页重跑模型在“点成交明细定位 K 线 / 调参局部刷新”等高频量化交互下体验割裂；NiceGUI 深度定制 Lightweight Charts v5 多副图仍需大量 JS 胶水且视觉上限受限于后台组件风格。
+   - 采用 React + Vite 构建后由 `cairn web` 单进程静态托管，既拥有专业暗色金融终端的交互与视觉上限，又保持日常使用单命令零心智负担。
+
+> **主目录与实时监控共存**：`cairn web` 默认锚定 `~/.cairn/`（与 `cairn`、`cairn daemon` 共享同一份 `.env`、`config/` 与 Parquet 缓存）。得益于 Parquet 不可变分片 + DuckDB 内存读 + SQLite WAL + `.monitor.lock` 单 WS 锁，Web 工作台既可直接启停 `QuoteHub` 监控，也可在终端已有 `cairn daemon` 运行时无缝切换为只读实时观测。
 
 ---
 
@@ -27,14 +37,14 @@ pnpm --dir web install
 pnpm --dir web build
 
 # 2. 单命令启动 Cairn Web 工作台（默认监听 127.0.0.1:8787 并自动打开浏览器）
-uv run cairn web
+cairn web
 ```
 
 常用参数：
 
 ```bash
-uv run cairn web --port 8787 --no-open
-uv run cairn web --host 127.0.0.1 --port 9000
+cairn web --port 8787 --no-open
+cairn web --host 127.0.0.1 --port 9000
 ```
 
 ### 方式二：前后端热更新开发模式
@@ -43,7 +53,7 @@ uv run cairn web --host 127.0.0.1 --port 9000
 
 ```bash
 # 终端 1：启动 FastAPI 后端 API
-uv run cairn web --port 8787 --no-open
+cairn web --port 8787 --no-open
 
 # 终端 2：启动 Vite 前端热更新（自动代理 /api 到 127.0.0.1:8787）
 pnpm --dir web dev

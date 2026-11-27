@@ -99,18 +99,73 @@ cairn/
 
 ---
 
-## 4. 本地分钟线缓存存储设计
+## 4. 三端平等交互架构与统一应用服务层（`service/`）
 
-### 4.1 分离“不可变行情分片”与“可变状态元数据”
+Cairn 将 **CLI（`cairn`）**、**Web 工作台（`cairn web`）** 与 **飞书机器人（`lark_bot`）** 设计为完全平等的三端适配器（Adapters），三端共享同一套 `src/cairn/service/` 应用服务层，避免将业务编排写死在终端命令中或要求 Web 用户切回终端执行操作。
+
+```mermaid
+flowchart TB
+    subgraph ADAPTERS["三大平等交互入口（仅负责参数解析与终端/网页/卡片渲染）"]
+        CLI["cli/main.py<br/>(Typer + Rich)"]
+        WEB["web/app.py + web/<br/>(FastAPI REST+SSE + React)"]
+        BOT["notify/lark_bot.py<br/>(飞书 Card 2.0 + WS 指令)"]
+    end
+
+    subgraph SVC["统一应用服务层 src/cairn/service/（三端 100% 共用）"]
+        AUTH_S["auth_service.py (AuthService)<br/>• OAuth 自动注册 + 异步浏览器授权状态机<br/>• Token 凭证持久化与 ~/.cairn/.env 热刷新<br/>• Doctor 全链路账户与三地行情探针体检"]
+        RT_S["runtime_manager.py (RuntimeManager)<br/>• 单进程托管 QuoteHub 与飞书 WS 启停<br/>• ~/.cairn/data/.monitor.lock 单 WS 防冲突锁<br/>• 实时运行事件环形缓冲与 notify_test 联调"]
+        DATA_BT["data/ + backtest/ 共享内核<br/>• 缓存优先增量同步 / 缺失自动拉取<br/>• 单标的/多标的回测与 1D/2D 网格寻优"]
+    end
+
+    subgraph CORE["核心领域底座（单向分层，零反向依赖）"]
+        BASE["core/ · broker/ · data/ · strategy/ · backtest/ · notify/ · execution/ · live/"]
+    end
+
+    CLI --> SVC
+    WEB --> SVC
+    BOT --> SVC
+    SVC --> BASE
+```
+
+### 4.1 三端能力对齐矩阵
+
+| 能力域 | 共享服务 / 内核 | CLI (`cairn ...`) | Web 工作台 (`cairn web`) | 飞书机器人 |
+| :--- | :--- | :--- | :--- | :--- |
+| **Longbridge 注册与授权** | `AuthService` | `cairn auth register` + 终端拉起浏览器授权 | 弹窗**一键自动注册 + 跳转浏览器授权 + 热生效**（亦支持 Token 模式） | `/status` 查看状态 |
+| **系统全链路体检** | `AuthService.run_doctor()` | `cairn doctor` (Rich 表格) | 「连接与体检」页一键运行，可视化呈现权限包与三地探针 | `/status` 摘要 |
+| **行情同步与配额管理** | `HistorySyncer` + `StateDatabase` | `cairn sync` / `cache` / `quota --seed` | 回测缺失自动 HTTP 同步 + 在线一键同步条 + 配额补登 | `/cache` `/quota` |
+| **历史回测与参数寻优** | `BacktestEngine` + `run_parameter_grid` | `cairn backtest` + HTML 报告 | 回测工作台（K 线/指标/买卖点联动）+ 2D 参数热力图 | — |
+| **实时监控与飞书 WS** | `RuntimeManager` | `cairn monitor` / `cairn bot` / `cairn daemon` | 实时监控看板**一键启停监控与飞书 WS**、查看实时事件流 | `/pause` `/resume` `/status` |
+| **通知通道联调** | `RuntimeManager.send_test_signal()` | `cairn notify-test` | 页面一键「测试通知」并实时展示终端 / macOS / 飞书回执 | 收到测试卡片 |
+
+### 4.2 四项关键工程设计
+
+1. **零终端 OAuth 授权状态机与 `.env` 热重载**
+   - `AuthService.start_oauth_flow()` 合并「自动注册 OAuth Client ID 并原子写入 `~/.cairn/.env`」与「后台 `OAuthBuilder.build_async(on_url)` 回调监听」为单一流程：前端立即获取 `auth_url` 打开授权页并轮询 `/api/auth/status`，回调完成后自动热刷新内存 `CairnSettings` 并重置缓存的 `HistorySyncer`，全程无需重启进程。
+   - 任何 API 接口绝不回传 `app_secret`、`access_token`、`client_id` 明文或飞书密钥。
+2. **结构化领域异常解耦（`core/errors.py`）**
+   - 底层仅抛出带机器可读错误码的领域异常（如 `AuthRequiredError(code="AUTH_REQUIRED", action="connect_longbridge")`、`MonitorLockError(code="MONITOR_LOCKED")`），严禁在领域层硬编码终端命令提示。
+   - Web 端全局拦截 `AUTH_REQUIRED` 并自动弹出连接授权弹窗；CLI 端则渲染为可读终端提示。
+3. **跨进程单 WebSocket 防冲突锁（`~/.cairn/data/.monitor.lock`）**
+   - Longbridge 单账号仅允许 1 条行情 WebSocket。`RuntimeManager` 启动 `QuoteHub` 前先写入带 PID / 来源（`cli` / `web`）的原子锁文件，并探测已有锁 PID 存活状态（自动清理异常退出遗留的僵死锁）。
+   - 若终端或 `cairn daemon` 已启动监控，Web 端自动识别外部运行态并降级为只读实时观测，杜绝互踢下线。
+4. **Web 端交易安全边界**
+   - Web 端启动监控强制锁定 `ExecutionMode.SIGNAL_ONLY`，不暴露任何直连下单或实盘切换接口；实盘/模拟盘仍需通过 CLI 显式校验 `CAIRN_CONFIRM_MEMBER_ID` 或独立 Token 凭证。
+
+---
+
+## 5. 本地分钟线缓存存储设计
+
+### 5.1 分离“不可变行情分片”与“可变状态元数据”
 
 | 存储层 | 路径（默认在 `~/.cairn/`，支持 `CAIRN_HOME` 覆盖） | 引擎 | 职责与优势 |
 | :--- | :--- | :--- | :--- |
-| **配置与凭证** | `~/.cairn/.env`、`~/.cairn/config/{universe,strategies}.yaml` | Pydantic Settings + YAML | 任意目录调用 `cairn` 均读取同一份配置与密钥（`cairn init` 自动初始化模板）。 |
-| **K 线列式缓存** | `~/.cairn/data/cache/bars/{market}/{period}/{session}/{symbol}/{year}.parquet` | Polars 写（原子 `.tmp` 替换）+ DuckDB 读（内存实例） | Zstd 压缩比高（20,000 根 1m Bar 仅约 `0.44 MB`）；`monitor` 写入与 `backtest` 查询互不锁库。 |
-| **元数据与审计库** | `~/.cairn/data/cairn_state.sqlite`、`~/.cairn/data/daemon.json` | SQLite WAL 模式 + 原子 JSON | 维护 `monthly_symbol_quota`、`sync_coverage`（水位线与账户历史下限）、`security_static`、`corp_actions`、`signals_log`、`orders_log` 与后台进程状态。 |
+| **配置与凭证** | `~/.cairn/.env`、`~/.cairn/config/{universe,strategies}.yaml` | Pydantic Settings + YAML | 任意目录调用 `cairn` / `cairn web` 均读取同一份配置与密钥（`cairn init` 自动初始化模板）。 |
+| **K 线列式缓存** | `~/.cairn/data/cache/bars/{market}/{period}/{session}/{symbol}/{year}.parquet` | Polars 写（原子 `.tmp` 替换）+ DuckDB 读（内存实例） | Zstd 压缩比高（20,000 根 1m Bar 仅约 `0.44 MB`）；`monitor` 写入与 `backtest` / `web` 查询互不锁库。 |
+| **元数据与审计库** | `~/.cairn/data/cairn_state.sqlite`、`~/.cairn/data/daemon.json`、`~/.cairn/data/.monitor.lock` | SQLite WAL 模式 + 原子 JSON | 维护 `monthly_symbol_quota`、`sync_coverage`（水位线与账户历史下限）、`security_static`、`corp_actions`、`signals_log`、`orders_log`、守护进程状态与单 WS 锁。 |
 | **守护进程日志** | `~/.cairn/logs/cairn-daemon.log` | 标准库自动 20 MB 轮转 | 记录后台 `monitor` / `bot` 实时输出，支持 `cairn daemon logs -f`。 |
 
-### 4.2 不可变缓存 + 动态前复权
+### 5.2 不可变缓存 + 动态前复权
 
 - 所有入库 K 线严格拉取 `AdjustType.NoAdjust`（原始不复权价格）并按 `(timestamp)` 主键去重排序。
 - 分红拆股事件单独存入 `corp_actions` 表，查询 `load_bars(..., adjust=AdjustMode.FORWARD)` 时按除权日动态乘性折算。
@@ -118,7 +173,7 @@ cairn/
 
 ---
 
-## 5. 三地市场交易规则差异矩阵
+## 6. 三地市场交易规则差异矩阵
 
 | 维度 | A 股（`CN`） | 港股（`HK`） | 美股（`US`） |
 | :--- | :--- | :--- | :--- |
