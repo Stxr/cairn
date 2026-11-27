@@ -21,6 +21,7 @@ from cairn.backtest.metrics import BacktestResult, render_html_report
 from cairn.broker.auth import build_sdk_config_and_http, persist_env_var, register_oauth_client
 from cairn.core.config import (
     CairnSettings,
+    find_cwd_repo_root,
     find_repo_root,
     init_cairn_home,
     load_settings,
@@ -173,23 +174,50 @@ def init_cmd(
 
 @app.command("upgrade")
 def upgrade_cmd(
-    source: Optional[Path] = typer.Option(None, help="源码仓库路径（留空自动定位当前 editable 工程目录）"),
+    source: Optional[Path] = typer.Option(
+        None,
+        help="显式指定源码目录/worktree（不传时：若当前目录在 Cairn worktree 内则切换到当前 worktree，否则刷新已链接源码）",
+    ),
     python: str = typer.Option("3.12", help="uv tool 目标 Python 版本"),
     restart_daemon: bool = typer.Option(True, "--restart/--no-restart", help="若后台 daemon 正在运行，更新后自动重启"),
 ) -> None:
-    """强制刷新全局 cairn 可编辑安装（同步 pyproject.toml 依赖变更），并按需重启后台 daemon。"""
+    """强制刷新或切换全局 cairn 可编辑安装（支持多 git worktree 自动识别），并按需重启后台 daemon。"""
     uv_bin = shutil.which("uv")
     if not uv_bin:
         console.print("[bold red]✗ 未找到 `uv` 命令，请先确认 uv 已安装并在 PATH 中。[/bold red]")
         raise typer.Exit(code=1)
 
-    repo = source.expanduser().resolve() if source is not None else find_repo_root()
-    if repo is None or not (repo / "pyproject.toml").exists():
+    installed_repo = find_repo_root()
+    cwd_repo = find_cwd_repo_root()
+
+    if source is not None:
+        repo = source.expanduser().resolve()
+        origin = "显式 --source"
+    elif cwd_repo is not None:
+        repo = cwd_repo
+        origin = "当前目录 worktree"
+    elif installed_repo is not None:
+        repo = installed_repo
+        origin = "当前已链接源码"
+    else:
+        repo = None
+        origin = ""
+
+    if repo is None or not (repo / "pyproject.toml").is_file():
         console.print(
-            "[bold red]✗ 无法自动定位 Cairn 源码仓库（未找到 pyproject.toml）。[/bold red]\n"
-            "请显式传入路径：`cairn upgrade --source /path/to/cairn`"
+            "[bold red]✗ 无法定位 Cairn 源码目录（未找到 pyproject.toml）。[/bold red]\n"
+            "请在某个 Cairn worktree 目录内运行 `cairn upgrade`，或显式指定：`cairn upgrade --source /path/to/cairn`"
         )
         raise typer.Exit(code=1)
+
+    if installed_repo is not None and installed_repo != repo:
+        console.print(
+            f"[bold yellow]切换全局 cairn 源码 ({origin})：[/bold yellow]\n"
+            f"  旧路径: [dim]{installed_repo}[/dim]\n"
+            f"  新路径: [bold cyan]{repo}[/bold cyan]"
+        )
+    else:
+        console.print(f"[dim]目标源码 ({origin}): {repo}[/dim]")
 
     _, mgr = _build_daemon_manager()
     st = mgr.status(clean_stale=True)
@@ -873,6 +901,8 @@ def daemon_status() -> None:
         if st.stale_cleaned:
             tbl.add_row("清理记录", "已自动清理残留的过期 PID 文件")
         tbl.add_row("主目录", str(settings.cairn_home))
+        if (src_root := find_repo_root()) is not None:
+            tbl.add_row("当前链接源码", str(src_root))
         tbl.add_row("日志路径", str(mgr.log_file))
         console.print(tbl)
         return
@@ -886,6 +916,8 @@ def daemon_status() -> None:
     tbl.add_row("启动时间", s.started_at)
     tbl.add_row("运行时长", format_uptime(st.uptime_seconds))
     tbl.add_row("主目录", s.cwd)
+    if (src_root := find_repo_root()) is not None:
+        tbl.add_row("当前链接源码", str(src_root))
     tbl.add_row("日志文件", s.log_file)
     console.print(tbl)
 
