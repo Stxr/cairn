@@ -254,9 +254,11 @@ export default function App() {
           <NewsAiView
             cacheItems={cacheData?.items ?? []}
             universeSymbols={cacheData?.universe_symbols ?? []}
+            symbolNames={symbolNameMap}
             strategies={strategiesData?.builtins ?? []}
             aiStatus={strategiesData?.ai_status ?? null}
             onOpenInWorkbench={handleOpenInWorkbench}
+            onResolveSymbolName={rememberSymbolName}
             onAiConfigSaved={() => void loadBootstrap()}
           />
         )}
@@ -279,8 +281,8 @@ export default function App() {
         {activeTab === "system" && (
           <SystemConnectView
             authStatus={authStatus}
-            aiStatus={strategiesData?.ai_status ?? null}
             symbolNames={symbolNameMap}
+            aiStatus={strategiesData?.ai_status ?? null}
             onOpenAuthModal={() => {
               setAuthModalReason(null);
               setAuthModalOpen(true);

@@ -501,17 +501,17 @@ export function BacktestWorkbench({
                 ...strategyGroups.volume_price.map((s) => ({
                   value: s.type,
                   label: s.display_name,
-                  hint: `量价 · ${s.type}`,
+                  hint: "量价",
                 })),
                 ...strategyGroups.ai.map((s) => ({
                   value: s.type,
                   label: s.display_name,
-                  hint: `AI · ${s.type}`,
+                  hint: "AI",
                 })),
                 ...strategyGroups.classic.map((s) => ({
                   value: s.type,
                   label: s.display_name,
-                  hint: `经典 · ${s.type}`,
+                  hint: "经典",
                 })),
               ]}
               onChange={(nextType) => {
@@ -546,31 +546,26 @@ export function BacktestWorkbench({
               <div className="grid grid-cols-3 gap-1.5">
                 <div className="col-span-2">
                   <label className="block text-[10px] text-slate-400 mb-1">推理模型</label>
-                  <select
+                  <Select
                     value={aiModel}
-                    onChange={(e) => setAiModel(e.target.value)}
-                    className="w-full rounded-md border border-slate-700/80 bg-slate-950/90 px-2 py-1 text-[11px] text-slate-100 font-mono-num"
-                  >
-                    {(aiStatus?.available_models ?? ["gemini-4-neon"]).map((m) => (
-                      <option key={m} value={m}>
-                        {m}
-                      </option>
-                    ))}
-                  </select>
+                    options={(aiStatus?.available_models ?? ["gemini-4-neon"]).map((m) => ({ value: m, label: m }))}
+                    onChange={setAiModel}
+                    buttonClassName="px-2 py-1 text-[11px] bg-slate-950/90 font-mono-num"
+                    ariaLabel="推理模型"
+                  />
                 </div>
                 <div>
                   <label className="block text-[10px] text-slate-400 mb-1">思考档位</label>
-                  <select
+                  <Select
                     value={aiThinking}
-                    onChange={(e) => setAiThinking(e.target.value)}
-                    className="w-full rounded-md border border-slate-700/80 bg-slate-950/90 px-2 py-1 text-[11px] text-slate-100 font-mono-num"
-                  >
-                    {(aiStatus?.available_thinking_levels ?? ["low", "medium", "high", "off"]).map((lv) => (
-                      <option key={lv} value={lv}>
-                        {lv}
-                      </option>
-                    ))}
-                  </select>
+                    options={(aiStatus?.available_thinking_levels ?? ["low", "medium", "high", "off"]).map((lv) => ({
+                      value: lv,
+                      label: lv,
+                    }))}
+                    onChange={setAiThinking}
+                    buttonClassName="px-2 py-1 text-[11px] bg-slate-950/90 font-mono-num"
+                    ariaLabel="思考档位"
+                  />
                 </div>
               </div>
               <p className="text-[10px] text-slate-400 leading-relaxed">

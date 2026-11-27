@@ -21,8 +21,8 @@ import type { AiStatus, AuthStatus, DoctorReport, NotifyTestResponse } from "../
 
 interface SystemConnectViewProps {
   authStatus: AuthStatus | null;
-  aiStatus?: AiStatus | null;
   symbolNames?: Record<string, string>;
+  aiStatus?: AiStatus | null;
   onOpenAuthModal: () => void;
   onResolveSymbolName?: (symbol: string, name: string) => void;
   onDataChanged: () => void;
@@ -101,8 +101,8 @@ function parseQuoteLevel(raw: string): ParsedQuoteLevel {
 
 export function SystemConnectView({
   authStatus,
-  aiStatus,
   symbolNames,
+  aiStatus,
   onOpenAuthModal,
   onResolveSymbolName,
   onDataChanged,
@@ -310,17 +310,16 @@ export function SystemConnectView({
               </div>
               <div>
                 <label className="block text-[11px] text-slate-400 mb-1">推理思考档位</label>
-                <select
+                <Select
                   value={aiThinking}
-                  onChange={(e) => setAiThinking(e.target.value)}
-                  className="w-full rounded-lg border border-slate-700/80 bg-slate-900/90 px-2.5 py-1.5 text-xs text-slate-100 font-mono-num focus:border-indigo-400 focus:outline-none"
-                >
-                  {(aiStatus?.available_thinking_levels ?? ["low", "medium", "high", "off"]).map((lv) => (
-                    <option key={lv} value={lv}>
-                      {lv}
-                    </option>
-                  ))}
-                </select>
+                  options={(aiStatus?.available_thinking_levels ?? ["low", "medium", "high", "off"]).map((lv) => ({
+                    value: lv,
+                    label: lv,
+                  }))}
+                  onChange={setAiThinking}
+                  buttonClassName="px-2.5 py-1.5 font-mono-num"
+                  ariaLabel="推理思考档位"
+                />
               </div>
             </div>
 

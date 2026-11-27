@@ -15,6 +15,8 @@ import {
   ThumbsUp,
   TrendingUp,
 } from "lucide-react";
+import { Select } from "../components/ui/Select";
+import { SymbolInput } from "../components/ui/SymbolInput";
 import { api, formatIsoShort, marketBadgeStyle } from "../lib/api";
 import type {
   AiAnalysisResponse,
@@ -30,9 +32,11 @@ import type {
 interface NewsAiViewProps {
   cacheItems: CacheItem[];
   universeSymbols: UniverseSymbolItem[];
+  symbolNames?: Record<string, string>;
   strategies: StrategyMeta[];
   aiStatus: AiStatus | null;
   onOpenInWorkbench: (preset: WorkbenchPreset) => void;
+  onResolveSymbolName?: (symbol: string, name: string) => void;
   onAiConfigSaved?: () => void;
 }
 
@@ -54,9 +58,11 @@ function tempBarColor(temp: number): string {
 export function NewsAiView({
   cacheItems,
   universeSymbols,
+  symbolNames,
   strategies,
   aiStatus,
   onOpenInWorkbench,
+  onResolveSymbolName,
   onAiConfigSaved,
 }: NewsAiViewProps) {
   const [symbol, setSymbol] = useState<string>(
@@ -196,23 +202,19 @@ export function NewsAiView({
           </div>
 
           <div className="flex items-center gap-2 ml-auto sm:ml-4">
-            <input
-              list="cairn-intel-symbols"
+            <SymbolInput
+              className="w-56"
+              inputClassName="py-1.5"
               value={symbol}
-              onChange={(e) => setSymbol(e.target.value.toUpperCase())}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") void fetchIntel(symbol, false);
+              symbolName={symbolNames?.[symbol.trim().toUpperCase()]}
+              onChange={setSymbol}
+              onSelectItem={(item) => {
+                if (item.name) onResolveSymbolName?.(item.symbol, item.name);
+                void fetchIntel(item.symbol, false);
               }}
-              placeholder="输入标的如 700.HK / NVDA.US"
-              className="w-40 rounded-lg border border-slate-700/80 bg-slate-900/90 px-3 py-1.5 text-xs text-slate-100 font-mono-num focus:border-cyan-500 focus:outline-none"
+              onCatalogSynced={onAiConfigSaved}
+              placeholder="输入代码或名称如 工业富联 / AMD"
             />
-            <datalist id="cairn-intel-symbols">
-              {quickSymbols.map((s) => (
-                <option key={s.symbol} value={s.symbol}>
-                  {s.name}
-                </option>
-              ))}
-            </datalist>
             <button
               type="button"
               disabled={intelLoading}
@@ -407,51 +409,47 @@ export function NewsAiView({
             </div>
             <span className="px-2 py-0.5 rounded-full text-[10px] font-mono-num bg-indigo-500/15 text-indigo-300 border border-indigo-500/30">
               {symbol}
+              {symbolNames?.[symbol.trim().toUpperCase()] ? (
+                <span className="ml-1 font-sans text-indigo-200/80">
+                  {symbolNames[symbol.trim().toUpperCase()]}
+                </span>
+              ) : null}
             </span>
           </div>
 
           <div className="grid grid-cols-3 gap-2">
             <div>
               <label className="block text-[11px] text-slate-400 mb-1">分析模型</label>
-              <select
+              <Select
                 value={aiModel}
-                onChange={(e) => setAiModel(e.target.value)}
-                className="w-full rounded-lg border border-slate-700/80 bg-slate-900/90 px-2 py-1.5 text-xs text-slate-100 font-mono-num focus:border-indigo-400 focus:outline-none"
-              >
-                {(aiStatus?.available_models ?? ["gemini-4-neon"]).map((m) => (
-                  <option key={m} value={m}>
-                    {m}
-                  </option>
-                ))}
-              </select>
+                options={(aiStatus?.available_models ?? ["gemini-4-neon"]).map((m) => ({ value: m, label: m }))}
+                onChange={setAiModel}
+                buttonClassName="px-2.5 py-1.5 font-mono-num"
+                ariaLabel="分析模型"
+              />
             </div>
             <div>
               <label className="block text-[11px] text-slate-400 mb-1">思考档位</label>
-              <select
+              <Select
                 value={aiThinking}
-                onChange={(e) => setAiThinking(e.target.value)}
-                className="w-full rounded-lg border border-slate-700/80 bg-slate-900/90 px-2 py-1.5 text-xs text-slate-100 font-mono-num focus:border-indigo-400 focus:outline-none"
-              >
-                {(aiStatus?.available_thinking_levels ?? ["low", "medium", "high", "off"]).map((lv) => (
-                  <option key={lv} value={lv}>
-                    {lv}
-                  </option>
-                ))}
-              </select>
+                options={(aiStatus?.available_thinking_levels ?? ["low", "medium", "high", "off"]).map((lv) => ({
+                  value: lv,
+                  label: lv,
+                }))}
+                onChange={setAiThinking}
+                buttonClassName="px-2.5 py-1.5 font-mono-num"
+                ariaLabel="思考档位"
+              />
             </div>
             <div>
               <label className="block text-[11px] text-slate-400 mb-1">量价周期</label>
-              <select
+              <Select
                 value={aiPeriod}
-                onChange={(e) => setAiPeriod(e.target.value as Period)}
-                className="w-full rounded-lg border border-slate-700/80 bg-slate-900/90 px-2 py-1.5 text-xs text-slate-100 font-mono-num focus:border-indigo-400 focus:outline-none"
-              >
-                {(["1m", "5m", "15m", "30m", "1h", "day"] as Period[]).map((p) => (
-                  <option key={p} value={p}>
-                    {p}
-                  </option>
-                ))}
-              </select>
+                options={(["1m", "5m", "15m", "30m", "1h", "day"] as Period[]).map((p) => ({ value: p, label: p }))}
+                onChange={setAiPeriod}
+                buttonClassName="px-2.5 py-1.5 font-mono-num"
+                ariaLabel="量价周期"
+              />
             </div>
           </div>
 
