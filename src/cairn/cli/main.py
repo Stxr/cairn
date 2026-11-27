@@ -39,6 +39,7 @@ from cairn.notify.dispatcher import (
     MacOSNotifier,
     SignalDispatcher,
 )
+from cairn.notify.cards import QuoteSnapshot
 from cairn.notify.lark_bot import LarkAppNotifier, LarkCommandRouter, LarkWsBot
 from cairn.strategy import STRATEGY_REGISTRY, create_strategy
 
@@ -105,21 +106,27 @@ def _allowed_open_ids(settings: CairnSettings) -> set[str]:
 
 
 async def _make_quote_fetcher(settings: CairnSettings):
-    """Build an async live-quote lookup helper over Longbridge HTTP transport (no extra WS)."""
+    """Build an async structured live-quote helper over Longbridge HTTP transport (no extra WS)."""
     cfg, _ = await build_sdk_config_and_http(settings, use_http_pull=True)
     qctx = AsyncQuoteContext.create(cfg)
 
-    async def _fetch(symbol: str) -> str:
-        quotes = await qctx.quote([symbol.upper()])
+    async def _fetch(symbol: str) -> QuoteSnapshot | None:
+        sym = symbol.upper()
+        quotes = await qctx.quote([sym])
         if not quotes:
-            return f"未找到标的 {symbol} 的行情数据"
+            return None
         q = quotes[0]
-        return (
-            f"{q.symbol} 实时快照\n"
-            f"最新价: {q.last_done} | 昨收: {q.prev_close}\n"
-            f"今开: {q.open} | 最高: {q.high} | 最低: {q.low}\n"
-            f"成交量(原值): {q.volume:,} | 成交额: {q.turnover}\n"
-            f"行情时间: {q.timestamp}"
+        return QuoteSnapshot(
+            symbol=q.symbol.upper(),
+            market=Market.from_symbol(q.symbol),
+            last_done=float(q.last_done),
+            prev_close=float(q.prev_close),
+            open=float(q.open),
+            high=float(q.high),
+            low=float(q.low),
+            volume=int(q.volume),
+            turnover=float(q.turnover),
+            timestamp_str=str(q.timestamp),
         )
 
     return _fetch

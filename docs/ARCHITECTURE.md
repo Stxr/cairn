@@ -34,7 +34,7 @@ flowchart TB
         STRAT["strategy/<br/>(统一 BaseStrategy.on_bar)"]
         BT["backtest/<br/>(三地规则回测 + SVG HTML报告)"]
         HUB["live/quote_hub.py<br/>(Confirmed 1m Bar 实时中心)"]
-        DISP["notify/dispatcher.py + lark_bot.py<br/>(飞书 / 终端 / macOS + 冷却/静默)"]
+        DISP["notify/dispatcher.py + lark_bot.py + cards.py<br/>(飞书 Card 2.0 / 终端 / macOS + 冷却/静默)"]
         OMS["execution/risk.py + oms.py<br/>(A股硬拦截 + 港美股事前风控)"]
     end
 
@@ -74,7 +74,7 @@ cairn/
 │   ├── data/                   # quota.py (SQLite WAL + 双限流), storage.py (Parquet+DuckDB), syncer.py
 │   ├── strategy/               # base.py + builtins/{ema_cross, rsi_reversion, orb_breakout}.py
 │   ├── backtest/               # market_rules.py, engine.py, metrics.py (含 HTML SVG 报告)
-│   ├── notify/                 # dispatcher.py (Console/macOS/Webhook), lark_bot.py (lark-oapi + WS)
+│   ├── notify/                 # cards.py (Card 2.0 卡片/原生表格), dispatcher.py, lark_bot.py (lark-oapi + WS)
 │   ├── execution/              # risk.py (A股硬禁/美股合规), oms.py (幂等下单/TradePush)
 │   ├── live/                   # quote_hub.py (单 WS 预热/实盘落盘/A股延迟告警)
 │   └── cli/                    # main.py (cairn 命令入口)

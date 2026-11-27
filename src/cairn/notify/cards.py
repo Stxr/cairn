@@ -1,0 +1,539 @@
+"""Feishu Card 2.0 builders for Cairn trading signals and interactive bot replies.
+
+Follows Feishu Card 2.0 schema (`"schema": "2.0"`):
+- Uses `column_set` (`flex_mode="none"`, `width="weighted"`) for KPI metric cards.
+- Uses `div.fields` (`is_short=True`) for clean two-column key-value details.
+- Places native `table` components strictly at root `body.elements` with `width_mode="fill"`.
+- Uses Card 2.0 button `behaviors: [{"type": "callback", "value": {...}}]` instead of 1.0 `action`.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any
+from zoneinfo import ZoneInfo
+
+from cairn.core.models import Market, Signal, SignalSide
+
+SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
+
+
+@dataclass(frozen=True)
+class QuoteSnapshot:
+    symbol: str
+    market: Market
+    last_done: float
+    prev_close: float
+    open: float
+    high: float
+    low: float
+    volume: int
+    turnover: float
+    timestamp_str: str
+
+    @property
+    def change_value(self) -> float:
+        return self.last_done - self.prev_close
+
+    @property
+    def change_pct(self) -> float:
+        if self.prev_close <= 0:
+            return 0.0
+        return (self.last_done - self.prev_close) / self.prev_close * 100.0
+
+
+def fmt_compact_amount(value: float) -> str:
+    abs_v = abs(value)
+    if abs_v >= 1e8:
+        return f"{value / 1e8:.2f} 亿"
+    if abs_v >= 1e4:
+        return f"{value / 1e4:.2f} 万"
+    return f"{value:,.2f}"
+
+
+def fmt_compact_volume(volume: int, market: Market) -> str:
+    unit = "手" if market == Market.CN else "股"
+    if volume >= 100_000_000:
+        return f"{volume / 1e8:.2f} 亿{unit}"
+    if volume >= 10_000:
+        return f"{volume / 1e4:.2f} 万{unit}"
+    return f"{volume:,} {unit}"
+
+
+def _card_shell(
+    *,
+    title: str,
+    subtitle: str = "",
+    template: str = "blue",
+    tags: list[tuple[str, str]] | None = None,
+    elements: list[dict[str, Any]],
+    width_mode: str = "default",
+    summary: str = "",
+) -> dict[str, Any]:
+    header: dict[str, Any] = {
+        "title": {"tag": "plain_text", "content": title},
+        "template": template,
+    }
+    if subtitle:
+        header["subtitle"] = {"tag": "plain_text", "content": subtitle}
+    if tags:
+        header["text_tag_list"] = [
+            {
+                "tag": "text_tag",
+                "text": {"tag": "plain_text", "content": label},
+                "color": color,
+            }
+            for label, color in tags[:3]
+        ]
+
+    config: dict[str, Any] = {
+        "update_multi": True,
+        "width_mode": width_mode,
+    }
+    if summary:
+        config["summary"] = {"content": summary}
+
+    return {
+        "schema": "2.0",
+        "config": config,
+        "header": header,
+        "body": {
+            "direction": "vertical",
+            "padding": "12px 12px 16px 12px",
+            "vertical_spacing": "12px",
+            "elements": elements,
+        },
+    }
+
+
+def _kpi_row(items: list[tuple[str, str, str | None]]) -> dict[str, Any]:
+    """Render 2–3 KPI metric blocks in a weighted column_set."""
+    cols: list[dict[str, Any]] = []
+    for label, value, color in items:
+        val_md = f"## <font color='{color}'>{value}</font>" if color else f"## {value}"
+        cols.append(
+            {
+                "tag": "column",
+                "width": "weighted",
+                "weight": 1,
+                "background_style": "grey-50",
+                "padding": "10px 8px 10px 8px",
+                "vertical_spacing": "2px",
+                "elements": [
+                    {"tag": "markdown", "content": val_md, "text_align": "center"},
+                    {
+                        "tag": "markdown",
+                        "content": f"<font color='grey'>{label}</font>",
+                        "text_align": "center",
+                        "text_size": "notation",
+                    },
+                ],
+            }
+        )
+    return {
+        "tag": "column_set",
+        "flex_mode": "none",
+        "horizontal_spacing": "8px",
+        "columns": cols,
+    }
+
+
+def _fields_div(pairs: list[tuple[str, str]], *, short: bool = True) -> dict[str, Any]:
+    return {
+        "tag": "div",
+        "fields": [
+            {
+                "is_short": short,
+                "text": {"tag": "lark_md", "content": f"**{k}**\n{v}"},
+            }
+            for k, v in pairs
+        ],
+    }
+
+
+def _button_row(buttons: list[dict[str, Any]]) -> dict[str, Any]:
+    return {
+        "tag": "column_set",
+        "flex_mode": "none",
+        "horizontal_spacing": "8px",
+        "columns": [
+            {
+                "tag": "column",
+                "width": "weighted",
+                "weight": 1,
+                "elements": [btn],
+            }
+            for btn in buttons
+        ],
+    }
+
+
+def _cb_button(label: str, value: dict[str, Any], *, btn_type: str = "default") -> dict[str, Any]:
+    return {
+        "tag": "button",
+        "text": {"tag": "plain_text", "content": label},
+        "type": btn_type,
+        "width": "fill",
+        "behaviors": [{"type": "callback", "value": value}],
+    }
+
+
+def build_signal_card(signal: Signal) -> dict[str, Any]:
+    """Card 2.0 trading signal alert with KPI strip, indicators, and ack/mute callbacks."""
+    local_time = signal.timestamp.astimezone(SHANGHAI_TZ).strftime("%Y-%m-%d %H:%M:%S CST")
+    is_buy = signal.side == SignalSide.BUY
+    template = "green" if is_buy else "red"
+    accent = "green" if is_buy else "red"
+    side_text = "买入 BUY" if is_buy else "卖出 SELL"
+    mode_tag = ("A股只读信号", "neutral") if signal.market == Market.CN else ("策略信号", accent)
+
+    ind_items = list(signal.indicators.items())
+    first_ind_label, first_ind_val = (
+        (ind_items[0][0], str(ind_items[0][1])) if ind_items else ("信号强度", f"{signal.strength:.2f}")
+    )
+
+    elements: list[dict[str, Any]] = [
+        _kpi_row(
+            [
+                ("触发价格", f"{signal.price:.4f}", accent),
+                ("信号方向", side_text, accent),
+                (first_ind_label, first_ind_val, None),
+            ]
+        ),
+        _fields_div(
+            [
+                ("策略名称", f"`{signal.strategy}`"),
+                ("K 线周期", f"{signal.market.value} · `{signal.period.value}`"),
+                ("触发原因", signal.reason),
+                (
+                    "指标快照",
+                    " · ".join(f"`{k}={v}`" for k, v in ind_items) if ind_items else "无",
+                ),
+            ]
+        ),
+        _button_row(
+            [
+                _cb_button(
+                    "已知悉",
+                    {"action": "ack", "symbol": signal.symbol, "signal_id": signal.signal_id},
+                    btn_type="primary_filled",
+                ),
+                _cb_button(
+                    f"静默 {signal.symbol} 1小时",
+                    {"action": "mute_1h", "symbol": signal.symbol, "signal_id": signal.signal_id},
+                    btn_type="default",
+                ),
+            ]
+        ),
+    ]
+    return _card_shell(
+        title=f"Cairn 交易信号 · {signal.symbol}",
+        subtitle=f"{local_time} · {signal.strategy}",
+        template=template,
+        tags=[(f"{signal.market.value} · {signal.period.value}", accent), mode_tag],
+        elements=elements,
+        summary=f"[Cairn] {side_text} {signal.symbol} @ {signal.price:.4f}",
+    )
+
+
+def build_ping_card(open_id: str, chat_id: str) -> dict[str, Any]:
+    elements: list[dict[str, Any]] = [
+        _fields_div(
+            [
+                ("你的 open_id（私聊推送用）", f"`{open_id or '-'}`"),
+                ("当前 chat_id（群聊推送用）", f"`{chat_id or '-'}`"),
+            ],
+            short=False,
+        ),
+        {
+            "tag": "markdown",
+            "content": "<font color='grey'>将上述 open_id 或 chat_id 填入 `.env` 的 `CAIRN_FEISHU_RECEIVE_ID`，即可接收实时交易信号卡片。发送 `/help` 查看全部指令。</font>",
+            "text_size": "notation",
+        },
+    ]
+    return _card_shell(
+        title="Cairn · 飞书长连接在线",
+        subtitle="WebSocket 双向通信正常（无需公网 IP）",
+        template="green",
+        tags=[("ONLINE", "green")],
+        elements=elements,
+        summary="Cairn 飞书 WebSocket 长连接在线",
+    )
+
+
+def build_help_card() -> dict[str, Any]:
+    table_el: dict[str, Any] = {
+        "tag": "table",
+        "page_size": 10,
+        "row_height": "low",
+        "header_style": {
+            "text_align": "left",
+            "text_size": "normal",
+            "background_style": "grey",
+            "bold": True,
+            "lines": 1,
+        },
+        "columns": [
+            {"name": "cmd", "display_name": "指令", "data_type": "lark_md", "width": "130px"},
+            {"name": "desc", "display_name": "功能说明", "data_type": "text", "width": "auto"},
+            {"name": "example", "display_name": "示例", "data_type": "lark_md", "width": "150px"},
+        ],
+        "rows": [
+            {"cmd": "**/ping**", "desc": "连通检测与身份 ID 查询", "example": "`/ping`"},
+            {"cmd": "**/status**", "desc": "运行模式、配额与缓存总览", "example": "`/status` 或 `状态`"},
+            {"cmd": "**/quote**", "desc": "港/美/A 三地实时行情卡片", "example": "`/quote AAPL.US`"},
+            {"cmd": "**/cache**", "desc": "本地 Parquet 分钟线缓存清单", "example": "`/cache` 或 `缓存`"},
+            {"cmd": "**/quota**", "desc": "当月免费独立标的配额账本", "example": "`/quota` 或 `配额`"},
+            {"cmd": "**/pause**", "desc": "暂停实时信号推送（缓存照常）", "example": "`/pause`"},
+            {"cmd": "**/resume**", "desc": "恢复实时信号推送", "example": "`/resume`"},
+        ],
+    }
+    return _card_shell(
+        title="Cairn（叠石量化）指令手册",
+        subtitle="私聊直接发送，群聊 @机器人 后发送",
+        template="blue",
+        tags=[("HK · US · CN", "blue")],
+        elements=[table_el],
+        width_mode="fill",
+        summary="Cairn 飞书指令手册",
+    )
+
+
+def build_status_card(
+    *,
+    execution_mode: str,
+    paused: bool,
+    quota_used: int,
+    quota_budget: int,
+    cache_mb: float,
+    subscribed_count: int = 0,
+    bars_received: int = 0,
+) -> dict[str, Any]:
+    push_label = "已暂停" if paused else "运行中"
+    push_color = "orange" if paused else "green"
+    toggle_label = "恢复信号推送" if paused else "暂停信号推送"
+
+    elements: list[dict[str, Any]] = [
+        _kpi_row(
+            [
+                ("本月免费配额", f"{quota_used}/{quota_budget}", "blue"),
+                ("本地分钟线缓存", f"{cache_mb:.2f} MB", "turquoise"),
+                ("信号推送状态", push_label, push_color),
+            ]
+        ),
+        _fields_div(
+            [
+                ("执行模式", f"`{execution_mode}`"),
+                ("A 股安全边界", "硬锁定 `SIGNAL_ONLY`"),
+                ("实时订阅路数", f"{subscribed_count} 路"),
+                ("本次已收 Bar", f"{bars_received:,} 根"),
+            ]
+        ),
+        _button_row(
+            [
+                _cb_button(toggle_label, {"action": "toggle_pause"}, btn_type="primary_filled" if paused else "default"),
+                _cb_button("刷新状态", {"action": "refresh_status"}, btn_type="default"),
+            ]
+        ),
+    ]
+    return _card_shell(
+        title="Cairn 系统运行状态",
+        subtitle="港股 / 美股 / A 股三地量化监控与缓存中心",
+        template="orange" if paused else "blue",
+        tags=[(push_label, push_color), (execution_mode.upper(), "neutral")],
+        elements=elements,
+        summary=f"Cairn 状态: {push_label} · 配额 {quota_used}/{quota_budget}",
+    )
+
+
+def build_quote_card(q: QuoteSnapshot) -> dict[str, Any]:
+    chg = q.change_value
+    pct = q.change_pct
+    if chg > 0:
+        template, accent, sign = "green", "green", "+"
+    elif chg < 0:
+        template, accent, sign = "red", "red", ""
+    else:
+        template, accent, sign = "blue", "blue", ""
+
+    elements: list[dict[str, Any]] = [
+        _kpi_row(
+            [
+                ("最新价", f"{q.last_done:.3f}", accent),
+                ("涨跌幅", f"{sign}{pct:.2f}%", accent),
+                ("涨跌额", f"{sign}{chg:.3f}", accent),
+            ]
+        ),
+        _fields_div(
+            [
+                ("今开", f"{q.open:.3f}"),
+                ("昨收", f"{q.prev_close:.3f}"),
+                ("最高", f"{q.high:.3f}"),
+                ("最低", f"{q.low:.3f}"),
+                ("成交量", fmt_compact_volume(q.volume, q.market)),
+                ("成交额", fmt_compact_amount(q.turnover)),
+            ]
+        ),
+        _button_row(
+            [
+                _cb_button(
+                    f"刷新 {q.symbol} 行情",
+                    {"action": "refresh_quote", "symbol": q.symbol},
+                    btn_type="primary_filled",
+                )
+            ]
+        ),
+    ]
+    return _card_shell(
+        title=f"{q.symbol} 实时行情快照",
+        subtitle=f"行情时间：{q.timestamp_str}",
+        template=template,
+        tags=[(q.market.value, "blue"), (f"{sign}{pct:.2f}%", accent)],
+        elements=elements,
+        summary=f"{q.symbol} {q.last_done:.3f} ({sign}{pct:.2f}%)",
+    )
+
+
+def build_cache_card(rows: list[dict[str, Any]], cache_mb: float) -> dict[str, Any]:
+    total_bars = sum(int(r.get("bar_count", 0)) for r in rows)
+    elements: list[dict[str, Any]] = [
+        _kpi_row(
+            [
+                ("缓存标的数", str(len(rows)), "blue"),
+                ("总 K 线根数", f"{total_bars:,}", "turquoise"),
+                ("Parquet 磁盘占用", f"{cache_mb:.2f} MB", None),
+            ]
+        )
+    ]
+    if rows:
+        table_rows = [
+            {
+                "symbol": f"**{r['symbol']}**",
+                "period": f"{r['period']} / {r['session']}",
+                "bars": int(r["bar_count"]),
+                "span": f"{(r.get('earliest_ts') or '-')[:10]} ~ {(r.get('latest_ts') or '-')[:10]}",
+            }
+            for r in rows[:30]
+        ]
+        elements.append(
+            {
+                "tag": "table",
+                "page_size": 10,
+                "row_height": "low",
+                "header_style": {
+                    "text_align": "left",
+                    "text_size": "normal",
+                    "background_style": "grey",
+                    "bold": True,
+                    "lines": 1,
+                },
+                "columns": [
+                    {"name": "symbol", "display_name": "标的", "data_type": "lark_md", "width": "120px"},
+                    {"name": "period", "display_name": "周期/时段", "data_type": "text", "width": "110px"},
+                    {
+                        "name": "bars",
+                        "display_name": "K线数",
+                        "data_type": "number",
+                        "width": "90px",
+                        "horizontal_align": "right",
+                        "format": {"precision": 0, "separator": True},
+                    },
+                    {"name": "span", "display_name": "本地覆盖区间 (UTC)", "data_type": "text", "width": "auto"},
+                ],
+                "rows": table_rows,
+            }
+        )
+    else:
+        elements.append(
+            {
+                "tag": "markdown",
+                "content": "<font color='grey'>本地缓存为空，请先运行 `uv run cairn sync` 增量同步。</font>",
+            }
+        )
+
+    return _card_shell(
+        title="Cairn 本地分钟线缓存库",
+        subtitle="Parquet (Zstd) + DuckDB 确定性缓存 · 历史不重复消耗 API",
+        template="blue",
+        tags=[("CACHE", "blue")],
+        elements=elements,
+        width_mode="fill",
+        summary=f"本地缓存 {len(rows)} 标的 · {total_bars:,} 根 K 线 · {cache_mb:.2f} MB",
+    )
+
+
+def build_quota_card(month: str, rows: list[dict[str, Any]], budget: int) -> dict[str, Any]:
+    used = len(rows)
+    remaining = max(budget - used, 0)
+    elements: list[dict[str, Any]] = [
+        _kpi_row(
+            [
+                ("本月已用标的", str(used), "blue"),
+                ("安全预算上限", str(budget), None),
+                ("剩余可用额度", str(remaining), "green" if remaining > 50 else "orange"),
+            ]
+        )
+    ]
+    if rows:
+        elements.append(
+            {
+                "tag": "table",
+                "page_size": 10,
+                "row_height": "low",
+                "header_style": {
+                    "text_align": "left",
+                    "text_size": "normal",
+                    "background_style": "grey",
+                    "bold": True,
+                    "lines": 1,
+                },
+                "columns": [
+                    {"name": "symbol", "display_name": "标的", "data_type": "lark_md", "width": "120px"},
+                    {
+                        "name": "calls",
+                        "display_name": "本月调用",
+                        "data_type": "number",
+                        "width": "90px",
+                        "horizontal_align": "right",
+                        "format": {"precision": 0},
+                    },
+                    {"name": "first", "display_name": "首次查询 (UTC)", "data_type": "text", "width": "auto"},
+                    {"name": "last", "display_name": "最近查询 (UTC)", "data_type": "text", "width": "auto"},
+                ],
+                "rows": [
+                    {
+                        "symbol": f"**{r['symbol']}**",
+                        "calls": int(r["query_count"]),
+                        "first": str(r["first_seen_at"])[:16].replace("T", " "),
+                        "last": str(r["last_seen_at"])[:16].replace("T", " "),
+                    }
+                    for r in rows[:30]
+                ],
+            }
+        )
+    return _card_shell(
+        title=f"免费历史 K 线配额账本 · {month}",
+        subtitle="同月重复查询同一标的只计 1 次额度，自然月自动重置",
+        template="blue",
+        tags=[(f"{used}/{budget}", "blue")],
+        elements=elements,
+        width_mode="fill",
+        summary=f"本月配额 {used}/{budget}",
+    )
+
+
+def build_notice_card(
+    title: str,
+    message: str,
+    *,
+    template: str = "blue",
+    subtitle: str = "",
+) -> dict[str, Any]:
+    return _card_shell(
+        title=title,
+        subtitle=subtitle,
+        template=template,
+        elements=[{"tag": "markdown", "content": message}],
+        width_mode="compact",
+        summary=title,
+    )
