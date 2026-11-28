@@ -1,6 +1,5 @@
 import { useEffect, useRef, useState } from "react";
 import {
-  AlertTriangle,
   CheckCircle2,
   Copy,
   ExternalLink,
@@ -11,7 +10,9 @@ import {
   X,
 } from "lucide-react";
 import { api } from "../lib/api";
+import { Alert } from "./ui/Alert";
 import { Select, type SelectOption } from "./ui/Select";
+import { toast } from "./ui/Toast";
 import type { AuthStatus } from "../types/api";
 
 const MODAL_REGION_OPTIONS: SelectOption<string>[] = [
@@ -132,6 +133,7 @@ export function AuthConnectModal({
       const next = await api.cancelOAuth();
       setStatus(next);
       openedUrlRef.current = null;
+      toast.info("已取消当前 OAuth 授权流程");
     } catch {
       // ignore
     }
@@ -213,9 +215,9 @@ export function AuthConnectModal({
 
         <div className="p-5 space-y-4">
           {reasonMessage && (
-            <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-200">
+            <Alert tone="warning" compact>
               {reasonMessage}
-            </div>
+            </Alert>
           )}
 
           {/* Mode Tabs */}
@@ -298,6 +300,7 @@ export function AuthConnectModal({
                       onClick={() => {
                         void navigator.clipboard.writeText(authUrl);
                         setCopied(true);
+                        toast.info("已复制授权链接到剪贴板");
                         window.setTimeout(() => setCopied(false), 1800);
                       }}
                       className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-slate-200 hover:bg-slate-800 transition cursor-pointer"
@@ -416,10 +419,9 @@ export function AuthConnectModal({
           )}
 
           {error && (
-            <div className="flex items-start gap-2 rounded-lg border border-rose-500/35 bg-rose-500/10 px-3 py-2.5 text-xs text-rose-200">
-              <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
-              <span>{error}</span>
-            </div>
+            <Alert tone="error" compact dismissible onDismiss={() => setError(null)}>
+              {error}
+            </Alert>
           )}
         </div>
       </div>

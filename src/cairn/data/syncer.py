@@ -30,6 +30,7 @@ class SyncReport:
     new_quota_consumed: bool
     history_floor_date: str | None = None
     note: str = ""
+    source: str = "longbridge"
 
 
 class HistorySyncer:

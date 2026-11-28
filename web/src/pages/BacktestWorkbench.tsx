@@ -1,11 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
-  AlertTriangle,
   ArrowDownRight,
   ArrowUpRight,
   BarChart3,
-  CloudDownload,
   ExternalLink,
   LineChart,
   Loader2,
@@ -24,6 +22,7 @@ import { HelpPopover } from "../components/ui/HelpPopover";
 import { KpiCard } from "../components/ui/KpiCard";
 import { Select, type SelectOption } from "../components/ui/Select";
 import { SymbolInput } from "../components/ui/SymbolInput";
+import { toast } from "../components/ui/Toast";
 import {
   api,
   cleanLongbridgeText,
@@ -42,7 +41,6 @@ import type {
   NewsContentItem,
   Period,
   StrategyMeta,
-  SyncInfo,
   TradeSessionFilter,
   UniverseSymbolItem,
   WorkbenchPreset,
@@ -147,8 +145,6 @@ export function BacktestWorkbench({
   const runSeqRef = useRef<number>(0);
 
   const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [syncNotice, setSyncNotice] = useState<SyncInfo | null>(null);
   const [result, setResult] = useState<BacktestRunResponse | null>(null);
   const [tableTab, setTableTab] = useState<"roundtrips" | "fills" | "news">("roundtrips");
   const [sideFilter, setSideFilter] = useState<"ALL" | "BUY" | "SELL">("ALL");
@@ -254,8 +250,6 @@ export function BacktestWorkbench({
     if (!sym) return;
     const seq = ++runSeqRef.current;
     setLoading(true);
-    setError(null);
-    setSyncNotice(null);
     try {
       const daysVal =
         daysPreset === "all" || daysPreset === "custom" ? null : Number(daysPreset);
@@ -278,7 +272,12 @@ export function BacktestWorkbench({
       if (runSeqRef.current !== seq) return;
       setResult(data);
       if (data.sync_info?.synced) {
-        setSyncNotice(data.sync_info);
+        toast.success(`已自动同步 ${data.sync_info.fetched_bars.toLocaleString()} 根 K 线`, {
+          description: `${data.sync_info.api_calls} 次 API · ${
+            data.sync_info.new_quota_consumed ? "新占 1 个月度标的配额" : "复用本月配额"
+          }，已写入本地缓存`,
+          duration: 5000,
+        });
         onDataChanged?.();
       }
       if (override?.focusTime) {
@@ -288,7 +287,7 @@ export function BacktestWorkbench({
       }
     } catch (err) {
       if (runSeqRef.current !== seq) return;
-      setError(err instanceof Error ? err.message : String(err));
+      toast.error(err instanceof Error ? err.message : String(err));
     } finally {
       if (runSeqRef.current === seq) {
         setLoading(false);
@@ -725,19 +724,6 @@ export function BacktestWorkbench({
 
       {/* Main Research Workspace */}
       <div className="xl:col-span-9 space-y-5 min-w-0">
-        {syncNotice && (
-          <div className="flex items-start gap-2.5 rounded-xl border border-emerald-500/35 bg-emerald-500/10 px-4 py-3 text-xs text-emerald-200">
-            <CloudDownload className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
-            <span>
-              本地原无缓存，已自动通过 Longbridge HTTP 同步{" "}
-              <strong className="font-mono-num">{syncNotice.fetched_bars.toLocaleString()}</strong> 根 K 线（
-              <strong className="font-mono-num">{syncNotice.api_calls}</strong> 次 API，
-              {syncNotice.new_quota_consumed ? "新占 1 个月度标的配额" : "复用本月配额"}
-              ）并写入本地 Parquet 缓存，后续回测零请求。
-            </span>
-          </div>
-        )}
-
         {result?.ai_stats && (
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-indigo-500/35 bg-indigo-500/10 px-4 py-2.5 text-xs text-indigo-200">
             <div className="inline-flex items-center gap-2">
@@ -755,13 +741,6 @@ export function BacktestWorkbench({
               <span className="text-rose-300">SELL {result.ai_stats.sell_votes}</span>
               <span className="text-slate-400">HOLD {result.ai_stats.hold_votes}</span>
             </div>
-          </div>
-        )}
-
-        {error && (
-          <div className="flex items-start gap-2.5 rounded-xl border border-rose-500/35 bg-rose-500/10 px-4 py-3 text-xs text-rose-200">
-            <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
-            <span>{error}</span>
           </div>
         )}
 

@@ -119,6 +119,12 @@ GEMINI_API_KEY=
 GEMINI_MODEL=gemini-4-neon
 CAIRN_AI_THINKING_LEVEL=medium
 
+TUSHARE_TOKEN=
+TUSHARE_HTTP_URL=https://api.tushare.pro
+
+CAIRN_BACKUP_REMOTE=gdrive:cairn-backup
+CAIRN_BACKUP_INTERVAL_HOURS=6
+
 CAIRN_DATA_DIR=data
 CAIRN_LOGS_DIR=logs
 CAIRN_REPORTS_DIR=reports
@@ -253,6 +259,14 @@ class CairnSettings(BaseSettings):
     gemini_api_key: str = Field(default="", alias="GEMINI_API_KEY")
     gemini_model: str = Field(default="gemini-4-neon", alias="GEMINI_MODEL")
     cairn_ai_thinking_level: str = Field(default="medium", alias="CAIRN_AI_THINKING_LEVEL")
+
+    # Optional Tushare / compatible HTTP proxy (for A-share macro, ETF shares, long-horizon daily/min archives)
+    tushare_token: str = Field(default="", alias="TUSHARE_TOKEN")
+    tushare_http_url: str = Field(default="https://api.tushare.pro", alias="TUSHARE_HTTP_URL")
+
+    # Optional Cloud Backup (rclone -> Google Drive incremental backup + macOS launchd schedule)
+    cairn_backup_remote: str = Field(default="gdrive:cairn-backup", alias="CAIRN_BACKUP_REMOTE")
+    cairn_backup_interval_hours: int = Field(default=6, alias="CAIRN_BACKUP_INTERVAL_HOURS")
 
     # Paths (relative paths resolve against cairn_home, never arbitrary CWD)
     cairn_data_dir: Path = Field(default=Path("data"), alias="CAIRN_DATA_DIR")

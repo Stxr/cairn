@@ -19,6 +19,7 @@
 - Web 可视化工作台指南：[`docs/WEB_UI.md`](docs/WEB_UI.md)
 - Longbridge OpenAPI / SDK 调研参考：[`docs/LONGBRIDGE_RESEARCH.md`](docs/LONGBRIDGE_RESEARCH.md)
 - 飞书自建应用 + WebSocket 接入指南：[`docs/FEISHU_BOT_SETUP.md`](docs/FEISHU_BOT_SETUP.md)
+- 后台数据同步与云端备份运维指南：[`docs/OPERATIONS.md`](docs/OPERATIONS.md)
 
 ## 快速开始
 

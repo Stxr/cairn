@@ -643,6 +643,51 @@ async def test_three_adapter_watchlist_web_cli_feishu(tmp_path: Path, monkeypatc
     assert "NVDA.US" not in final_syms
     assert "601138.SH" not in final_syms
 
+    # 4. Batch add / batch remove via shared WatchlistService -> Web API & CLI
+    r_badd = client.post(
+        "/api/watchlist/batch",
+        json={
+            "items": [
+                {"symbol": "nvda.us"},
+                {"symbol": "601138.sh"},
+                {"symbol": "9988.HK"},  # already exists
+                {"symbol": "INVALID_CODE"},  # invalid
+            ]
+        },
+    )
+    assert r_badd.status_code == 200, r_badd.text
+    d_badd = r_badd.json()
+    assert d_badd["added_count"] == 2
+    assert d_badd["already_exists_count"] == 1
+    assert d_badd["invalid_count"] == 1
+    cn_after_batch = next(x for x in d_badd["items"] if x["symbol"] == "601138.SH")
+    assert cn_after_batch["tradeable"] is False and cn_after_batch["cn_hard_locked"] is True
+
+    r_brm = client.post(
+        "/api/watchlist/batch-remove",
+        json={"symbols": ["NVDA.US", "601138.SH", "NO_SUCH.US"]},
+    )
+    assert r_brm.status_code == 200, r_brm.text
+    d_brm = r_brm.json()
+    assert d_brm["removed_count"] == 2
+    assert d_brm["not_found_count"] == 1
+    assert d_brm["not_found"] == ["NO_SUCH.US"]
+
+    # CLI batch add, batch remove, and market clear
+    res_cli_badd = runner.invoke(cli_app, ["watchlist", "add", "700.HK", "3690.HK", "AAPL.US"])
+    assert res_cli_badd.exit_code == 0, res_cli_badd.output
+    assert "批量添加" in res_cli_badd.output
+
+    res_cli_brm = runner.invoke(cli_app, ["watchlist", "rm", "700.HK", "AAPL.US"])
+    assert res_cli_brm.exit_code == 0, res_cli_brm.output
+    assert "批量移除 2 只" in res_cli_brm.output
+
+    res_cli_clear = runner.invoke(cli_app, ["watchlist", "rm", "--market", "HK", "--all", "--yes"])
+    assert res_cli_clear.exit_code == 0, res_cli_clear.output
+    assert "已清空 HK 观察池" in res_cli_clear.output
+    hk_after_clear = client.get("/api/watchlist", params={"market": "HK"}).json()["items"]
+    assert hk_after_clear == []
+
 
 def test_common_technical_indicators_and_bars_api(tmp_path: Path) -> None:
     from cairn.strategy.indicators import SUPPORTED_COMMON_INDICATORS, compute_common_indicators
@@ -943,3 +988,130 @@ def test_global_markets_snapshot_timeline_and_kline_api(tmp_path: Path) -> None:
     assert r_5m.status_code == 200
     # Filtered cleanly to latest trading day (2026-11-27 = 10 bars, excluding 2026-11-26)
     assert r_5m.json()["count"] == 10
+
+    # 4) Global market favorites persisted in cairn_state.sqlite (deduped & ordered)
+    r_fav0 = client.get("/api/markets/global/favorites")
+    assert r_fav0.status_code == 200 and r_fav0.json()["items"] == []
+
+    r_fav_put = client.put(
+        "/api/markets/global/favorites",
+        json={"items": ["XAU", "SPX", "XAU", "SZZS"]},
+    )
+    assert r_fav_put.status_code == 200, r_fav_put.text
+    assert r_fav_put.json()["items"] == ["XAU", "SPX", "SZZS"]
+    assert state_db.list_favorites("global_markets") == ["XAU", "SPX", "SZZS"]
+
+    r_fav_get = client.get("/api/markets/global/favorites")
+    assert r_fav_get.status_code == 200
+    assert r_fav_get.json()["items"] == ["XAU", "SPX", "SZZS"]
+
+
+def test_ops_error_log_db_isolation_pruning_and_api(tmp_path: Path) -> None:
+    from datetime import datetime, timedelta, timezone
+    import httpx
+    from cairn.data.ops_log import OpsLogDatabase
+    from cairn.service.global_market_service import GlobalMarketService
+
+    ops_db = OpsLogDatabase(tmp_path / "data" / "cairn_ops.sqlite", default_retention_days=30)
+    old_ts = (datetime.now(timezone.utc) - timedelta(days=45)).isoformat()
+    ops_db.record_api_error(
+        source="eastmoney",
+        endpoint="/old",
+        method="GET",
+        status_code=503,
+        error_type="HTTPStatusError",
+        message="expired error",
+        created_at=old_ts,
+    )
+    ops_db.record_api_error(
+        source="eastmoney",
+        endpoint="/recent",
+        method="GET",
+        status_code=504,
+        error_type="TimeoutException",
+        message="recent upstream timeout",
+    )
+    pruned = ops_db.prune_old_errors(retention_days=30)
+    assert pruned == 1
+    assert len(ops_db.list_api_errors()) == 1
+
+    # Verify failing CNN/Crypto upstream + 5xx API route record to isolated cairn_ops.sqlite
+    def _failing_handler(request: httpx.Request) -> httpx.Response:
+        if "fearandgreed/graphdata" in str(request.url):
+            return httpx.Response(503, text="cnn down")
+        return httpx.Response(502, text="bad gateway")
+
+    mock_client = httpx.AsyncClient(transport=httpx.MockTransport(_failing_handler))
+    global_svc = GlobalMarketService(http_client=mock_client, ops_log=ops_db)
+
+    settings = CairnSettings(
+        CAIRN_HOME=tmp_path,
+        CAIRN_DATA_DIR=tmp_path / "data",
+        CAIRN_REPORTS_DIR=tmp_path / "reports",
+    )
+    settings.ensure_dirs()
+    state_db = StateDatabase(settings.cairn_data_dir / "cairn_state.sqlite")
+    store = MarketDataStore(settings.cairn_data_dir, state_db)
+    app = create_app(
+        settings=settings,
+        state_db=state_db,
+        store=store,
+        ops_log_db=ops_db,
+        universe_path=tmp_path / "empty_uni.yaml",
+        strategies_path=settings.strategies_file,
+        global_market_service=global_svc,
+        dist_dir=tmp_path / "nonexistent_dist",
+    )
+    client = TestClient(app)
+
+    r_fail = client.get("/api/markets/global")
+    assert r_fail.status_code == 503
+
+    r_ops = client.get("/api/ops/errors")
+    assert r_ops.status_code == 200, r_ops.text
+    ops_payload = r_ops.json()
+    sources = {item["source"] for item in ops_payload["items"]}
+    assert "web_api" in sources
+    assert "eastmoney" in sources
+    assert (tmp_path / "data" / "cairn_ops.sqlite").is_file()
+
+
+async def test_monitor_sse_stream_exits_immediately_on_shutdown(tmp_path: Path) -> None:
+    import asyncio
+    import time
+    import httpx
+
+    cfg = CairnSettings(cairn_data_dir=tmp_path / "data")
+    state_db = StateDatabase(tmp_path / "state.sqlite")
+    store = MarketDataStore(tmp_path / "data", state_db)
+    uni_path = tmp_path / "universe.yaml"
+    strat_path = tmp_path / "strategies.yaml"
+    uni_path.write_text("markets: {}\n", encoding="utf-8")
+    strat_path.write_text("strategies: []\n", encoding="utf-8")
+
+    web_app = create_app(
+        settings=cfg,
+        state_db=state_db,
+        store=store,
+        universe_path=uni_path,
+        strategies_path=strat_path,
+        dist_dir=tmp_path / "no_dist",
+    )
+
+    t0 = time.monotonic()
+
+    async def _trigger_shutdown_soon() -> None:
+        await asyncio.sleep(0.25)
+        web_app.state.signal_shutdown()
+
+    trigger_task = asyncio.create_task(_trigger_shutdown_soon())
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=web_app), base_url="http://test") as ac:
+            resp = await ac.get("/api/monitor/stream", params={"interval": 30.0})
+    finally:
+        await trigger_task
+
+    elapsed = time.monotonic() - t0
+    assert resp.status_code == 200
+    assert "event: snapshot" in resp.text
+    assert elapsed < 3.0, f"SSE stream hung on shutdown ({elapsed:.2f}s)"

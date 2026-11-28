@@ -42,6 +42,7 @@ from cairn.data.storage import MarketDataStore
 from cairn.notify.cards import (
     QuoteSnapshot,
     build_ai_config_card,
+    build_backup_card,
     build_cache_card,
     build_help_card,
     build_notice_card,
@@ -202,6 +203,9 @@ class LarkCommandRouter:
         watchlist_provider: Callable[..., dict[str, Any]] | None = None,
         watchlist_adder: Callable[..., dict[str, Any]] | None = None,
         watchlist_remover: Callable[[str], dict[str, Any]] | None = None,
+        backup_status_provider: Callable[..., dict[str, Any]] | None = None,
+        backup_runner: Callable[..., dict[str, Any]] | None = None,
+        backup_scheduler: Callable[..., dict[str, Any]] | None = None,
     ) -> None:
         self.state_db = state_db
         self.store = store
@@ -216,6 +220,9 @@ class LarkCommandRouter:
         self.watchlist_provider = watchlist_provider
         self.watchlist_adder = watchlist_adder
         self.watchlist_remover = watchlist_remover
+        self.backup_status_provider = backup_status_provider
+        self.backup_runner = backup_runner
+        self.backup_scheduler = backup_scheduler
 
     def is_authorized(self, open_id: str) -> bool:
         if not self.allowed_open_ids:
@@ -406,6 +413,62 @@ class LarkCommandRouter:
             except Exception as exc:
                 return build_notice_card("AI 配置更新失败", f"`{exc}`", template="red")
 
+        if cmd in ("/backup", "backup", "备份"):
+            if self.backup_status_provider is None:
+                return build_notice_card("云端备份未挂载", "当前模式未挂载 Google Drive 备份服务。", template="orange")
+            if not args or args[0].strip().lower() in ("status", "状态"):
+                include_remote = len(args) >= 2 and args[1].strip().lower() in ("remote", "full", "all")
+                return build_backup_card(self.backup_status_provider(include_remote=include_remote))
+
+            sub = args[0].strip().lower()
+            if sub in ("run", "sync", "now", "立即", "同步"):
+                if self.backup_runner is None:
+                    return build_notice_card("操作不可用", "当前模式不支持触发备份。", template="orange")
+                try:
+                    res = self.backup_runner(source="feishu")
+                    st = res.get("status") or self.backup_status_provider(include_remote=False)
+                    note = str(res.get("message") or "已启动后台增量同步，完成后将推送结果卡片。")
+                    return build_backup_card(st, notice=note)
+                except Exception as exc:
+                    return build_notice_card("启动云端备份失败", f"`{exc}`", template="red")
+
+            if sub in ("schedule", "定时"):
+                if self.backup_scheduler is None:
+                    return build_notice_card("操作不可用", "当前模式不支持修改定时同步计划。", template="orange")
+                if len(args) < 2:
+                    return build_notice_card(
+                        "定时同步用法",
+                        "用法：`/backup schedule on [6]`（支持 1/2/4/6/12/24 小时）或 `/backup schedule off`",
+                        template="orange",
+                    )
+                toggle = args[1].strip().lower()
+                if toggle in ("on", "enable", "开启", "启用"):
+                    hours = 6
+                    if len(args) >= 3:
+                        try:
+                            hours = int(args[2].strip().rstrip("hH"))
+                        except ValueError:
+                            return build_notice_card("参数错误", f"无效小时间隔：`{args[2]}`（仅支持 1/2/4/6/12/24）", template="orange")
+                    try:
+                        self.backup_scheduler(enabled=True, interval_hours=hours)
+                        st = self.backup_status_provider(include_remote=False)
+                        return build_backup_card(st, notice=f"已开启每 {hours} 小时自动增量同步（macOS launchd 纯脚本 · 0 AI）")
+                    except Exception as exc:
+                        return build_notice_card("定时配置失败", f"`{exc}`", template="red")
+                if toggle in ("off", "disable", "关闭", "停用"):
+                    try:
+                        self.backup_scheduler(enabled=False)
+                        st = self.backup_status_provider(include_remote=False)
+                        return build_backup_card(st, notice="已关闭自动定时同步")
+                    except Exception as exc:
+                        return build_notice_card("定时配置失败", f"`{exc}`", template="red")
+
+            return build_notice_card(
+                "云端备份指令用法",
+                "支持：`/backup`、`/backup run`、`/backup schedule on [6]`、`/backup schedule off`",
+                template="orange",
+            )
+
         if text.startswith("/"):
             return build_notice_card(
                 "未知指令",
@@ -477,6 +540,37 @@ class LarkCommandRouter:
                     return ("success", f"已刷新 {symbol}", build_quote_card(snap))
             except Exception as exc:
                 return ("error", f"刷新失败: {exc}", None)
+
+        if action == "backup_refresh":
+            if self.backup_status_provider is None:
+                return ("warning", "当前未挂载云端备份服务", None)
+            return ("success", "备份状态已刷新", build_backup_card(self.backup_status_provider(include_remote=False)))
+
+        if action == "backup_run":
+            if self.backup_runner is None or self.backup_status_provider is None:
+                return ("warning", "当前未挂载云端备份服务", None)
+            try:
+                res = self.backup_runner(source="feishu")
+                st = res.get("status") or self.backup_status_provider(include_remote=False)
+                msg = str(res.get("message") or "已启动后台增量同步")
+                return ("info" if res.get("already_running") else "success", msg, build_backup_card(st, notice=msg))
+            except Exception as exc:
+                return ("error", f"启动备份失败: {exc}", None)
+
+        if action == "backup_toggle_schedule":
+            if self.backup_scheduler is None or self.backup_status_provider is None:
+                return ("warning", "当前未挂载定时备份调度器", None)
+            try:
+                cur = self.backup_status_provider(include_remote=False)
+                sched = cur.get("schedule") or {}
+                was_enabled = bool(sched.get("enabled", False))
+                hours = int(sched.get("interval_hours", 6) or 6)
+                self.backup_scheduler(enabled=not was_enabled, interval_hours=hours)
+                updated = self.backup_status_provider(include_remote=False)
+                msg = "已关闭定时增量同步" if was_enabled else f"已开启每 {hours} 小时自动增量同步"
+                return ("success", msg, build_backup_card(updated, notice=msg))
+            except Exception as exc:
+                return ("error", f"修改定时失败: {exc}", None)
 
         return ("info", "已收到操作", None)
 

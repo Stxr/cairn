@@ -2,6 +2,7 @@ import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from
 import { createPortal } from "react-dom";
 import { Database, RefreshCw, Search, X } from "lucide-react";
 import { api, marketBadgeStyle } from "../../lib/api";
+import { toast } from "./Toast";
 import type { SymbolSearchItem } from "../../types/api";
 
 const PAGE_SIZE = 50;
@@ -497,7 +498,15 @@ export function SymbolInput({
     try {
       const res = await api.syncCatalog();
       setCatalogTotal(res.total_catalog_size);
+      const parts = Object.entries(res.by_market)
+        .map(([k, v]) => `${k} ${v.toLocaleString()}`)
+        .join(" · ");
+      toast.success(`三地证券目录已同步（共 ${res.total_catalog_size.toLocaleString()} 只）`, {
+        description: parts,
+      });
       onCatalogSynced?.();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err));
     } finally {
       setSyncingCatalog(false);
     }
@@ -698,7 +707,15 @@ export function SymbolMultiInput({
     try {
       const res = await api.syncCatalog();
       setCatalogTotal(res.total_catalog_size);
+      const parts = Object.entries(res.by_market)
+        .map(([k, v]) => `${k} ${v.toLocaleString()}`)
+        .join(" · ");
+      toast.success(`三地证券目录已同步（共 ${res.total_catalog_size.toLocaleString()} 只）`, {
+        description: parts,
+      });
       onCatalogSynced?.();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err));
     } finally {
       setSyncingCatalog(false);
     }
@@ -749,6 +766,12 @@ export function SymbolMultiInput({
           aria-controls={open ? listboxId : undefined}
           value={query}
           onFocus={() => setOpen(true)}
+          onBlur={() => {
+            const trimmed = query.trim().toUpperCase();
+            if (trimmed && trimmed.includes(".")) {
+              addSymbol(trimmed);
+            }
+          }}
           onChange={(e) => {
             const val = e.target.value;
             if (val.includes(",") || val.includes("，")) {

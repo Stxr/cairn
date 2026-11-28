@@ -1,14 +1,19 @@
 import type {
   AdjustMode,
   AiAnalysisResponse,
+  AiHistoryResponse,
   AiStatus,
   AuthStatus,
   BacktestBatchResponse,
   BacktestCompareStrategiesResponse,
   BacktestRunResponse,
+  BackupRunResponse,
+  BackupScheduleResponse,
+  BackupStatusResponse,
   BarsResponse,
   CacheResponse,
   CatalogSyncResponse,
+  Csi300EtfRatioResponse,
   DoctorReport,
   GlobalKlinePeriod,
   GlobalMarketKlineResponse,
@@ -26,6 +31,8 @@ import type {
   SymbolSearchResponse,
   SyncResponse,
   TradeSessionFilter,
+  WatchlistBatchAddResponse,
+  WatchlistBatchRemoveResponse,
   WatchlistMutationResponse,
 } from "../types/api";
 
@@ -181,6 +188,19 @@ export const api = {
     requestJson<WatchlistMutationResponse>("/api/watchlist", {
       method: "POST",
       body: JSON.stringify(body),
+    }),
+  batchAddWatchlist: (body: {
+    items: { symbol: string; name?: string }[];
+    session?: TradeSessionFilter | null;
+  }) =>
+    requestJson<WatchlistBatchAddResponse>("/api/watchlist/batch", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  batchRemoveWatchlist: (symbols: string[]) =>
+    requestJson<WatchlistBatchRemoveResponse>("/api/watchlist/batch-remove", {
+      method: "POST",
+      body: JSON.stringify({ symbols }),
     }),
   removeWatchlistSymbol: (symbol: string) =>
     requestJson<WatchlistMutationResponse>(`/api/watchlist/${encodeURIComponent(symbol)}`, {
@@ -339,6 +359,7 @@ export const api = {
     session?: TradeSessionFilter;
     adjust?: AdjustMode;
     auto_sync?: boolean;
+    run_backtest?: boolean;
     model?: string | null;
     thinking_level?: string | null;
     force_refresh_news?: boolean;
@@ -376,6 +397,40 @@ export const api = {
     if (params.forceRefresh) q.set("force_refresh", "true");
     return requestJson<GlobalMarketKlineResponse>(`/api/markets/global/kline?${q.toString()}`);
   },
+  getGlobalMarketFavorites: () =>
+    requestJson<{ scope: string; items: string[] }>("/api/markets/global/favorites"),
+  saveGlobalMarketFavorites: (items: string[]) =>
+    requestJson<{ scope: string; items: string[] }>("/api/markets/global/favorites", {
+      method: "PUT",
+      body: JSON.stringify({ items }),
+    }),
+  getAiHistory: (params?: { symbol?: string; period?: string; limit?: number }) => {
+    const q = new URLSearchParams();
+    if (params?.symbol) q.set("symbol", params.symbol);
+    if (params?.period) q.set("period", params.period);
+    if (params?.limit) q.set("limit", String(params.limit));
+    const qs = q.toString();
+    return requestJson<AiHistoryResponse>(`/api/ai/history${qs ? `?${qs}` : ""}`);
+  },
+  getCsi300EtfRatio: (params?: { start?: string; end?: string }) => {
+    const q = new URLSearchParams();
+    if (params?.start) q.set("start", params.start);
+    if (params?.end) q.set("end", params.end);
+    const qs = q.toString();
+    return requestJson<Csi300EtfRatioResponse>(`/api/macro/csi300-etf-ratio${qs ? `?${qs}` : ""}`);
+  },
+  getBackupStatus: (includeRemote = false) =>
+    requestJson<BackupStatusResponse>(`/api/backup/status?include_remote=${includeRemote ? "true" : "false"}`),
+  runBackup: (body?: { remote?: string | null; data_only?: boolean; mirror?: boolean; dry_run?: boolean; background?: boolean }) =>
+    requestJson<BackupRunResponse>("/api/backup/run", {
+      method: "POST",
+      body: JSON.stringify({ background: true, ...body }),
+    }),
+  updateBackupSchedule: (body: { enabled: boolean; interval_hours: number; remote?: string | null; data_only?: boolean }) =>
+    requestJson<BackupScheduleResponse>("/api/backup/schedule", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
 };
 
 export function formatIsoShort(iso: string | null | undefined, tz?: string): string {

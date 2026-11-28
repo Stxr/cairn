@@ -18,6 +18,7 @@ from zoneinfo import ZoneInfo
 import httpx
 
 from cairn.core.models import Bar, Market, Period
+from cairn.data.ops_log import OpsLogDatabase
 from cairn.strategy.indicators import compute_common_indicators
 
 EASTMONEY_QUOTE_URL = "https://push2.eastmoney.com/api/qt/ulist.np/get"
@@ -184,11 +185,13 @@ class GlobalMarketService:
         daily_history_ttl_seconds: float = 600.0,
         kline_ttl_seconds: float = 60.0,
         http_client: httpx.AsyncClient | None = None,
+        ops_log: OpsLogDatabase | None = None,
     ) -> None:
         self._quote_ttl = quote_ttl_seconds
         self._daily_ttl = daily_history_ttl_seconds
         self._kline_ttl = kline_ttl_seconds
         self._external_client = http_client
+        self._ops_log = ops_log
 
         self._quote_cache: tuple[float, dict[str, dict[str, Any]]] | None = None
         self._daily_cache: tuple[float, dict[str, list[dict[str, Any]]]] | None = None
@@ -237,7 +240,16 @@ class GlobalMarketService:
                     "status": _translate_fng_rating(rating),
                     "detail": " · ".join(sub_parts) if sub_parts else rating,
                 }
-            except Exception:
+            except Exception as exc:
+                if self._ops_log is not None:
+                    self._ops_log.safe_record_api_error(
+                        source="cnn_fng",
+                        endpoint=CNN_FNG_URL,
+                        method="GET",
+                        status_code=getattr(getattr(exc, "response", None), "status_code", None),
+                        error_type=type(exc).__name__,
+                        message=str(exc),
+                    )
                 return None
 
         async def _get_crypto() -> dict[str, Any] | None:
@@ -263,7 +275,16 @@ class GlobalMarketService:
                     "status": _translate_fng_rating(rating),
                     "detail": detail,
                 }
-            except Exception:
+            except Exception as exc:
+                if self._ops_log is not None:
+                    self._ops_log.safe_record_api_error(
+                        source="crypto_fng",
+                        endpoint=CRYPTO_FNG_URL,
+                        method="GET",
+                        status_code=getattr(getattr(exc, "response", None), "status_code", None),
+                        error_type=type(exc).__name__,
+                        message=str(exc),
+                    )
                 return None
 
         try:
@@ -313,6 +334,17 @@ class GlobalMarketService:
                 }
             self._quote_cache = (now, by_secid)
             return by_secid
+        except Exception as exc:
+            if self._ops_log is not None:
+                self._ops_log.safe_record_api_error(
+                    source="eastmoney",
+                    endpoint=EASTMONEY_QUOTE_URL,
+                    method="GET",
+                    status_code=getattr(getattr(exc, "response", None), "status_code", None),
+                    error_type=type(exc).__name__,
+                    message=str(exc),
+                )
+            raise
         finally:
             if own_client:
                 await client.aclose()

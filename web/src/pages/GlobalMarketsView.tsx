@@ -182,22 +182,64 @@ export function GlobalMarketsView({
   const [activeGroup, setActiveGroup] = useState<string>("all");
   const [showMacroDashboard, setShowMacroDashboard] = useState(true);
   const [favorites, setFavorites] = useState<string[]>(() => loadFavoriteIds());
+  const favSaveSeqRef = useRef(0);
 
+  // Hydrate favorites from SQLite (cairn_state.sqlite) and one-time migrate any legacy browser favorites
   useEffect(() => {
-    try {
-      window.localStorage.setItem(FAVORITES_STORAGE_KEY, JSON.stringify(favorites));
-    } catch {
-      // ignore storage quota errors
-    }
-  }, [favorites]);
+    let cancelled = false;
+    void (async () => {
+      try {
+        const res = await api.getGlobalMarketFavorites();
+        if (cancelled) return;
+        const dbItems = Array.isArray(res.items) ? res.items : [];
+        if (dbItems.length > 0) {
+          setFavorites(dbItems);
+          try {
+            window.localStorage.setItem(FAVORITES_STORAGE_KEY, JSON.stringify(dbItems));
+          } catch {
+            // ignore storage errors
+          }
+        } else {
+          const localItems = loadFavoriteIds();
+          if (localItems.length > 0) {
+            await api.saveGlobalMarketFavorites(localItems);
+          }
+        }
+      } catch {
+        // Keep local cache fallback silently if offline
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const favoriteSet = useMemo(() => new Set(favorites), [favorites]);
 
   const toggleFavorite = useCallback((assetId: string, e?: React.MouseEvent) => {
     e?.stopPropagation();
-    setFavorites((prev) =>
-      prev.includes(assetId) ? prev.filter((id) => id !== assetId) : [...prev, assetId]
-    );
+    setFavorites((prev) => {
+      const next = prev.includes(assetId)
+        ? prev.filter((id) => id !== assetId)
+        : [...prev, assetId];
+      try {
+        window.localStorage.setItem(FAVORITES_STORAGE_KEY, JSON.stringify(next));
+      } catch {
+        // ignore storage quota errors
+      }
+      const seq = ++favSaveSeqRef.current;
+      void api
+        .saveGlobalMarketFavorites(next)
+        .then((saved) => {
+          if (favSaveSeqRef.current === seq && Array.isArray(saved.items)) {
+            setFavorites(saved.items);
+          }
+        })
+        .catch(() => {
+          // optimistic local cache remains intact
+        });
+      return next;
+    });
   }, []);
 
   // Inline row-expanded K-line card state (click card to expand below its row; click again to collapse)

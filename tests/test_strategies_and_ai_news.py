@@ -14,7 +14,7 @@ from fastapi.testclient import TestClient
 from cairn.backtest.engine import BacktestEngine
 from cairn.backtest.grid import run_parameter_grid
 from cairn.core.config import CairnSettings
-from cairn.core.models import Bar, Market, Period
+from cairn.core.models import Bar, Market, Period, TradeSessionFilter
 from cairn.data.quota import StateDatabase
 from cairn.data.storage import MarketDataStore
 from cairn.service.ai_service import AiService, LLMProvider, summarize_bars_volume_price
@@ -578,3 +578,223 @@ def test_news_service_content_url_normalization() -> None:
         "news",
     )
     assert n5["url"] == ""
+
+
+def test_ai_auto_backtest_verification_and_forward_accuracy_history(tmp_path: Path) -> None:
+    """Verify auto-backtest injection into AI analysis and forward accuracy tracking in /api/ai/history."""
+    from fastapi.testclient import TestClient
+
+    from cairn.service.ai_service import (
+        AiService,
+        LLMProvider,
+        run_strategy_backtest_benchmark,
+    )
+    from cairn.web.app import create_app
+
+    settings = CairnSettings(
+        CAIRN_DATA_DIR=tmp_path / "data",
+        CAIRN_REPORTS_DIR=tmp_path / "reports",
+    )
+    settings.ensure_dirs()
+    state_db = StateDatabase(settings.cairn_data_dir / "cairn_state.sqlite")
+    store = MarketDataStore(settings.cairn_data_dir, state_db)
+
+    # Seed 120 1m bars for 700.HK for initial analysis
+    bars_phase1 = _make_volume_price_bars("700.HK", count=120)
+    store.save_bars(bars_phase1)
+
+    # 1. Pure unit test of run_strategy_backtest_benchmark
+    bt = run_strategy_backtest_benchmark("700.HK", Period.MIN_1, bars_phase1)
+    assert bt["bars_count"] == 120
+    assert bt["skipped_reason"] is None
+    assert len(bt["strategies"]) == 6
+    assert bt["strategies"][0]["rank"] == 1
+    assert bt["best_strategy"] == bt["strategies"][0]["strategy_type"]
+
+    captured_prompts: list[str] = []
+
+    class _CapturingLLMProvider(LLMProvider):
+        provider_id = "fake_llm"
+        display_name = "Fake LLM"
+
+        def is_configured(self) -> bool:
+            return True
+
+        def resolve_model(self, override: str | None = None) -> str:
+            return override or "fake-model-v1"
+
+        def available_models(self) -> list[str]:
+            return ["fake-model-v1"]
+
+        def missing_config_hint(self) -> str:
+            return ""
+
+        def complete_json_sync(self, prompt: str, **kwargs: Any) -> str:
+            return json.dumps({"action": "HOLD", "confidence": 0.5, "sentiment": 0.0, "reason": "hold"})
+
+        async def complete_json_async(self, prompt: str, **kwargs: Any) -> str:
+            captured_prompts.append(prompt)
+            return json.dumps(
+                {
+                    "verdict": "BULLISH",
+                    "verdict_label": "看多",
+                    "confidence": 0.82,
+                    "sentiment_score": 0.55,
+                    "headline": "量价回测共振看多",
+                    "volume_price_diagnosis": "量价健康，回测显示策略表现稳健。",
+                    "news_catalysts": [{"impact": "POSITIVE", "point": "业绩超预期"}],
+                    "key_levels": {"support": 395.0, "resistance": 420.0},
+                    "risks": ["短线波动"],
+                    "recommended_strategy": {"type": "vpa_breakout", "reason": "结合回测与量价结构表现稳健"},
+                }
+            )
+
+    class _EmptyNewsService:
+        async def get_symbol_intel(self, symbol: str, **kwargs: Any) -> dict[str, Any]:
+            return {
+                "symbol": symbol,
+                "market": Market.from_symbol(symbol).value,
+                "fetched_at": datetime.now(timezone.utc).isoformat(),
+                "news_count": 0,
+                "topics_count": 0,
+                "news": [],
+                "topics": [],
+                "market_temperatures": {},
+            }
+
+    app = create_app(
+        settings=settings,
+        state_db=state_db,
+        store=store,
+        universe_path=Path("config/universe.yaml"),
+        strategies_path=Path("config/strategies.yaml"),
+        dist_dir=tmp_path / "nonexistent_dist",
+        news_service=_EmptyNewsService(),  # type: ignore[arg-type]
+        ai_service=AiService(provider=_CapturingLLMProvider()),
+    )
+    client = TestClient(app)
+
+    # 2. Run /api/ai/analyze -> auto-runs backtest, injects into prompt, persists record
+    r = client.post(
+        "/api/ai/analyze",
+        json={"symbol": "700.HK", "period": "1m", "days": 7, "auto_sync": False, "run_backtest": True},
+    )
+    assert r.status_code == 200, r.text
+    ad = r.json()
+    assert ad["analysis_id"]
+    assert ad["backtest_verification"] is not None
+    assert len(ad["backtest_verification"]["strategies"]) == 6
+    assert ad["backtest_verification"]["recommended_strategy_metrics"]["strategy_type"] == "vpa_breakout"
+    assert captured_prompts and "本地内置策略自动回测验证" in captured_prompts[0]
+
+    # 3. Initially no newer bars exist -> history shows PENDING
+    h1 = client.get("/api/ai/history", params={"symbol": "700.HK"})
+    assert h1.status_code == 200
+    hd1 = h1.json()
+    assert hd1["summary"]["total_count"] == 1
+    assert hd1["summary"]["pending_count"] == 1
+    assert hd1["summary"]["evaluated_count"] == 0
+    assert hd1["items"][0]["evaluation"]["status"] == "PENDING"
+
+    # Also log a BEARISH analysis at the same base bar & a NEUTRAL one to test HIT/MISS/NEUTRAL math
+    base_price = ad["volume_price_snapshot"]["latest_close"]
+    base_ts = ad["volume_price_snapshot"]["latest_timestamp"]
+    state_db.log_ai_analysis(
+        {
+            "analysis_id": "bear_test_001",
+            "symbol": "700.HK",
+            "market": "HK",
+            "period": "1m",
+            "session": "intraday",
+            "provider": "fake_llm",
+            "model": "fake-model-v1",
+            "thinking_level": "medium",
+            "verdict": "BEARISH",
+            "verdict_label": "看空",
+            "confidence": 0.60,
+            "sentiment_score": -0.4,
+            "headline": "短线承压看空",
+            "base_price": base_price,
+            "base_bar_ts": base_ts,
+            "recommended_strategy": "vwap_reversion",
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        }
+    )
+    state_db.log_ai_analysis(
+        {
+            "analysis_id": "neut_test_001",
+            "symbol": "700.HK",
+            "market": "HK",
+            "period": "1m",
+            "session": "intraday",
+            "provider": "fake_llm",
+            "model": "fake-model-v1",
+            "thinking_level": "medium",
+            "verdict": "NEUTRAL",
+            "verdict_label": "中性观望",
+            "confidence": 0.50,
+            "sentiment_score": 0.0,
+            "headline": "震荡观望",
+            "base_price": base_price,
+            "base_bar_ts": base_ts,
+            "recommended_strategy": "ema_cross",
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        }
+    )
+
+    # 4. Append subsequent higher bars (+5% above base_price, including >24h later for T+1d)
+    last_dt = bars_phase1[-1].timestamp
+    future_bars = [
+        Bar(
+            symbol="700.HK",
+            market=Market.HK,
+            period=Period.MIN_1,
+            timestamp=last_dt + timedelta(minutes=i + 1),
+            open=base_price * 1.01,
+            high=base_price * 1.06,
+            low=base_price * 1.005,
+            close=base_price * (1.01 + 0.004 * (i + 1)),
+            volume=50000,
+            raw_volume=50000,
+            turnover=base_price * 50000,
+        )
+        for i in range(10)
+    ] + [
+        Bar(
+            symbol="700.HK",
+            market=Market.HK,
+            period=Period.MIN_1,
+            timestamp=last_dt + timedelta(hours=24),
+            open=base_price * 1.04,
+            high=base_price * 1.06,
+            low=base_price * 1.03,
+            close=base_price * 1.05,
+            volume=60000,
+            raw_volume=60000,
+            turnover=base_price * 60000,
+        )
+    ]
+    store.save_bars(bars_phase1 + future_bars)
+
+    h2 = client.get("/api/ai/history", params={"symbol": "700.HK"})
+    assert h2.status_code == 200
+    hd2 = h2.json()
+    assert hd2["summary"]["total_count"] == 3
+    assert hd2["summary"]["evaluated_count"] == 3
+    assert hd2["summary"]["directional_evaluated_count"] == 2
+    assert hd2["summary"]["neutral_evaluated_count"] == 1
+    assert hd2["summary"]["hit_count"] == 1
+    assert hd2["summary"]["miss_count"] == 1
+    assert hd2["summary"]["hit_rate_pct"] == 50.0
+    # Only the BULLISH call had confidence >= 0.7 and it HIT -> 100%
+    assert hd2["summary"]["high_conf_evaluated_count"] == 1
+    assert hd2["summary"]["high_conf_hit_rate_pct"] == 100.0
+    assert len(hd2["summary"]["by_model"]) == 1
+
+    by_id = {item["analysis_id"]: item for item in hd2["items"]}
+    assert by_id[ad["analysis_id"]]["evaluation"]["status"] == "HIT"
+    assert by_id[ad["analysis_id"]]["evaluation"]["latest_return_pct"] == 5.0
+    assert by_id[ad["analysis_id"]]["evaluation"]["t1d_return_pct"] == 5.0
+    assert by_id["bear_test_001"]["evaluation"]["status"] == "MISS"
+    assert by_id["bear_test_001"]["evaluation"]["directional_return_pct"] == -5.0
+    assert by_id["neut_test_001"]["evaluation"]["status"] == "NEUTRAL"
