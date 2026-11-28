@@ -1,14 +1,16 @@
-"""Four-Pillar Chinese Macro All-Weather Scorecard Strategy.
+"""Five-Pillar Chinese Macro All-Weather Scorecard Strategy.
 
-Pure, zero-network strategy combining 4 orthogonal macroeconomic & liquidity pillars:
+Pure, zero-network strategy combining up to 5 orthogonal macroeconomic & liquidity pillars:
 1. Valuation Risk Premium (ERP = 100/PE_TTM(CSI300) - CN10Y >= erp_threshold)
 2. Money Velocity (M1 YoY 3-month acceleration > 0, publication-lagged to next month 18th)
 3. Credit Impulse (12M rolling social financing YoY 3-month acceleration > 0, lagged to next month 18th)
 4. Capital Flow / Trend (Top-4 CSI 300 ETF national-team pulse active OR Close > SMA(trend_ma_period))
+5. Profit Scissors (CPI YoY - PPI YoY >= scissors_threshold, lagged to next month 15th;
+   auto-enabled when `use_scissors_pillar=1` and CPI/PPI archive is present, otherwise degrades cleanly to 4-pillar).
 
-Each active pillar votes equally for target equity weight (0% / 25% / 50% / 75% / 100%),
-with a hard risk-off exit to 0% when severe 300ETF net redemption (`<= severe_outflow_pct`) fires.
-Setting `use_flow_pillar=0` switches cleanly to the pure 3-pillar macroeconomic model (0/33/67/100%).
+Each enabled pillar votes equally for target equity weight (0/20/40/60/80/100% in 5-pillar mode,
+or 0/25/50/75/100% in 4-pillar mode), with a hard risk-off exit to 0% when severe 300ETF net redemption
+(`<= severe_outflow_pct`) fires.
 """
 
 from __future__ import annotations
@@ -38,11 +40,12 @@ def _pit_value(pair: tuple[list[str], list[float]], local_day: str) -> tuple[int
 
 
 class MacroAllWeatherStrategy(BaseStrategy):
-    DISPLAY_NAME: ClassVar[str] = "四维宏观全天候打分卡"
+    DISPLAY_NAME: ClassVar[str] = "五维宏观全天候打分卡"
     DESCRIPTION: ClassVar[str] = (
-        "四维正交中国宏观经济全天候择时模型：股债性价比 ERP（估值赔率）+ M1同比3个月拐头（货币活性）"
-        "+ 社融信用脉冲（信用周期）+ 300ETF 国家队资金流/MA60趋势（场内资金），四票等权各占 25% 仓位，"
-        "严格按次月 18 日滞后生效（零未来函数），遇 300ETF 猛卖强制清仓风控。"
+        "五维正交中国宏观经济全天候择时模型：股债性价比 ERP（估值赔率）+ M1同比3个月拐头（货币活性）"
+        "+ 社融信用脉冲（信用周期）+ 300ETF 国家队资金流/MA60趋势（场内资金）"
+        "+ CPI-PPI 盈利剪刀差（中下游盈利周期，次月15日滞后生效），等权投票决定仓位（0~100%），"
+        "严格零未来函数，遇 300ETF 猛卖强制清仓风控；缺少 CPI/PPI 数据时自动兼容退化为四维模型。"
     )
     CATEGORY: ClassVar[str] = "macro"
     SUPPORTS_GRID: ClassVar[bool] = True
@@ -75,7 +78,27 @@ class MacroAllWeatherStrategy(BaseStrategy):
             0,
             1,
             1,
-            "1 = 四维全天候（每票25%）；0 = 纯宏观三因子（仅 ERP + M1 + 社融，每票33.3%）",
+            "1 = 启用 300ETF 国家队/MA 趋势支柱；0 = 仅使用纯宏观经济指标",
+        ),
+        StrategyParamSpec(
+            "use_scissors_pillar",
+            "启用CPI-PPI盈利支柱",
+            "int",
+            1,
+            0,
+            1,
+            1,
+            "1 = 启用第五支柱（CPI-PPI 剪刀差，中下游利润扩张/货币宽松信号）；0 = 关闭（回到四维模型）",
+        ),
+        StrategyParamSpec(
+            "scissors_threshold",
+            "CPI-PPI 剪刀差门槛(%)",
+            "float",
+            0.0,
+            -3.0,
+            3.0,
+            0.5,
+            "CPI同比 − PPI同比 达到该百分点时盈利周期支柱亮灯（默认 0.0 零调参经济学分界点）",
         ),
         StrategyParamSpec(
             "delta_window",
@@ -134,6 +157,8 @@ class MacroAllWeatherStrategy(BaseStrategy):
         erp_th = float(params.get("erp_threshold", 5.0))
         ma_p = int(params.get("trend_ma_period", 60))
         ufp = int(params.get("use_flow_pillar", 1))
+        usp = int(params.get("use_scissors_pillar", 1))
+        sc_th = float(params.get("scissors_threshold", 0.0))
         dw = int(params.get("delta_window", 20))
         buy_d = float(params.get("buy_delta_pct", 0.15))
         exit_d = float(params.get("exit_delta_pct", -0.10))
@@ -143,6 +168,8 @@ class MacroAllWeatherStrategy(BaseStrategy):
             0.0 <= erp_th <= 15.0
             and ma_p >= 0
             and ufp in (0, 1)
+            and usp in (0, 1)
+            and -10.0 <= sc_th <= 10.0
             and dw >= 2
             and buy_d > 0.0
             and exit_d < 0.0
@@ -172,6 +199,7 @@ class MacroAllWeatherStrategy(BaseStrategy):
             "m1": _index_sorted_series(raw.get("m1_accel_by_date")),
             "credit": _index_sorted_series(raw.get("credit_impulse_by_date")),
             "ratio": _index_sorted_series(raw.get("csi300_ratio_by_date")),
+            "scissors": _index_sorted_series(raw.get("cpi_ppi_scissors_by_date")),
         }
         if not indexed["erp"][0] and not indexed["m1"][0] and not indexed["credit"][0]:
             return None
@@ -182,6 +210,8 @@ class MacroAllWeatherStrategy(BaseStrategy):
         erp_th = float(self.params.get("erp_threshold", 5.0))
         trend_ma_period = int(self.params.get("trend_ma_period", 60))
         use_flow_pillar = int(self.params.get("use_flow_pillar", 1)) == 1
+        use_scissors_req = int(self.params.get("use_scissors_pillar", 1)) == 1
+        scissors_th = float(self.params.get("scissors_threshold", 0.0))
         delta_window = int(self.params.get("delta_window", 20))
         buy_delta = float(self.params.get("buy_delta_pct", 0.15))
         exit_delta = float(self.params.get("exit_delta_pct", -0.10))
@@ -198,6 +228,8 @@ class MacroAllWeatherStrategy(BaseStrategy):
         _, erp_val = _pit_value(bundle["erp"], local_day)
         _, m1_acc = _pit_value(bundle["m1"], local_day)
         _, cred_imp = _pit_value(bundle["credit"], local_day)
+        _, scissors_val = _pit_value(bundle["scissors"], local_day)
+        use_scissors_pillar = use_scissors_req and bool(bundle["scissors"][0])
         rat_idx, ratio_now = _pit_value(bundle["ratio"], local_day)
         delta_val: float | None = None
         if rat_idx >= delta_window and ratio_now is not None:
@@ -229,14 +261,21 @@ class MacroAllWeatherStrategy(BaseStrategy):
         v_m1 = 1 if (m1_acc is not None and m1_acc > 0.0) else 0
         v_cred = 1 if (cred_imp is not None and cred_imp > 0.0) else 0
         v_flow = 1 if (pulse_active or trend_active) else 0
+        v_scissors = 1 if (scissors_val is not None and scissors_val >= scissors_th) else 0
 
+        denom = 3 + (1 if use_flow_pillar else 0) + (1 if use_scissors_pillar else 0)
         if severe_exit:
             desired_weight = 0.0
             active_tags = ["猛卖清仓风控"]
-            score_label = "0/4 (风控清仓)"
+            score_label = f"0/{denom} (风控清仓)"
         else:
-            votes = v_erp + v_m1 + v_cred + (v_flow if use_flow_pillar else 0)
-            denom = 4 if use_flow_pillar else 3
+            votes = (
+                v_erp
+                + v_m1
+                + v_cred
+                + (v_flow if use_flow_pillar else 0)
+                + (v_scissors if use_scissors_pillar else 0)
+            )
             desired_weight = round(votes / denom, 4)
             active_tags = []
             if v_erp:
@@ -247,6 +286,8 @@ class MacroAllWeatherStrategy(BaseStrategy):
                 active_tags.append("社融脉冲")
             if use_flow_pillar and v_flow:
                 active_tags.append("国家队/趋势")
+            if use_scissors_pillar and v_scissors:
+                active_tags.append("CPI-PPI盈利")
             score_label = f"{votes}/{denom}亮灯({'+'.join(active_tags) if active_tags else '全熄'})"
 
         if is_new_day and hold_rem > 0:
@@ -263,6 +304,8 @@ class MacroAllWeatherStrategy(BaseStrategy):
             snap["M1_ACCEL_3M"] = round(m1_acc, 2)
         if cred_imp is not None:
             snap["CREDIT_IMPULSE"] = round(cred_imp, 2)
+        if scissors_val is not None:
+            snap["CPI_PPI_SCISSORS"] = round(scissors_val, 2)
         if sma_val is not None:
             snap[f"SMA_{trend_ma_period}"] = round(sma_val, 4)
         ctx.record_indicator_snapshot(bar.timestamp, snap)
@@ -276,9 +319,10 @@ class MacroAllWeatherStrategy(BaseStrategy):
         erp_s = f"{erp_val:.2f}%" if erp_val is not None else "N/A"
         m1_s = f"{m1_acc:+.2f}%" if m1_acc is not None else "N/A"
         cr_s = f"{cred_imp:+.2f}%" if cred_imp is not None else "N/A"
+        sc_part = f" · CPI-PPI {scissors_val:+.2f}%" if (use_scissors_pillar and scissors_val is not None) else ""
         reason = (
             f"宏观全天候 {score_label}：目标仓位 {prev_weight * 100:.0f}% → {desired_weight * 100:.0f}%"
-            f"（ERP {erp_s} · M1加速 {m1_s} · 社融脉冲 {cr_s}）"
+            f"（ERP {erp_s} · M1加速 {m1_s} · 社融脉冲 {cr_s}{sc_part}）"
         )
         ind_payload: dict[str, float | str] = {
             "score": score_label,
@@ -290,6 +334,8 @@ class MacroAllWeatherStrategy(BaseStrategy):
             ind_payload["m1_accel_3m"] = round(m1_acc, 2)
         if cred_imp is not None:
             ind_payload["credit_impulse"] = round(cred_imp, 2)
+        if scissors_val is not None:
+            ind_payload["cpi_ppi_scissors"] = round(scissors_val, 2)
 
         return [
             self.make_signal(

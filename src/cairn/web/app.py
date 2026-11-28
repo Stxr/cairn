@@ -1820,6 +1820,10 @@ def create_app(
                     status_code=400,
                     detail="本地尚未同步对应的宏观归档数据（300ETF占比 / M1 / 社融 / 国债利率），请先执行 Tushare 宏观归档同步。",
                 )
+        elif strat_key == "cross_asset_rotation":
+            prem_map = await asyncio.to_thread(macro_store.get_etf_premium_map, [sym])
+            if prem_map:
+                initial_state = {"etf_premium_by_symbol": prem_map}
         elif strat_key == "ai_fusion":
             ai_status = ai_svc.get_status()
             if not ai_status["configured"]:
@@ -2272,6 +2276,11 @@ def create_app(
 
         if not weight_by_sym:
             raise HTTPException(status_code=400, detail="请至少配置一个有效标的。")
+
+        if strat_key == "cross_asset_rotation":
+            prem_map = await asyncio.to_thread(macro_store.get_etf_premium_map, list(weight_by_sym.keys()))
+            if prem_map:
+                port_initial_state = {"etf_premium_by_symbol": prem_map}
 
         bars_by_symbol: dict[str, list[Bar]] = {}
         synced_symbols: list[str] = []
