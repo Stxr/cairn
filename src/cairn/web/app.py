@@ -2306,7 +2306,7 @@ def create_app(
 
     @app.get("/{full_path:path}", include_in_schema=False)
     async def serve_spa(full_path: str):
-        if full_path.startswith("api/"):
+        if full_path == "api" or full_path.startswith("api/"):
             raise HTTPException(status_code=404, detail="API endpoint not found")
         if index_html.exists():
             candidate = (static_dist / full_path).resolve()

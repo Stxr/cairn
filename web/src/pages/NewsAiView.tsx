@@ -32,6 +32,7 @@ import {
   marketBadgeStyle,
   safeExternalUrl,
 } from "../lib/api";
+import { getInitialTabParams, readEnumParam, useTabQuerySync } from "../lib/router";
 import type {
   AiAnalysisResponse,
   AiHistoryResponse,
@@ -44,7 +45,10 @@ import type {
   WorkbenchPreset,
 } from "../types/api";
 
+const AI_PERIODS: readonly Period[] = ["1m", "5m", "15m", "30m", "1h", "day"];
+
 interface NewsAiViewProps {
+  active?: boolean;
   cacheItems: CacheItem[];
   universeSymbols: UniverseSymbolItem[];
   symbolNames?: Record<string, string>;
@@ -71,6 +75,7 @@ function tempBarColor(temp: number): string {
 }
 
 export function NewsAiView({
+  active = true,
   cacheItems,
   universeSymbols,
   symbolNames,
@@ -80,23 +85,34 @@ export function NewsAiView({
   onResolveSymbolName,
   onAiConfigSaved,
 }: NewsAiViewProps) {
+  const initialQuery = useMemo(() => getInitialTabParams("intel"), []);
+  const urlSymbolInit = initialQuery.get("symbol")?.trim().toUpperCase() || "";
+
   const [symbol, setSymbol] = useState<string>(
-    () => universeSymbols[0]?.symbol ?? cacheItems[0]?.symbol ?? "700.HK"
+    () => urlSymbolInit || universeSymbols[0]?.symbol || cacheItems[0]?.symbol || "700.HK"
   );
-  const [subView, setSubView] = useState<"intel" | "macro_csi300">("intel");
-  const [feedTab, setFeedTab] = useState<"news" | "topics">("news");
+  const [subView, setSubView] = useState<"intel" | "macro_csi300">(() =>
+    readEnumParam(initialQuery, "view", ["intel", "macro_csi300"] as const, "intel")
+  );
+  const [feedTab, setFeedTab] = useState<"news" | "topics">(() =>
+    readEnumParam(initialQuery, "feed", ["news", "topics"] as const, "news")
+  );
   const [intel, setIntel] = useState<SymbolIntelResponse | null>(null);
   const [intelLoading, setIntelLoading] = useState(false);
   const [intelError, setIntelError] = useState<string | null>(null);
 
-  const [aiPeriod, setAiPeriod] = useState<Period>("5m");
+  const [aiPeriod, setAiPeriod] = useState<Period>(() =>
+    readEnumParam<Period>(initialQuery, "period", AI_PERIODS, "5m")
+  );
   const [aiModel, setAiModel] = useState<string>(aiStatus?.model ?? "gemini-4-neon");
   const [aiThinking, setAiThinking] = useState<string>(aiStatus?.thinking_level ?? "medium");
   const [savingDefault, setSavingDefault] = useState(false);
   const [analysis, setAnalysis] = useState<AiAnalysisResponse | null>(null);
   const [aiLoading, setAiLoading] = useState(false);
 
-  const [historyScope, setHistoryScope] = useState<"all" | "symbol">("all");
+  const [historyScope, setHistoryScope] = useState<"all" | "symbol">(() =>
+    readEnumParam(initialQuery, "scope", ["all", "symbol"] as const, "all")
+  );
   const [historyData, setHistoryData] = useState<AiHistoryResponse | null>(null);
   const [historyLoading, setHistoryLoading] = useState(false);
 
@@ -195,6 +211,31 @@ export function NewsAiView({
   useEffect(() => {
     void fetchIntel(symbol, false);
   }, []);
+
+  useTabQuerySync(
+    "intel",
+    active,
+    subView === "macro_csi300"
+      ? { view: "macro_csi300" }
+      : {
+          symbol: symbol.trim().toUpperCase() || undefined,
+          feed: feedTab !== "news" ? feedTab : undefined,
+          period: aiPeriod !== "5m" ? aiPeriod : undefined,
+          scope: historyScope !== "all" ? historyScope : undefined,
+        },
+    (params) => {
+      const nextView = readEnumParam(params, "view", ["intel", "macro_csi300"] as const, "intel");
+      setSubView(nextView);
+      const nextSym = params.get("symbol")?.trim().toUpperCase();
+      if (nextSym && nextSym !== symbol) {
+        setSymbol(nextSym);
+        void fetchIntel(nextSym, false);
+      }
+      setFeedTab(readEnumParam(params, "feed", ["news", "topics"] as const, "news"));
+      setAiPeriod(readEnumParam<Period>(params, "period", AI_PERIODS, "5m"));
+      setHistoryScope(readEnumParam(params, "scope", ["all", "symbol"] as const, "all"));
+    }
+  );
 
   const handleRunAiAnalysis = async () => {
     const sym = symbol.trim().toUpperCase();

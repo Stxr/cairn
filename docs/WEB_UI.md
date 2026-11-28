@@ -2,6 +2,8 @@
 
 `Cairn Web` 是与 `cairn` CLI、飞书 WebSocket 机器人并列的第三套交互表现层，采用 **FastAPI + React (Vite/TypeScript) + Tailwind CSS + TradingView Lightweight Charts v5 + Apache ECharts**，面向港股（HK）、美股（US）、A 股（CN）提供专业暗色金融终端体验。
 
+> 前端分层架构图、自研路由器与 Keep-Alive 协调机制、状态分层及扩展开发规范详见 [`docs/FRONTEND_ARCHITECTURE.md`](FRONTEND_ARCHITECTURE.md)。
+
 ---
 
 ## 1. 技术选型与架构定位（ADR 摘要）
@@ -67,8 +69,23 @@ pnpm --dir web dev
 
 ---
 
-## 3. 企业级左侧导航与九大工作区（与 CLI 能力全面共通）
+## 3. 企业级左侧导航、URL 路由体系与十大工作区（与 CLI 能力全面共通）
 
+> **URL 路由与深链接分享**：全站采用基于浏览器 History API 的零依赖路由体系（`web/src/lib/router.ts`），搭配 FastAPI SPA Fallback 托管。每个工作区均有语义化路径，支持刷新保活、浏览器前进/后退、`Cmd/Ctrl + 点击` 新标签页打开，以及顶部一键「分享」复制含当前核心选项的完整 URL（默认选项自动省略以保持链接简洁）。
+>
+> | 路由路径 | 工作区 | 体现于 URL 的核心参数（非默认值时自动同步） |
+> | :--- | :--- | :--- |
+> | `/markets` | 全球市场行情 | `group`、`as_of`、`asset`、`period`、`macro` |
+> | `/research` | 大盘与历史研究 | `symbol`、`period`、`days`（`start`/`end`）、`adjust`、`session`、`ind` |
+> | `/intel` | 资讯与 AI 投研 | `view`（`macro_csi300`）、`symbol`、`feed`、`period`、`scope` |
+> | `/backtest` | 单标的回测（默认） | `symbol`、`period`、`strategy`、`days`（`start`/`end`）、`adjust`、`session`、`capital`、`slippage`、`tab`、`p.<param>`、`focus` |
+> | `/compare` | 策略与标的横评 | `mode`、`symbol`、`strategy`、`symbols`、`period`、`metric`、`days`（`start`/`end`）、`adjust`、`session` |
+> | `/grid` | 参数网格寻优 | `symbol`、`period`、`strategy`、`metric`、`days`（`start`/`end`）、`adjust`、`x`、`y` |
+> | `/monitor` | 实时监控看板 | `tab`（`signals`/`orders`/`events`）、`market`、`side` |
+> | `/cache` | 缓存与配额 | `symbol`、`period`、`adjust`、`q` |
+> | `/ops` | 运维中心 | `hours`、`lookback`、`market`、`source` |
+> | `/system` | 连接与体检 | — |
+>
 > **零终端闭环体验**：任意需要联网拉取或启动监控的操作若检测到尚未认证，后端返回结构化 `AUTH_REQUIRED`，前端会自动弹出 **Longbridge 一键连接弹窗**（自动完成 OAuth 客户端注册、写 `.env` 热生效并打开浏览器授权，或直接填写 Token 凭证），全程无需回终端敲命令或重启服务。
 >
 > **新手友好 `?` 知识浮层**：策略下拉选项与标题、K 线图所有主图/副图指标徽章、常用指标选择条、全球宏观资产卡片以及回测六大 KPI 卡片（总收益/α、夏普/索提诺/卡玛、最大回撤、胜率/盈亏比、最终净值、摩擦成本）均配有可点击 `?` 白话解读卡片，降低量化入门门槛。

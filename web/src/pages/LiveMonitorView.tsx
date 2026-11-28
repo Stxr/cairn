@@ -25,6 +25,7 @@ import { Alert } from "../components/ui/Alert";
 import { SymbolMultiInput } from "../components/ui/SymbolInput";
 import { toast } from "../components/ui/Toast";
 import { api, formatIsoShort, marketBadgeStyle } from "../lib/api";
+import { getInitialTabParams, readEnumParam, useTabQuerySync } from "../lib/router";
 import type { MonitorSnapshot, Period, WorkbenchPreset } from "../types/api";
 
 interface LiveMonitorViewProps {
@@ -42,12 +43,35 @@ export function LiveMonitorView({
   onResolveSymbolName,
   onDataChanged,
 }: LiveMonitorViewProps) {
+  const initialQuery = useMemo(() => getInitialTabParams("monitor"), []);
+
   const [snapshot, setSnapshot] = useState<MonitorSnapshot | null>(null);
   const [streaming, setStreaming] = useState(true);
   const [connected, setConnected] = useState(false);
-  const [logTab, setLogTab] = useState<"signals" | "orders" | "events">("signals");
-  const [marketFilter, setMarketFilter] = useState<string>("ALL");
-  const [sideFilter, setSideFilter] = useState<string>("ALL");
+  const [logTab, setLogTab] = useState<"signals" | "orders" | "events">(() =>
+    readEnumParam(initialQuery, "tab", ["signals", "orders", "events"] as const, "signals")
+  );
+  const [marketFilter, setMarketFilter] = useState<string>(() =>
+    readEnumParam(initialQuery, "market", ["ALL", "HK", "US", "CN"] as const, "ALL")
+  );
+  const [sideFilter, setSideFilter] = useState<string>(() =>
+    readEnumParam(initialQuery, "side", ["ALL", "BUY", "SELL"] as const, "ALL")
+  );
+
+  useTabQuerySync(
+    "monitor",
+    active,
+    {
+      tab: logTab !== "signals" ? logTab : undefined,
+      market: marketFilter !== "ALL" ? marketFilter : undefined,
+      side: sideFilter !== "ALL" ? sideFilter : undefined,
+    },
+    (params) => {
+      setLogTab(readEnumParam(params, "tab", ["signals", "orders", "events"] as const, "signals"));
+      setMarketFilter(readEnumParam(params, "market", ["ALL", "HK", "US", "CN"] as const, "ALL"));
+      setSideFilter(readEnumParam(params, "side", ["ALL", "BUY", "SELL"] as const, "ALL"));
+    }
+  );
   const [actionBusy, setActionBusy] = useState<string | null>(null);
   const [newWatchSymbols, setNewWatchSymbols] = useState<string[]>([]);
   const [pendingWatchNames, setPendingWatchNames] = useState<Record<string, string>>({});

@@ -21,6 +21,7 @@ import { KpiCard } from "../components/ui/KpiCard";
 import { Select, type SelectOption } from "../components/ui/Select";
 import { toast } from "../components/ui/Toast";
 import { api, formatIsoShort, marketBadgeStyle } from "../lib/api";
+import { getInitialTabParams, readEnumParam, useTabQuerySync } from "../lib/router";
 import type {
   OpsErrorLogItem,
   OpsGapsResponse,
@@ -86,10 +87,37 @@ function scheduleJobKey(name: string): string {
 }
 
 export function OpsCenterView({ active, onDataChanged }: OpsCenterViewProps) {
-  const [windowHours, setWindowHours] = useState("24");
-  const [lookbackDays, setLookbackDays] = useState("14");
-  const [gapMarket, setGapMarket] = useState("ALL");
-  const [sourceFilter, setSourceFilter] = useState("ALL");
+  const initialQuery = useMemo(() => getInitialTabParams("ops"), []);
+
+  const [windowHours, setWindowHours] = useState<string>(() =>
+    readEnumParam(initialQuery, "hours", ["24", "72", "168"] as const, "24")
+  );
+  const [lookbackDays, setLookbackDays] = useState<string>(() =>
+    readEnumParam(initialQuery, "lookback", ["7", "14", "30"] as const, "14")
+  );
+  const [gapMarket, setGapMarket] = useState<string>(() =>
+    readEnumParam(initialQuery, "market", ["ALL", "CN", "HK", "US"] as const, "ALL")
+  );
+  const [sourceFilter, setSourceFilter] = useState<string>(
+    () => initialQuery.get("source")?.trim() || "ALL"
+  );
+
+  useTabQuerySync(
+    "ops",
+    active,
+    {
+      hours: windowHours !== "24" ? windowHours : undefined,
+      lookback: lookbackDays !== "14" ? lookbackDays : undefined,
+      market: gapMarket !== "ALL" ? gapMarket : undefined,
+      source: sourceFilter !== "ALL" ? sourceFilter : undefined,
+    },
+    (params) => {
+      setWindowHours(readEnumParam(params, "hours", ["24", "72", "168"] as const, "24"));
+      setLookbackDays(readEnumParam(params, "lookback", ["7", "14", "30"] as const, "14"));
+      setGapMarket(readEnumParam(params, "market", ["ALL", "CN", "HK", "US"] as const, "ALL"));
+      setSourceFilter(params.get("source")?.trim() || "ALL");
+    }
+  );
 
   const [report, setReport] = useState<OpsReportResponse | null>(null);
   const [gapsData, setGapsData] = useState<OpsGapsResponse | null>(null);

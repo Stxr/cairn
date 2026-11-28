@@ -20,6 +20,12 @@ import { Select, type SelectOption } from "../components/ui/Select";
 import { SymbolInput, SymbolMultiInput } from "../components/ui/SymbolInput";
 import { api, formatMoney, formatSignedPct, marketBadgeStyle } from "../lib/api";
 import { getStrategyHelp } from "../lib/glossary";
+import {
+  getInitialTabParams,
+  readDateParam,
+  readEnumParam,
+  useTabQuerySync,
+} from "../lib/router";
 import type {
   AdjustMode,
   AiStatus,
@@ -125,7 +131,33 @@ interface InspectTarget {
   params: Record<string, number>;
 }
 
+const VALID_COMPARE_PERIODS: readonly Period[] = ["1m", "5m", "15m", "30m", "1h", "day", "week", "month"];
+const VALID_COMPARE_DAYS = ["all", "7", "15", "30", "90", "365", "1095", "2920", "custom"] as const;
+const VALID_COMPARE_METRICS: readonly CompareMetric[] = [
+  "sharpe_ratio",
+  "total_return_pct",
+  "alpha_pct",
+  "calmar_ratio",
+  "sortino_ratio",
+  "win_rate_pct",
+  "profit_factor",
+  "max_drawdown_pct",
+];
+
+function parseSymbolsList(raw: string | null): string[] {
+  if (!raw) return [];
+  return Array.from(
+    new Set(
+      raw
+        .split(",")
+        .map((s) => s.trim().toUpperCase())
+        .filter(Boolean)
+    )
+  ).slice(0, 20);
+}
+
 interface StrategyCompareViewProps {
+  active?: boolean;
   cacheItems: CacheItem[];
   universeSymbols: UniverseSymbolItem[];
   symbolNames?: Record<string, string>;
@@ -137,6 +169,7 @@ interface StrategyCompareViewProps {
 }
 
 export function StrategyCompareView({
+  active = true,
   cacheItems,
   universeSymbols,
   symbolNames,
@@ -146,23 +179,41 @@ export function StrategyCompareView({
   onResolveSymbolName,
   onDataChanged,
 }: StrategyCompareViewProps) {
-  const [mode, setMode] = useState<"strategies" | "symbols">("strategies");
+  const initialQuery = useMemo(() => getInitialTabParams("compare"), []);
+
+  const [mode, setMode] = useState<"strategies" | "symbols">(() =>
+    readEnumParam(initialQuery, "mode", ["strategies", "symbols"] as const, "strategies")
+  );
 
   // Shared backtest config
-  const [period, setPeriod] = useState<Period>("1h");
-  const [adjust, setAdjust] = useState<AdjustMode>("forward");
-  const [session, setSession] = useState<TradeSessionFilter>("intraday");
-  const [daysPreset, setDaysPreset] = useState<string>("365");
-  const [startDate, setStartDate] = useState<string>("");
-  const [endDate, setEndDate] = useState<string>("");
+  const [period, setPeriod] = useState<Period>(() =>
+    readEnumParam<Period>(initialQuery, "period", VALID_COMPARE_PERIODS, "1h")
+  );
+  const [adjust, setAdjust] = useState<AdjustMode>(() =>
+    readEnumParam<AdjustMode>(initialQuery, "adjust", ["forward", "none"], "forward")
+  );
+  const [session, setSession] = useState<TradeSessionFilter>(() =>
+    readEnumParam<TradeSessionFilter>(initialQuery, "session", ["intraday", "all"], "intraday")
+  );
+  const [daysPreset, setDaysPreset] = useState<string>(() =>
+    readEnumParam(initialQuery, "days", VALID_COMPARE_DAYS, "365")
+  );
+  const [startDate, setStartDate] = useState<string>(() => readDateParam(initialQuery, "start", ""));
+  const [endDate, setEndDate] = useState<string>(() => readDateParam(initialQuery, "end", ""));
   const [capital, setCapital] = useState<number>(100000);
   const [slippageBps, setSlippageBps] = useState<number>(2);
   const [autoSync, setAutoSync] = useState<boolean>(true);
-  const [compareMetric, setCompareMetric] = useState<CompareMetric>("sharpe_ratio");
+  const [compareMetric, setCompareMetric] = useState<CompareMetric>(() =>
+    readEnumParam<CompareMetric>(initialQuery, "metric", VALID_COMPARE_METRICS, "sharpe_ratio")
+  );
 
   // Mode 1: Single symbol -> compare multiple strategies
   const [targetSymbol, setTargetSymbol] = useState<string>(
-    () => cacheItems[0]?.symbol ?? universeSymbols[0]?.symbol ?? "700.HK"
+    () =>
+      initialQuery.get("symbol")?.trim().toUpperCase() ||
+      cacheItems[0]?.symbol ||
+      universeSymbols[0]?.symbol ||
+      "700.HK"
   );
   const [selectedStrategies, setSelectedStrategies] = useState<string[]>([]);
   const [stratLoading, setStratLoading] = useState(false);
@@ -170,14 +221,64 @@ export function StrategyCompareView({
 
   // Mode 2: Single strategy -> compare multiple symbols
   const [pickedStrategy, setPickedStrategy] = useState<string>(
-    () => strategies[0]?.type ?? "vwap_reversion"
+    () => initialQuery.get("strategy")?.trim() || strategies[0]?.type || "vwap_reversion"
   );
   const [pickedParams, setPickedParams] = useState<Record<string, number>>(() =>
-    buildDefaultParams(strategies, strategies[0]?.type ?? "vwap_reversion")
+    buildDefaultParams(
+      strategies,
+      initialQuery.get("strategy")?.trim() || strategies[0]?.type || "vwap_reversion"
+    )
   );
-  const [compareSymbols, setCompareSymbols] = useState<string[]>([]);
+  const [compareSymbols, setCompareSymbols] = useState<string[]>(() =>
+    parseSymbolsList(initialQuery.get("symbols"))
+  );
   const [batchLoading, setBatchLoading] = useState(false);
   const [batchResult, setBatchResult] = useState<BacktestBatchResponse | null>(null);
+
+  useTabQuerySync(
+    "compare",
+    active,
+    {
+      mode: mode !== "strategies" ? mode : undefined,
+      symbol: mode === "strategies" ? targetSymbol.trim().toUpperCase() || undefined : undefined,
+      strategy: mode === "symbols" ? pickedStrategy || undefined : undefined,
+      symbols:
+        mode === "symbols" && compareSymbols.length > 0
+          ? compareSymbols.slice(0, 20).join(",")
+          : undefined,
+      period: period !== "1h" ? period : undefined,
+      metric: compareMetric !== "sharpe_ratio" ? compareMetric : undefined,
+      days: daysPreset !== "365" ? daysPreset : undefined,
+      start: daysPreset === "custom" && startDate ? startDate : undefined,
+      end: daysPreset === "custom" && endDate ? endDate : undefined,
+      adjust: adjust !== "forward" ? adjust : undefined,
+      session: session !== "intraday" ? session : undefined,
+    },
+    (params) => {
+      const nextMode = readEnumParam(params, "mode", ["strategies", "symbols"] as const, "strategies");
+      setMode(nextMode);
+      const nextSym = params.get("symbol")?.trim().toUpperCase();
+      if (nextSym) setTargetSymbol(nextSym);
+      const nextStrat = params.get("strategy")?.trim();
+      if (nextStrat) {
+        setPickedStrategy(nextStrat);
+        setPickedParams(buildDefaultParams(strategies, nextStrat));
+      }
+      if (params.has("symbols")) {
+        setCompareSymbols(parseSymbolsList(params.get("symbols")));
+      }
+      setPeriod(readEnumParam<Period>(params, "period", VALID_COMPARE_PERIODS, "1h"));
+      setCompareMetric(
+        readEnumParam<CompareMetric>(params, "metric", VALID_COMPARE_METRICS, "sharpe_ratio")
+      );
+      const nextDays = readEnumParam(params, "days", VALID_COMPARE_DAYS, "365");
+      setDaysPreset(nextDays);
+      setStartDate(nextDays === "custom" ? readDateParam(params, "start", "") : "");
+      setEndDate(nextDays === "custom" ? readDateParam(params, "end", "") : "");
+      setAdjust(readEnumParam<AdjustMode>(params, "adjust", ["forward", "none"], "forward"));
+      setSession(readEnumParam<TradeSessionFilter>(params, "session", ["intraday", "all"], "intraday"));
+    }
+  );
 
   // In-page K-line & Equity preview state (click any card or row to view right here!)
   const [inspectTarget, setInspectTarget] = useState<InspectTarget | null>(null);

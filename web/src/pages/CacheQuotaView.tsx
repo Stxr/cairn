@@ -8,6 +8,7 @@ import { Select, type SelectOption } from "../components/ui/Select";
 import { SymbolMultiInput } from "../components/ui/SymbolInput";
 import { toast } from "../components/ui/Toast";
 import { api, formatIsoShort, marketBadgeStyle } from "../lib/api";
+import { getInitialTabParams, readEnumParam, useTabQuerySync } from "../lib/router";
 import type {
   AdjustMode,
   BackupStatusResponse,
@@ -67,6 +68,7 @@ const SYNC_RANGE_OPTIONS: SelectOption<SyncRangePreset>[] = [
 ];
 
 interface CacheQuotaViewProps {
+  active?: boolean;
   cacheData: CacheResponse | null;
   quotaData: QuotaResponse | null;
   symbolNames?: Record<string, string>;
@@ -77,6 +79,7 @@ interface CacheQuotaViewProps {
 }
 
 export function CacheQuotaView({
+  active = true,
   cacheData,
   quotaData,
   symbolNames,
@@ -85,9 +88,21 @@ export function CacheQuotaView({
   onResolveSymbolName,
   onDataChanged,
 }: CacheQuotaViewProps) {
-  const [search, setSearch] = useState("");
+  const initialQuery = useMemo(() => getInitialTabParams("cache"), []);
+  const pendingTarget = useRef<{ symbol: string; period?: string } | null>(
+    initialQuery.get("symbol")?.trim()
+      ? {
+          symbol: initialQuery.get("symbol")!.trim().toUpperCase(),
+          period: initialQuery.get("period")?.trim() || undefined,
+        }
+      : null
+  );
+
+  const [search, setSearch] = useState(() => initialQuery.get("q") ?? "");
   const [selected, setSelected] = useState<CacheItem | null>(null);
-  const [adjust, setAdjust] = useState<AdjustMode>("forward");
+  const [adjust, setAdjust] = useState<AdjustMode>(() =>
+    readEnumParam<AdjustMode>(initialQuery, "adjust", ["forward", "none"], "forward")
+  );
   const [barsResp, setBarsResp] = useState<BarsResponse | null>(null);
   const [loadingBars, setLoadingBars] = useState(false);
 
@@ -276,10 +291,53 @@ export function CacheQuotaView({
   }, [items, search]);
 
   useEffect(() => {
-    if (!selected && items.length > 0) {
+    if (items.length === 0) return;
+    if (pendingTarget.current) {
+      const { symbol: wantSym, period: wantPeriod } = pendingTarget.current;
+      pendingTarget.current = null;
+      const match =
+        items.find(
+          (x) =>
+            x.symbol.toUpperCase() === wantSym && (!wantPeriod || x.period === wantPeriod)
+        ) ?? items.find((x) => x.symbol.toUpperCase() === wantSym);
+      if (match) {
+        setSelected(match);
+        return;
+      }
+    }
+    if (!selected) {
       setSelected(items[0]);
     }
   }, [items, selected]);
+
+  useTabQuerySync(
+    "cache",
+    active,
+    {
+      symbol: selected?.symbol ?? undefined,
+      period: selected?.period ?? undefined,
+      adjust: adjust !== "forward" ? adjust : undefined,
+      q: search.trim() || undefined,
+    },
+    (params) => {
+      setSearch(params.get("q") ?? "");
+      setAdjust(readEnumParam<AdjustMode>(params, "adjust", ["forward", "none"], "forward"));
+      const wantSym = params.get("symbol")?.trim().toUpperCase();
+      const wantPeriod = params.get("period")?.trim() || undefined;
+      if (wantSym) {
+        const match =
+          items.find(
+            (x) =>
+              x.symbol.toUpperCase() === wantSym && (!wantPeriod || x.period === wantPeriod)
+          ) ?? items.find((x) => x.symbol.toUpperCase() === wantSym);
+        if (match) {
+          setSelected(match);
+        } else {
+          pendingTarget.current = { symbol: wantSym, period: wantPeriod };
+        }
+      }
+    }
+  );
 
   const selectedSymbol = selected?.symbol;
   const selectedPeriod = selected?.period;

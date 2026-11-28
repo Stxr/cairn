@@ -26,6 +26,12 @@ import {
   safeExternalUrl,
 } from "../lib/api";
 import { COMMON_INDICATOR_OPTIONS, getIndicatorHelp } from "../lib/glossary";
+import {
+  getInitialTabParams,
+  readDateParam,
+  readEnumParam,
+  useTabQuerySync,
+} from "../lib/router";
 import type {
   AdjustMode,
   BarPoint,
@@ -74,38 +80,70 @@ const DEFAULT_INDICES: { symbol: string; name: string }[] = [
   { symbol: "000001.SH", name: "上证指数" },
 ];
 
+const VALID_PERIODS: readonly Period[] = ["1m", "5m", "15m", "30m", "1h", "day", "week", "month"];
+const VALID_DAYS = ["all", "7", "15", "30", "90", "365", "1095", "2920", "custom"] as const;
+const DEFAULT_RESEARCH_INDICATORS = ["ma", "vol", "macd"];
+const VALID_INDICATOR_IDS = new Set(COMMON_INDICATOR_OPTIONS.map((o) => o.id));
+
+function parseIndicatorParam(raw: string | null): string[] {
+  if (!raw) return [...DEFAULT_RESEARCH_INDICATORS];
+  const parsed = raw
+    .split(",")
+    .map((s) => s.trim().toLowerCase())
+    .filter((id) => VALID_INDICATOR_IDS.has(id));
+  return parsed.length > 0 ? Array.from(new Set(parsed)) : [...DEFAULT_RESEARCH_INDICATORS];
+}
+
+function indicatorsDifferFromDefault(list: string[]): boolean {
+  if (list.length !== DEFAULT_RESEARCH_INDICATORS.length) return true;
+  const sortedA = [...list].sort().join(",");
+  const sortedB = [...DEFAULT_RESEARCH_INDICATORS].sort().join(",");
+  return sortedA !== sortedB;
+}
+
 interface MarketResearchViewProps {
+  active?: boolean;
   cacheItems: CacheItem[];
   universeSymbols: UniverseSymbolItem[];
   symbolNames?: Record<string, string>;
-  preset?: { symbol: string; period?: Period } | null;
-  onPresetConsumed?: () => void;
   onJumpBacktest: (preset: WorkbenchPreset) => void;
   onResolveSymbolName?: (symbol: string, name: string) => void;
   onDataChanged?: () => void;
 }
 
 export function MarketResearchView({
+  active = true,
   cacheItems,
   universeSymbols,
   symbolNames,
-  preset,
-  onPresetConsumed,
   onJumpBacktest,
   onResolveSymbolName,
   onDataChanged,
 }: MarketResearchViewProps) {
+  const initialQuery = useMemo(() => getInitialTabParams("research"), []);
+  const urlSymbolInit = initialQuery.get("symbol")?.trim().toUpperCase() || "";
+
   const [symbol, setSymbol] = useState<string>(
-    () => preset?.symbol ?? cacheItems[0]?.symbol ?? universeSymbols[0]?.symbol ?? ".DJI.US"
+    () => urlSymbolInit || cacheItems[0]?.symbol || universeSymbols[0]?.symbol || ".DJI.US"
   );
-  const [period, setPeriod] = useState<Period>(() => preset?.period ?? "1h");
-  const [adjust, setAdjust] = useState<AdjustMode>("forward");
-  const [session, setSession] = useState<TradeSessionFilter>("intraday");
-  const [daysPreset, setDaysPreset] = useState<string>("365");
-  const [startDate, setStartDate] = useState<string>("");
-  const [endDate, setEndDate] = useState<string>("");
+  const [period, setPeriod] = useState<Period>(() =>
+    readEnumParam<Period>(initialQuery, "period", VALID_PERIODS, "1h")
+  );
+  const [adjust, setAdjust] = useState<AdjustMode>(() =>
+    readEnumParam<AdjustMode>(initialQuery, "adjust", ["forward", "none"], "forward")
+  );
+  const [session, setSession] = useState<TradeSessionFilter>(() =>
+    readEnumParam<TradeSessionFilter>(initialQuery, "session", ["intraday", "all"], "intraday")
+  );
+  const [daysPreset, setDaysPreset] = useState<string>(() =>
+    readEnumParam(initialQuery, "days", VALID_DAYS, "365")
+  );
+  const [startDate, setStartDate] = useState<string>(() => readDateParam(initialQuery, "start", ""));
+  const [endDate, setEndDate] = useState<string>(() => readDateParam(initialQuery, "end", ""));
   const [autoSync, setAutoSync] = useState<boolean>(true);
-  const [selectedIndicators, setSelectedIndicators] = useState<string[]>(["ma", "vol", "macd"]);
+  const [selectedIndicators, setSelectedIndicators] = useState<string[]>(() =>
+    parseIndicatorParam(initialQuery.get("ind"))
+  );
 
   const [barsResp, setBarsResp] = useState<BarsResponse | null>(null);
   const [loading, setLoading] = useState(false);
@@ -118,7 +156,41 @@ export function MarketResearchView({
   const [newsError, setNewsError] = useState<string | null>(null);
 
   const seqRef = useRef(0);
-  const initPickedRef = useRef(Boolean(preset));
+  const initPickedRef = useRef(Boolean(urlSymbolInit));
+
+  useTabQuerySync(
+    "research",
+    active,
+    {
+      symbol: symbol.trim().toUpperCase() || undefined,
+      period: period !== "1h" ? period : undefined,
+      days: daysPreset !== "365" ? daysPreset : undefined,
+      start: daysPreset === "custom" && startDate ? startDate : undefined,
+      end: daysPreset === "custom" && endDate ? endDate : undefined,
+      adjust: adjust !== "forward" ? adjust : undefined,
+      session: session !== "intraday" ? session : undefined,
+      ind: indicatorsDifferFromDefault(selectedIndicators)
+        ? selectedIndicators.join(",")
+        : undefined,
+    },
+    (params) => {
+      const nextSym = params.get("symbol")?.trim().toUpperCase();
+      if (nextSym) {
+        initPickedRef.current = true;
+        setSymbol(nextSym);
+      }
+      setPeriod(readEnumParam<Period>(params, "period", VALID_PERIODS, "1h"));
+      setAdjust(readEnumParam<AdjustMode>(params, "adjust", ["forward", "none"], "forward"));
+      setSession(readEnumParam<TradeSessionFilter>(params, "session", ["intraday", "all"], "intraday"));
+      const nextDays = readEnumParam(params, "days", VALID_DAYS, "365");
+      setDaysPreset(nextDays);
+      setStartDate(nextDays === "custom" ? readDateParam(params, "start", "") : "");
+      setEndDate(nextDays === "custom" ? readDateParam(params, "end", "") : "");
+      if (params.has("ind")) {
+        setSelectedIndicators(parseIndicatorParam(params.get("ind")));
+      }
+    }
+  );
 
   const mainIndOptions = useMemo(
     () => COMMON_INDICATOR_OPTIONS.filter((o) => o.pane === "main"),
@@ -208,7 +280,7 @@ export function MarketResearchView({
     ]
   );
 
-  // Sync first cached item symbol once bootstrap finishes if no preset was provided (keep default 1h period)
+  // Sync first cached item symbol once bootstrap finishes if no URL symbol was provided (keep default 1h period)
   useEffect(() => {
     if (!initPickedRef.current && cacheItems.length > 0) {
       initPickedRef.current = true;
@@ -216,15 +288,6 @@ export function MarketResearchView({
       setSymbol(first.symbol);
     }
   }, [cacheItems]);
-
-  // Consume external preset (e.g. from Cache page)
-  useEffect(() => {
-    if (!preset) return;
-    initPickedRef.current = true;
-    setSymbol(preset.symbol.toUpperCase());
-    if (preset.period) setPeriod(preset.period);
-    onPresetConsumed?.();
-  }, [preset, onPresetConsumed]);
 
   // Reload whenever query inputs or indicator toggles change
   useEffect(() => {
