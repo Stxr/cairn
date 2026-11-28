@@ -134,6 +134,7 @@ class Signal(BaseModel):
     strength: float = 1.0
     indicators: dict[str, float | str] = Field(default_factory=dict)
     suggested_qty: int | None = None
+    target_weight: float | None = Field(default=None, ge=0.0, le=1.0)
 
 
 class OrderIntent(BaseModel):

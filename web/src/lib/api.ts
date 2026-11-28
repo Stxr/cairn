@@ -30,6 +30,7 @@ import type {
   OpsReportResponse,
   OpsScheduleUpdateResponse,
   Period,
+  PortfolioBacktestResponse,
   QuotaResponse,
   RuntimeStatus,
   StrategiesResponse,
@@ -251,6 +252,7 @@ export const api = {
     days?: number | null;
     capital: number;
     slippage_bps: number;
+    cash_yield_annual?: number;
     adjust: AdjustMode;
     session: TradeSessionFilter;
     auto_sync?: boolean;
@@ -260,6 +262,26 @@ export const api = {
     requestJson<BacktestRunResponse>("/api/backtest/run", {
       method: "POST",
       body: JSON.stringify({ ...body, include_bars: true, include_indicators: true }),
+    }),
+  runPortfolioBacktest: (body: {
+    allocations: { symbol: string; weight: number }[];
+    period: Period;
+    strategy_type: string;
+    params: Record<string, number>;
+    rebalance_days: number;
+    cash_yield_annual: number;
+    start?: string | null;
+    end?: string | null;
+    days?: number | null;
+    capital: number;
+    slippage_bps: number;
+    adjust: AdjustMode;
+    session: TradeSessionFilter;
+    auto_sync?: boolean;
+  }) =>
+    requestJson<PortfolioBacktestResponse>("/api/backtest/portfolio", {
+      method: "POST",
+      body: JSON.stringify(body),
     }),
   runBacktestBatch: (body: {
     symbols: string[];

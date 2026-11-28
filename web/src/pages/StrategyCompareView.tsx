@@ -216,7 +216,7 @@ export function StrategyCompareView({
       .map((s) => ({
         value: s.type,
         label: s.display_name,
-        hint: s.category === "volume_price" ? "量价" : "经典",
+        hint: s.category === "macro" ? "宏观" : s.category === "volume_price" ? "量价" : "经典",
         help: getStrategyHelp(s.type, s.display_name, s.description),
       }));
   }, [strategies]);

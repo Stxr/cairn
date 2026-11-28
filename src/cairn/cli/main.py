@@ -45,12 +45,18 @@ from cairn.data.quota import QuotaBudgetExceededError, StateDatabase
 from cairn.data.storage import MarketDataStore
 from cairn.data.syncer import HistorySyncer
 from cairn.live.daemon import (
+    DEFAULT_WEB_HOST,
+    DEFAULT_WEB_PORT,
     DaemonError,
     DaemonManager,
     DaemonTarget,
+    extract_web_bind_from_argv,
+    format_lan_web_urls,
     format_uptime,
     format_web_url,
+    is_loopback_host,
     is_port_in_use,
+    is_wildcard_host,
     probe_local_cairn_web,
     read_web_runtime,
     remove_web_runtime,
@@ -275,6 +281,8 @@ def upgrade_cmd(
                 f"[bold green]✓ 已通过 launchd 平滑重启常驻 daemon[/bold green] "
                 f"(label=[bold cyan]{new_ld['label']}[/bold cyan], PID={new_ld.get('pid') or '-'})"
             )
+            if new_ld.get("web_host") is not None and new_ld.get("web_port") is not None:
+                console.print("\n".join(_format_web_access_lines(str(new_ld["web_host"]), int(new_ld["web_port"]))))
         except DaemonError as exc:
             console.print(f"[bold red]✗ 全局命令已更新，但重启 launchd daemon 失败：{exc}[/bold red]")
             raise typer.Exit(code=1)
@@ -294,8 +302,12 @@ def upgrade_cmd(
             console.print(
                 f"[bold green]✓ 已自动重启后台 daemon[/bold green] "
                 f"(PID=[bold cyan]{new_state.pid}[/bold cyan], target={new_state.target})"
-                + (f" · Web: [cyan]{new_state.web_url}[/cyan]" if new_state.web_url else "")
             )
+            bind = extract_web_bind_from_argv(new_state.argv)
+            if bind is not None:
+                console.print("\n".join(_format_web_access_lines(bind[0], bind[1])))
+            elif new_state.web_url:
+                console.print(f"  本机访问:   [bold cyan]{new_state.web_url}[/bold cyan]")
         except DaemonError as exc:
             console.print(f"[bold red]✗ 全局命令已更新，但重启 daemon 失败：{exc}[/bold red]")
             raise typer.Exit(code=1)
@@ -721,10 +733,47 @@ def monitor_cmd(
     asyncio.run(_run())
 
 
+def _format_web_access_lines(
+    host: str,
+    port: int,
+    *,
+    indent: str = "  ",
+    include_api_docs: bool = True,
+    lan_ips: list[str] | None = None,
+) -> list[str]:
+    """Render local and LAN access URL lines for CLI startup banners."""
+    local_url = format_web_url(host, port)
+    lan_urls = format_lan_web_urls(host, port, lan_ips=lan_ips)
+    docs_suffix = f"  [dim](API 文档: {local_url}/api/docs )[/dim]" if include_api_docs else ""
+    if is_wildcard_host(host):
+        lines = [f"{indent}本机访问:   [bold cyan]{local_url}[/bold cyan]{docs_suffix}"]
+        if lan_urls:
+            lan_display = "  /  ".join(f"[bold cyan]{u}[/bold cyan]" for u in lan_urls)
+            lines.append(f"{indent}局域网访问: {lan_display}")
+        else:
+            lines.append(f"{indent}局域网访问: [yellow]暂未检测到可用局域网 IP（已监听 {host}:{port}）[/yellow]")
+        return lines
+    if is_loopback_host(host):
+        return [
+            f"{indent}本机访问:   [bold cyan]{local_url}[/bold cyan]{docs_suffix}",
+            f"{indent}局域网访问: [dim]未开启（仅本机监听；如需局域网访问请传 --host 0.0.0.0）[/dim]",
+        ]
+    return [f"{indent}服务访问:   [bold cyan]{local_url}[/bold cyan]{docs_suffix}"]
+
+
+def _format_lan_status_cell(host: str, port: int) -> str:
+    if is_loopback_host(host):
+        return "[dim]未开启（仅本机 127.0.0.1 监听）[/dim]"
+    lan_urls = format_lan_web_urls(host, port)
+    if lan_urls:
+        return "  /  ".join(f"[bold cyan]{u}[/bold cyan]" for u in lan_urls)
+    return f"[yellow]暂未检测到可用局域网 IP（监听 {host}:{port}）[/yellow]"
+
+
 @app.command("web")
 def web_cmd(
-    host: str = typer.Option("127.0.0.1", help="监听地址（默认仅本机 127.0.0.1）"),
-    port: int = typer.Option(8787, help="监听端口"),
+    host: str = typer.Option(DEFAULT_WEB_HOST, help="监听地址（默认 0.0.0.0，支持本机与局域网访问；仅本机可传 127.0.0.1）"),
+    port: int = typer.Option(DEFAULT_WEB_PORT, help="监听端口"),
     open_browser: bool = typer.Option(True, "--open/--no-open", help="启动后自动打开浏览器"),
     auto_monitor: bool = typer.Option(False, "--auto-monitor/--no-auto-monitor", help="启动时自动开启实时监控与飞书 WS 机器人"),
     mode: ExecutionMode = typer.Option(ExecutionMode.SIGNAL_ONLY, help="auto-monitor 执行模式: signal_only | paper | live"),
@@ -756,8 +805,12 @@ def web_cmd(
         auto_monitor_mode=mode,
     )
     url = format_web_url(host, port)
-    console.print(f"[bold cyan]Cairn Web 工作台已启动：[/bold cyan]{url}")
-    console.print(f"[dim]主目录: {settings.cairn_home} · API 文档: {url}/api/docs · 按 Ctrl+C 停止[/dim]")
+    banner_lines = [
+        "[bold cyan]Cairn Web 工作台已启动：[/bold cyan]",
+        *_format_web_access_lines(host, port),
+        f"  [dim]主目录: {settings.cairn_home} · 按 Ctrl+C 停止[/dim]",
+    ]
+    console.print("\n".join(banner_lines))
 
     if open_browser:
         threading.Timer(0.8, lambda: webbrowser.open(url)).start()
@@ -834,8 +887,8 @@ def daemon_start(
         ExecutionMode.SIGNAL_ONLY,
         help="实时监控执行模式: signal_only | paper | live（all / monitor 生效）",
     ),
-    host: str = typer.Option("127.0.0.1", help="Web 服务监听地址（all / web 生效）"),
-    port: int = typer.Option(8787, help="Web 服务监听端口（all / web 生效）"),
+    host: str = typer.Option(DEFAULT_WEB_HOST, help="Web 服务监听地址（默认 0.0.0.0 支持局域网访问，all / web 生效）"),
+    port: int = typer.Option(DEFAULT_WEB_PORT, help="Web 服务监听端口（all / web 生效）"),
     universe_file: Optional[Path] = typer.Option(None, help="观察池配置（默认 ~/.cairn/config/universe.yaml）"),
     strategies_file: Optional[Path] = typer.Option(None, help="策略配置（默认 ~/.cairn/config/strategies.yaml）"),
     startup_wait: float = typer.Option(1.5, help="启动健康检查等待秒数"),
@@ -873,7 +926,7 @@ def daemon_start(
         + (f" · 模式: [bold]{state.mode}[/bold]" if state.target in (DaemonTarget.ALL.value, DaemonTarget.MONITOR.value) else ""),
     ]
     if state.web_url:
-        lines.append(f"  Web 工作台: [bold cyan]{state.web_url}[/bold cyan]  [dim](API 文档: {state.web_url}/api/docs )[/dim]")
+        lines.extend(_format_web_access_lines(host, port))
     lines.append(f"  主目录: [dim]{settings.cairn_home}[/dim]")
     lines.append(f"  日志: [dim]{state.log_file}[/dim]")
     lines.append("  查看状态: `cairn daemon status` · 实时日志: `cairn daemon logs -f`")
@@ -918,7 +971,7 @@ def daemon_restart(
         None,
         help="可选切换执行模式: signal_only | paper | live（留空沿用上次配置）",
     ),
-    host: Optional[str] = typer.Option(None, help="可选覆盖 Web 监听地址（默认 127.0.0.1）"),
+    host: Optional[str] = typer.Option(None, help="可选覆盖 Web 监听地址（默认 0.0.0.0）"),
     port: Optional[int] = typer.Option(None, help="可选覆盖 Web 监听端口（默认 8787）"),
     universe_file: Optional[Path] = typer.Option(None, help="可选覆盖观察池配置"),
     strategies_file: Optional[Path] = typer.Option(None, help="可选覆盖策略配置"),
@@ -940,14 +993,19 @@ def daemon_restart(
         except DaemonError as exc:
             console.print(f"[bold red]✗ {exc}[/bold red]")
             raise typer.Exit(code=1)
-        console.print(
+        lines = [
             f"[bold green]✓ 已通过 launchd 平滑重启常驻 daemon[/bold green] "
-            f"(label=[bold cyan]{new_ld['label']}[/bold cyan], PID={new_ld.get('pid') or '重启中'})"
-        )
+            f"(label=[bold cyan]{new_ld['label']}[/bold cyan], PID={new_ld.get('pid') or '重启中'})",
+        ]
+        if new_ld.get("web_host") is not None and new_ld.get("web_port") is not None:
+            lines.extend(_format_web_access_lines(str(new_ld["web_host"]), int(new_ld["web_port"])))
+        console.print("\n".join(lines))
         return
     if ld["loaded"] and explicit_override:
         eff_target = target or DaemonTarget.ALL
         eff_mode = mode.value if mode else ExecutionMode.SIGNAL_ONLY.value
+        eff_host = host or (str(ld["web_host"]) if ld.get("web_host") else DEFAULT_WEB_HOST)
+        eff_port = port or (int(ld["web_port"]) if ld.get("web_port") else DEFAULT_WEB_PORT)
         uni_path = universe_file.expanduser().resolve() if universe_file else settings.universe_file
         strat_path = strategies_file.expanduser().resolve() if strategies_file else settings.strategies_file
         try:
@@ -956,25 +1014,29 @@ def daemon_restart(
                 mode=eff_mode,
                 universe_file=uni_path,
                 strategies_file=strat_path,
-                host=host or "127.0.0.1",
-                port=port or 8787,
+                host=eff_host,
+                port=eff_port,
                 cairn_home=settings.cairn_home,
             )
         except DaemonError as exc:
             console.print(f"[bold red]✗ {exc}[/bold red]")
             raise typer.Exit(code=1)
-        console.print(
+        lines = [
             f"[bold green]✓ 已更新并重启 launchd 常驻 daemon[/bold green] "
-            f"(label=[bold cyan]{new_ld['label']}[/bold cyan], target={eff_target.value}, PID={new_ld.get('pid') or '启动中'})"
-        )
+            f"(label=[bold cyan]{new_ld['label']}[/bold cyan], target={eff_target.value}, PID={new_ld.get('pid') or '启动中'})",
+        ]
+        if eff_target in (DaemonTarget.ALL, DaemonTarget.WEB):
+            lines.extend(_format_web_access_lines(eff_host, eff_port))
+        console.print("\n".join(lines))
         return
     argv: list[str] | None = None
     eff_target_str: str | None = None
     eff_mode_str: str | None = None
     eff_web_url: str | None = None
 
-    eff_host = host or "127.0.0.1"
-    eff_port = port or 8787
+    prev_bind = extract_web_bind_from_argv(prev.argv) if prev and prev.argv else None
+    eff_host = host or (prev_bind[0] if prev_bind else DEFAULT_WEB_HOST)
+    eff_port = port or (prev_bind[1] if prev_bind else DEFAULT_WEB_PORT)
     if explicit_override:
         valid_targets = {t.value for t in DaemonTarget}
         eff_target = target or (
@@ -1026,8 +1088,11 @@ def daemon_restart(
         f"  PID: [bold cyan]{started.pid}[/bold cyan] · 目标: [bold]{started.target}[/bold]"
         + (f" · 模式: [bold]{started.mode}[/bold]" if started.target in (DaemonTarget.ALL.value, DaemonTarget.MONITOR.value) else ""),
     ]
-    if started.web_url:
-        lines.append(f"  Web 工作台: [bold cyan]{started.web_url}[/bold cyan]  [dim](API 文档: {started.web_url}/api/docs )[/dim]")
+    started_bind = extract_web_bind_from_argv(started.argv)
+    if started_bind is not None:
+        lines.extend(_format_web_access_lines(started_bind[0], started_bind[1]))
+    elif started.web_url:
+        lines.append(f"  本机访问:   [bold cyan]{started.web_url}[/bold cyan]  [dim](API 文档: {started.web_url}/api/docs )[/dim]")
     lines.append(f"  日志: [dim]{started.log_file}[/dim]")
     console.print("\n".join(lines))
 
@@ -1062,7 +1127,14 @@ def daemon_status() -> None:
                 tbl.add_row("清理记录", "已自动清理残留的过期 PID 文件")
         tbl.add_row("开机自启/保活", ld_str)
         if live_web is not None:
-            tbl.add_row("Web 工作台", _format_external_web_row(live_web))
+            tbl.add_row("Web 工作台 (本机)", _format_external_web_row(live_web))
+            tbl.add_row(
+                "局域网访问",
+                _format_lan_status_cell(
+                    str(live_web.get("host", DEFAULT_WEB_HOST)),
+                    int(live_web.get("port", DEFAULT_WEB_PORT)),
+                ),
+            )
             tbl.add_row("API 文档", f"[dim]{live_web['api_docs_url']}[/dim]")
         else:
             tbl.add_row("Web 工作台", "[dim]未运行（执行 `cairn daemon start` 启动）[/dim]")
@@ -1081,15 +1153,33 @@ def daemon_status() -> None:
     if s.target in (DaemonTarget.ALL.value, DaemonTarget.MONITOR.value):
         tbl.add_row("执行模式", s.mode)
 
-    # Resolve local Web URL from daemon state or live `.web.json` / health probe
+    # Resolve local & LAN Web URLs from daemon state or live `.web.json` / health probe
     daemon_web_url = s.web_url or (
         str(live_web["url"]) if live_web is not None and int(live_web.get("pid", 0)) == s.pid else ""
     )
+    daemon_bind = extract_web_bind_from_argv(s.argv)
     if daemon_web_url:
-        tbl.add_row("Web 工作台", f"[bold cyan]{daemon_web_url}[/bold cyan]")
+        tbl.add_row("Web 工作台 (本机)", f"[bold cyan]{daemon_web_url}[/bold cyan]")
+        if daemon_bind is not None:
+            tbl.add_row("局域网访问", _format_lan_status_cell(daemon_bind[0], daemon_bind[1]))
+        elif live_web is not None and int(live_web.get("pid", 0)) == s.pid:
+            tbl.add_row(
+                "局域网访问",
+                _format_lan_status_cell(
+                    str(live_web.get("host", DEFAULT_WEB_HOST)),
+                    int(live_web.get("port", DEFAULT_WEB_PORT)),
+                ),
+            )
         tbl.add_row("API 文档", f"[dim]{daemon_web_url}/api/docs[/dim]")
     elif live_web is not None:
-        tbl.add_row("Web 工作台", _format_external_web_row(live_web))
+        tbl.add_row("Web 工作台 (本机)", _format_external_web_row(live_web))
+        tbl.add_row(
+            "局域网访问",
+            _format_lan_status_cell(
+                str(live_web.get("host", DEFAULT_WEB_HOST)),
+                int(live_web.get("port", DEFAULT_WEB_PORT)),
+            ),
+        )
         tbl.add_row("API 文档", f"[dim]{live_web['api_docs_url']}[/dim]")
     else:
         tbl.add_row(
@@ -1141,8 +1231,8 @@ def daemon_logs(
 def daemon_install_launchd(
     target: DaemonTarget = typer.Option(DaemonTarget.ALL, help="常驻运行目标: all | web | monitor | bot"),
     mode: ExecutionMode = typer.Option(ExecutionMode.SIGNAL_ONLY, help="执行模式: signal_only | paper | live"),
-    host: str = typer.Option("127.0.0.1", help="Web 监听地址"),
-    port: int = typer.Option(8787, help="Web 监听端口"),
+    host: str = typer.Option(DEFAULT_WEB_HOST, help="Web 监听地址（默认 0.0.0.0，支持本机与局域网访问）"),
+    port: int = typer.Option(DEFAULT_WEB_PORT, help="Web 监听端口"),
     prevent_sleep: bool = typer.Option(True, "--prevent-sleep/--allow-sleep", help="启用 caffeinate -i 防止空闲休眠断开行情长连接"),
 ) -> None:
     """安装 macOS LaunchAgent（RunAtLoad + KeepAlive），实现开机自启与崩溃自动拉起。"""
@@ -1162,12 +1252,15 @@ def daemon_install_launchd(
         console.print(f"[bold red]✗ {exc}[/bold red]")
         raise typer.Exit(code=1) from exc
 
-    console.print(
-        f"[bold green]✓ 已启用 macOS launchd 常驻保活[/bold green] ({res['label']})\n"
-        f"  PID: [bold cyan]{res.get('pid') or '启动中'}[/bold cyan] · 目标: [bold]{target.value}[/bold] · 防空闲休眠: [bold]{prevent_sleep}[/bold]\n"
-        f"  Plist: [dim]{res['plist_path']}[/dim]\n"
-        f"  日志: [dim]{res['log_path']}[/dim]"
-    )
+    lines = [
+        f"[bold green]✓ 已启用 macOS launchd 常驻保活[/bold green] ({res['label']})",
+        f"  PID: [bold cyan]{res.get('pid') or '启动中'}[/bold cyan] · 目标: [bold]{target.value}[/bold] · 防空闲休眠: [bold]{prevent_sleep}[/bold]",
+    ]
+    if target in (DaemonTarget.ALL, DaemonTarget.WEB):
+        lines.extend(_format_web_access_lines(host, port))
+    lines.append(f"  Plist: [dim]{res['plist_path']}[/dim]")
+    lines.append(f"  日志: [dim]{res['log_path']}[/dim]")
+    console.print("\n".join(lines))
 
 
 @daemon_app.command("uninstall-launchd")
@@ -2048,8 +2141,32 @@ def ops_check_gaps_cmd(
         include_verified=include_verified,
     )
     gaps = audit["gaps"]
+    uni_names: dict[str, str] = {}
+    if settings.universe_file.exists():
+        try:
+            for _, grp in load_universe(settings.universe_file).markets.items():
+                for entry in grp.symbols:
+                    if entry.name:
+                        uni_names[entry.symbol.upper()] = entry.name
+        except Exception:
+            pass
+    statics_map = {s.symbol.upper(): s for s in state_db.list_all_statics()}
+    catalog_names = state_db.lookup_catalog_names([g.symbol.upper() for g in gaps])
+
+    def _gap_name(sym: str) -> str:
+        u = sym.upper()
+        st = statics_map.get(u)
+        return (
+            (st.name_zh or uni_names.get(u, "") or catalog_names.get(u, "") or st.name_en)
+            if st
+            else (uni_names.get(u, "") or catalog_names.get(u, ""))
+        )
+
     if as_json:
-        payload = {**{k: v for k, v in audit.items() if k != "gaps"}, "gaps": [g.to_dict() for g in gaps]}
+        payload = {
+            **{k: v for k, v in audit.items() if k != "gaps"},
+            "gaps": [{**g.to_dict(), "name": _gap_name(g.symbol)} for g in gaps],
+        }
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return
 
@@ -2068,6 +2185,7 @@ def ops_check_gaps_cmd(
 
     tbl = Table(title=f"检出缺口明细（展示前 {min(len(gaps), 40)} / {len(gaps)} 处）")
     tbl.add_column("标的", style="bold cyan")
+    tbl.add_column("名称")
     tbl.add_column("市场")
     tbl.add_column("交易日")
     tbl.add_column("类型")
@@ -2076,6 +2194,7 @@ def ops_check_gaps_cmd(
     for g in gaps[:40]:
         tbl.add_row(
             g.symbol,
+            _gap_name(g.symbol) or "-",
             g.market.value,
             g.trade_date,
             g.kind,

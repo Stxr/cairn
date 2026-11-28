@@ -26,11 +26,13 @@ class BacktestEngine:
         position_pct: float = 0.95,
         slippage_bps: float = 2.0,
         lot_size: int | None = None,
+        cash_yield_annual: float = 0.0,
     ) -> None:
         self.initial_capital = initial_capital
         self.position_pct = position_pct
         self.slippage_bps = slippage_bps
         self.lot_size = lot_size
+        self.cash_yield_annual = max(0.0, float(cash_yield_annual))
 
     def run(
         self,
@@ -66,91 +68,74 @@ class BacktestEngine:
         prev_day_close: float | None = None
         last_close_of_day: float | None = None
 
+        daily_cash_rate = (
+            (1.0 + self.cash_yield_annual) ** (1.0 / 242.0) - 1.0
+            if self.cash_yield_annual > 0.0
+            else 0.0
+        )
+
         for bar in bars:
             local_day = bar.timestamp.astimezone(tz).strftime("%Y-%m-%d")
 
-            # New local trading day transition: release CN T+1 locked shares & record prev day close
+            # New local trading day transition: release CN T+1 locked shares & accrue idle cash yield
             if current_local_day is None:
                 current_local_day = local_day
             elif local_day != current_local_day:
                 prev_day_close = last_close_of_day
                 current_local_day = local_day
                 pos.available_quantity = pos.quantity
+                if daily_cash_rate > 0.0 and cash > 0.0:
+                    cash *= 1.0 + daily_cash_rate
 
             # 1. Execute pending signals from previous bar at THIS bar's open (zero look-ahead)
             if pending_signals:
                 sig = pending_signals[-1]
                 pending_signals.clear()
-                exec_px = rule.apply_slippage(sig.side, bar.open)
 
-                # CN daily price limit check (limit-up blocks BUY, limit-down blocks SELL)
-                blocked_by_limit = False
-                if rule.price_limit_pct is not None and prev_day_close and prev_day_close > 0:
+                def _is_limit_blocked(action_side: SignalSide) -> bool:
+                    if rule.price_limit_pct is None or not prev_day_close or prev_day_close <= 0:
+                        return False
                     up_lim = prev_day_close * (1.0 + rule.price_limit_pct - 0.0005)
                     dn_lim = prev_day_close * (1.0 - rule.price_limit_pct + 0.0005)
-                    if sig.side == SignalSide.BUY and bar.open >= up_lim:
-                        blocked_by_limit = True
-                    elif sig.side == SignalSide.SELL and bar.open <= dn_lim:
-                        blocked_by_limit = True
+                    if action_side == SignalSide.BUY and bar.open >= up_lim:
+                        return True
+                    if action_side == SignalSide.SELL and bar.open <= dn_lim:
+                        return True
+                    return False
 
-                if blocked_by_limit:
-                    rejected_orders += 1
-                elif sig.side == SignalSide.BUY and pos.quantity == 0:
-                    budget = cash * self.position_pct
+                def _exec_buy(budget: float) -> None:
+                    nonlocal cash, rejected_orders
+                    if _is_limit_blocked(SignalSide.BUY):
+                        rejected_orders += 1
+                        return
+                    exec_px = rule.apply_slippage(SignalSide.BUY, bar.open)
                     raw_qty = int(budget // exec_px) if exec_px > 0 else 0
                     qty = rule.round_quantity(raw_qty, lot_size=self.lot_size)
-                    if qty > 0:
+                    if qty <= 0:
+                        return
+                    comm, stamp = rule.calc_fees(SignalSide.BUY, qty, exec_px)
+                    total_cost = qty * exec_px + comm + stamp
+                    lot_step = self.lot_size or rule.default_lot_size
+                    while qty > 0 and total_cost > cash:
+                        qty -= lot_step
+                        if qty <= 0:
+                            break
                         comm, stamp = rule.calc_fees(SignalSide.BUY, qty, exec_px)
                         total_cost = qty * exec_px + comm + stamp
-                        # Shrink by 1 lot if fees push slightly over cash
-                        lot_step = self.lot_size or rule.default_lot_size
-                        while qty > 0 and total_cost > cash:
-                            qty -= lot_step
-                            if qty <= 0:
-                                break
-                            comm, stamp = rule.calc_fees(SignalSide.BUY, qty, exec_px)
-                            total_cost = qty * exec_px + comm + stamp
-                        if qty > 0 and total_cost <= cash:
-                            cash -= total_cost
-                            pos.quantity = qty
-                            pos.available_quantity = 0 if rule.t_plus_one else qty
-                            pos.avg_cost = total_cost / qty
-                            pos.last_buy_trade_date = local_day
-                            fills.append(
-                                Fill(
-                                    fill_id=uuid.uuid4().hex[:12],
-                                    symbol=sym,
-                                    market=market,
-                                    side=SignalSide.BUY,
-                                    quantity=qty,
-                                    price=exec_px,
-                                    commission=comm,
-                                    stamp_duty=stamp,
-                                    slippage_cost=abs(exec_px - bar.open) * qty,
-                                    timestamp=bar.timestamp,
-                                    strategy=strategy.name,
-                                    reason=sig.reason,
-                                )
-                            )
-                elif sig.side == SignalSide.SELL and pos.quantity > 0:
-                    if pos.available_quantity <= 0:
-                        # Blocked by CN T+1
-                        rejected_orders += 1
-                    else:
-                        qty = pos.available_quantity
-                        comm, stamp = rule.calc_fees(SignalSide.SELL, qty, exec_px)
-                        proceeds = qty * exec_px - comm - stamp
-                        cash += proceeds
-                        pos.quantity -= qty
-                        pos.available_quantity -= qty
-                        if pos.quantity == 0:
-                            pos.avg_cost = 0.0
+                    if qty > 0 and total_cost <= cash:
+                        prev_notional = pos.quantity * pos.avg_cost
+                        cash -= total_cost
+                        pos.quantity += qty
+                        if not rule.t_plus_one:
+                            pos.available_quantity += qty
+                        pos.avg_cost = (prev_notional + total_cost) / pos.quantity
+                        pos.last_buy_trade_date = local_day
                         fills.append(
                             Fill(
                                 fill_id=uuid.uuid4().hex[:12],
                                 symbol=sym,
                                 market=market,
-                                side=SignalSide.SELL,
+                                side=SignalSide.BUY,
                                 quantity=qty,
                                 price=exec_px,
                                 commission=comm,
@@ -161,6 +146,65 @@ class BacktestEngine:
                                 reason=sig.reason,
                             )
                         )
+
+                def _exec_sell(desired_qty: int) -> None:
+                    nonlocal cash, rejected_orders
+                    if _is_limit_blocked(SignalSide.SELL):
+                        rejected_orders += 1
+                        return
+                    if pos.available_quantity <= 0:
+                        rejected_orders += 1
+                        return
+                    qty = min(pos.available_quantity, desired_qty)
+                    if qty <= 0:
+                        return
+                    exec_px = rule.apply_slippage(SignalSide.SELL, bar.open)
+                    comm, stamp = rule.calc_fees(SignalSide.SELL, qty, exec_px)
+                    proceeds = qty * exec_px - comm - stamp
+                    cash += proceeds
+                    pos.quantity -= qty
+                    pos.available_quantity -= qty
+                    if pos.quantity == 0:
+                        pos.avg_cost = 0.0
+                    fills.append(
+                        Fill(
+                            fill_id=uuid.uuid4().hex[:12],
+                            symbol=sym,
+                            market=market,
+                            side=SignalSide.SELL,
+                            quantity=qty,
+                            price=exec_px,
+                            commission=comm,
+                            stamp_duty=stamp,
+                            slippage_cost=abs(exec_px - bar.open) * qty,
+                            timestamp=bar.timestamp,
+                            strategy=strategy.name,
+                            reason=sig.reason,
+                        )
+                    )
+
+                if sig.target_weight is not None:
+                    tw = max(0.0, min(1.0, float(sig.target_weight)))
+                    if tw <= 1e-6:
+                        if pos.quantity > 0:
+                            _exec_sell(pos.available_quantity)
+                    else:
+                        total_eq_open = cash + pos.quantity * bar.open
+                        target_val = total_eq_open * tw * self.position_pct
+                        cur_val = pos.quantity * bar.open
+                        diff_val = target_val - cur_val
+                        if diff_val > 0.0:
+                            _exec_buy(min(cash, diff_val))
+                        elif diff_val < 0.0 and pos.quantity > 0:
+                            exec_px_est = rule.apply_slippage(SignalSide.SELL, bar.open)
+                            raw_sell = int((-diff_val) // exec_px_est) if exec_px_est > 0 else 0
+                            sell_qty = rule.round_quantity(raw_sell, lot_size=self.lot_size)
+                            if sell_qty > 0:
+                                _exec_sell(sell_qty)
+                elif sig.side == SignalSide.BUY and pos.quantity == 0:
+                    _exec_buy(cash * self.position_pct)
+                elif sig.side == SignalSide.SELL and pos.quantity > 0:
+                    _exec_sell(pos.available_quantity)
 
             # 2. Mark-to-market & push bar to strategy context
             pos.last_price = bar.close

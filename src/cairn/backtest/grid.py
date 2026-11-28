@@ -78,6 +78,7 @@ def run_parameter_grid(
     slippage_bps: float = 2.0,
     lot_size: int | None = None,
     max_combinations: int = 200,
+    initial_state: dict[str, Any] | None = None,
 ) -> GridSearchResult:
     """Evaluate a 1D or 2D parameter grid using the unified BacktestEngine."""
     key = strategy_type.lower().strip()
@@ -135,7 +136,14 @@ def run_parameter_grid(
             continue
 
         strategy = create_strategy(key, name=key, params=params)
-        res = engine.run(sym, period, bars, strategy, record_indicators=False)
+        res = engine.run(
+            sym,
+            period,
+            bars,
+            strategy,
+            record_indicators=False,
+            initial_state=dict(initial_state) if initial_state else None,
+        )
         cells.append(
             GridCellResult(
                 params=params,

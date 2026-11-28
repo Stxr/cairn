@@ -50,9 +50,14 @@ class MarketRule:
 
 def get_market_rule(market: Market, symbol: str = "", slippage_bps: float = 2.0) -> MarketRule:
     if market == Market.CN:
-        # ChiNext (300/301) and STAR (688) have 20% daily limit; main board 10%
-        code = symbol.split(".")[0]
-        limit_pct = 0.20 if code.startswith(("300", "301", "688")) else 0.10
+        # ChiNext (300/301), STAR (688), and STAR ETFs (588) have 20% daily limit; main board 10%.
+        # CN ETFs (51/56/58 on SH, 15/16 on SZ) are exempt from stamp duty.
+        sym_up = symbol.upper().strip()
+        code, _, suffix = sym_up.partition(".")
+        is_etf = (suffix == "SH" and code.startswith(("51", "56", "58"))) or (
+            suffix == "SZ" and code.startswith(("15", "16"))
+        )
+        limit_pct = 0.20 if code.startswith(("300", "301", "688", "588")) else 0.10
         return MarketRule(
             market=Market.CN,
             t_plus_one=True,
@@ -60,7 +65,7 @@ def get_market_rule(market: Market, symbol: str = "", slippage_bps: float = 2.0)
             slippage_bps=slippage_bps,
             commission_rate=0.00025,
             min_commission=5.0,
-            sell_stamp_duty_rate=0.0005,  # A-share halved stamp duty (0.05% sell-side)
+            sell_stamp_duty_rate=0.0 if is_etf else 0.0005,  # ETFs exempt; A-shares 0.05% sell-side
             buy_stamp_duty_rate=0.0,
             platform_fee_per_order=0.0,
             platform_fee_per_share=0.0,

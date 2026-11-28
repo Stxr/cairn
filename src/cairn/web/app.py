@@ -22,6 +22,7 @@ from longbridge.openapi import AsyncQuoteContext
 from cairn.backtest.engine import BacktestEngine
 from cairn.backtest.grid import SUPPORTED_OBJECTIVES, run_parameter_grid
 from cairn.backtest.metrics import BacktestResult
+from cairn.backtest.portfolio import PortfolioAllocation, PortfolioBacktestEngine
 from cairn.core.config import (
     CairnSettings,
     StrategiesConfig,
@@ -68,6 +69,7 @@ from cairn.web.schemas import (
     OpsRepairGapsRequest,
     OpsScheduleRequest,
     OpsSyncDailyRequest,
+    PortfolioBacktestRequest,
     QuotaSeedRequest,
     SyncRequest,
     TokenConfigRequest,
@@ -220,6 +222,7 @@ def _serialize_backtest_result(
     fills = [
         {
             "fill_id": f.fill_id,
+            "symbol": f.symbol,
             "time": int(f.timestamp.timestamp()),
             "timestamp": f.timestamp.isoformat(),
             "side": f.side.value,
@@ -439,6 +442,19 @@ def create_app(
         start_dt, end_dt = _parse_date_bounds(
             start, end, days, latest_cached_iso=cov["latest_ts"] if cov else None
         )
+        # For CN daily ETF/index backtests under forward adjust, prefer dividend-adjusted
+        # NAV bars from local `macro/` archive when present (0 API calls, total-return accurate).
+        if period == Period.DAY and Market.from_symbol(symbol) == Market.CN:
+            macro_bars = await asyncio.to_thread(
+                macro_store.load_etf_adjusted_day_bars,
+                symbol,
+                start_dt=start_dt,
+                end_dt=end_dt,
+                forward_adjust=(adjust == AdjustMode.FORWARD),
+            )
+            if macro_bars:
+                return macro_bars, None
+
         bars = await asyncio.to_thread(
             data_store.load_bars, symbol, period, start_dt, end_dt, session, adjust
         )
@@ -585,6 +601,7 @@ def create_app(
             "http://localhost:4173",
             "http://127.0.0.1:4173",
         ],
+        allow_origin_regex=r"^https?://(10\.\d+\.\d+\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+|192\.168\.\d+\.\d+):(5173|4173)$",
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
@@ -1393,6 +1410,30 @@ def create_app(
             "active_tasks": active_tasks,
         }
 
+    def _resolve_symbol_names(symbols: list[str]) -> dict[str, str]:
+        normalized = list(dict.fromkeys(s.strip().upper() for s in symbols if s and s.strip()))
+        if not normalized:
+            return {}
+        uni = _safe_load_universe(eff_universe_path)
+        uni_names: dict[str, str] = {}
+        for _, grp in uni.markets.items():
+            for entry in grp.symbols:
+                if entry.name:
+                    uni_names[entry.symbol.upper()] = entry.name
+        statics = {s.symbol.upper(): s for s in db.list_all_statics()}
+        catalog_names = db.lookup_catalog_names(normalized)
+        out: dict[str, str] = {}
+        for sym in normalized:
+            st = statics.get(sym)
+            name = (
+                (st.name_zh or uni_names.get(sym, "") or catalog_names.get(sym, "") or st.name_en)
+                if st
+                else (uni_names.get(sym, "") or catalog_names.get(sym, ""))
+            )
+            if name:
+                out[sym] = name
+        return out
+
     @app.get("/api/ops/gaps")
     async def get_ops_gaps(
         lookback_days: int = Query(default=14, ge=1, le=90),
@@ -1411,9 +1452,14 @@ def create_app(
             lookback_days=lookback_days,
             include_verified=include_verified,
         )
+        sliced_gaps = audit["gaps"][:200]
+        name_map = _resolve_symbol_names([g.symbol for g in sliced_gaps])
         return {
             **{k: v for k, v in audit.items() if k != "gaps"},
-            "gaps": [g.to_dict() for g in audit["gaps"][:200]],
+            "gaps": [
+                {**g.to_dict(), "name": name_map.get(g.symbol.upper(), "")}
+                for g in sliced_gaps
+            ],
         }
 
     @app.post("/api/ops/repair-gaps")
@@ -1726,6 +1772,25 @@ def create_app(
             end_date=end,
         )
 
+    _MACRO_STRATEGY_KEYS = {"etf_flow_regime", "macro_all_weather"}
+
+    def _build_macro_initial_state(strategy_key: str) -> dict[str, Any] | None:
+        if strategy_key == "etf_flow_regime":
+            ratio_map = macro_store.get_csi300_ratio_series_map()
+            if not ratio_map:
+                return None
+            return {"macro_csi300_ratio": ratio_map}
+        if strategy_key == "macro_all_weather":
+            bundle = macro_store.get_macro_all_weather_bundle()
+            if not (
+                bundle.get("erp_by_date")
+                or bundle.get("m1_accel_by_date")
+                or bundle.get("credit_impulse_by_date")
+            ):
+                return None
+            return {"macro_all_weather": bundle}
+        return None
+
     @app.post("/api/backtest/run")
     async def run_backtest(req: BacktestRunRequest) -> dict[str, Any]:
         sym = req.symbol.upper()
@@ -1748,7 +1813,14 @@ def create_app(
 
         initial_state: dict[str, Any] | None = None
         ai_meta: dict[str, Any] | None = None
-        if strat_key == "ai_fusion":
+        if strat_key in _MACRO_STRATEGY_KEYS:
+            initial_state = await asyncio.to_thread(_build_macro_initial_state, strat_key)
+            if initial_state is None:
+                raise HTTPException(
+                    status_code=400,
+                    detail="本地尚未同步对应的宏观归档数据（300ETF占比 / M1 / 社融 / 国债利率），请先执行 Tushare 宏观归档同步。",
+                )
+        elif strat_key == "ai_fusion":
             ai_status = ai_svc.get_status()
             if not ai_status["configured"]:
                 raise HTTPException(
@@ -1809,6 +1881,7 @@ def create_app(
                 initial_capital=req.capital,
                 slippage_bps=req.slippage_bps,
                 lot_size=st.lot_size if st else None,
+                cash_yield_annual=req.cash_yield_annual,
             )
             res = engine.run(
                 sym,
@@ -1816,7 +1889,7 @@ def create_app(
                 bars,
                 strategy,
                 record_indicators=req.include_indicators,
-                initial_state=initial_state,
+                initial_state=dict(initial_state) if initial_state else None,
             )
             payload = _serialize_backtest_result(
                 res,
@@ -1850,6 +1923,15 @@ def create_app(
         merged_params = {**strat_cls.default_params(), **req.params}
         if not strat_cls.validate_params(merged_params):
             raise HTTPException(status_code=400, detail=f"策略参数不合法: {merged_params}")
+
+        batch_initial_state: dict[str, Any] | None = None
+        if strat_key in _MACRO_STRATEGY_KEYS:
+            batch_initial_state = await asyncio.to_thread(_build_macro_initial_state, strat_key)
+            if batch_initial_state is None:
+                raise HTTPException(
+                    status_code=400,
+                    detail="本地尚未同步对应的宏观归档数据，无法运行宏观策略。",
+                )
 
         summaries: list[dict[str, Any]] = []
         missing: list[str] = []
@@ -1896,8 +1978,16 @@ def create_app(
                     initial_capital=req.capital,
                     slippage_bps=req.slippage_bps,
                     lot_size=st.lot_size if st else None,
+                    cash_yield_annual=req.cash_yield_annual,
                 )
-                res = engine.run(target_sym, req.period, target_bars, strategy, record_indicators=False)
+                res = engine.run(
+                    target_sym,
+                    req.period,
+                    target_bars,
+                    strategy,
+                    record_indicators=False,
+                    initial_state=dict(batch_initial_state) if batch_initial_state else None,
+                )
                 return _serialize_backtest_result(res, params=merged_params, include_series=False)
 
             summaries.append(await asyncio.to_thread(_run_one))
@@ -1948,7 +2038,12 @@ def create_app(
             auto_sync=req.auto_sync,
         )
 
-        # Prepare optional AI evaluator only if ai_fusion is explicitly requested
+        # Prepare optional macro / AI state only if requested
+        macro_states: dict[str, dict[str, Any] | None] = {}
+        for mk in _MACRO_STRATEGY_KEYS:
+            if mk in target_types:
+                macro_states[mk] = await asyncio.to_thread(_build_macro_initial_state, mk)
+
         ai_initial_state: dict[str, Any] | None = None
         ai_skip_reason: str | None = None
         if "ai_fusion" in target_types:
@@ -2004,6 +2099,11 @@ def create_app(
                 if strat_key == "ai_fusion" and ai_skip_reason is not None:
                     skipped.append({"strategy_type": strat_key, "reason": ai_skip_reason})
                     continue
+                if strat_key in _MACRO_STRATEGY_KEYS and macro_states.get(strat_key) is None:
+                    skipped.append(
+                        {"strategy_type": strat_key, "reason": "本地尚未同步对应的宏观归档数据"}
+                    )
+                    continue
 
                 overrides = req.params_by_strategy.get(strat_key) or {}
                 merged_params = {**strat_cls.default_params(), **overrides}
@@ -2016,14 +2116,20 @@ def create_app(
                     initial_capital=req.capital,
                     slippage_bps=req.slippage_bps,
                     lot_size=lot_size,
+                    cash_yield_annual=req.cash_yield_annual,
                 )
+                per_strat_state: dict[str, Any] | None = None
+                if strat_key == "ai_fusion" and ai_initial_state is not None:
+                    per_strat_state = ai_initial_state
+                elif strat_key in _MACRO_STRATEGY_KEYS and macro_states.get(strat_key) is not None:
+                    per_strat_state = dict(macro_states[strat_key] or {})
                 res = engine.run(
                     sym,
                     req.period,
                     bars,
                     strategy,
                     record_indicators=False,
-                    initial_state=ai_initial_state if strat_key == "ai_fusion" else None,
+                    initial_state=per_strat_state,
                 )
                 summary_row = _serialize_backtest_result(res, params=merged_params, include_series=False)
                 summary_row["strategy_type"] = strat_key
@@ -2071,6 +2177,16 @@ def create_app(
             auto_sync=req.auto_sync,
         )
 
+        grid_initial_state: dict[str, Any] | None = None
+        grid_strat_key = req.strategy_type.lower().strip()
+        if grid_strat_key in _MACRO_STRATEGY_KEYS:
+            grid_initial_state = await asyncio.to_thread(_build_macro_initial_state, grid_strat_key)
+            if grid_initial_state is None:
+                raise HTTPException(
+                    status_code=400,
+                    detail="本地尚未同步对应的宏观归档数据，无法对该策略执行参数网格寻优。",
+                )
+
         def _exec() -> dict[str, Any]:
             st = db.get_static(sym)
             try:
@@ -2088,6 +2204,7 @@ def create_app(
                     initial_capital=req.capital,
                     slippage_bps=req.slippage_bps,
                     lot_size=st.lot_size if st else None,
+                    initial_state=grid_initial_state,
                 )
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -2115,6 +2232,140 @@ def create_app(
             return payload
 
         return await asyncio.to_thread(_exec)
+
+    @app.post("/api/backtest/portfolio")
+    async def run_portfolio_backtest(req: PortfolioBacktestRequest) -> dict[str, Any]:
+        strat_key = req.strategy_type.lower().strip()
+        if strat_key not in STRATEGY_REGISTRY:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Unknown strategy_type '{req.strategy_type}'. Available: {sorted(STRATEGY_REGISTRY)}",
+            )
+        strat_cls = STRATEGY_REGISTRY[strat_key]
+        if strat_key == "ai_fusion":
+            raise HTTPException(
+                status_code=400,
+                detail="多标的组合回测暂不支持 AI 融合策略，请选择确定性策略（如 300ETF 宏观资金流双引擎）。",
+            )
+        merged_params = {**strat_cls.default_params(), **req.params}
+        if not strat_cls.validate_params(merged_params):
+            raise HTTPException(status_code=400, detail=f"策略参数不合法: {merged_params}")
+
+        port_initial_state: dict[str, Any] | None = None
+        if strat_key in _MACRO_STRATEGY_KEYS:
+            port_initial_state = await asyncio.to_thread(_build_macro_initial_state, strat_key)
+            if port_initial_state is None:
+                raise HTTPException(
+                    status_code=400,
+                    detail="本地尚未同步对应的宏观归档数据（300ETF占比 / M1 / 社融 / 国债利率），请先执行 Tushare 宏观归档同步。",
+                )
+
+        # Deduplicate & merge weights per symbol
+        weight_by_sym: dict[str, float] = {}
+        for item in req.allocations:
+            sym = item.symbol.strip().upper()
+            try:
+                Market.from_symbol(sym)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            weight_by_sym[sym] = weight_by_sym.get(sym, 0.0) + float(item.weight)
+
+        if not weight_by_sym:
+            raise HTTPException(status_code=400, detail="请至少配置一个有效标的。")
+
+        bars_by_symbol: dict[str, list[Bar]] = {}
+        synced_symbols: list[str] = []
+        for sym in weight_by_sym:
+            bars, sync_info = await _load_or_auto_sync_bars(
+                symbol=sym,
+                period=req.period,
+                session=req.session,
+                adjust=req.adjust,
+                start=req.start,
+                end=req.end,
+                days=req.days,
+                auto_sync=req.auto_sync,
+            )
+            bars_by_symbol[sym] = bars
+            if sync_info is not None:
+                synced_symbols.append(sym)
+
+        # Align start to the latest first-bar timestamp across all basket assets so
+        # every leg participates from day 1 with an apples-to-apples weighted benchmark.
+        common_start_ts = max(b[0].timestamp for b in bars_by_symbol.values() if b)
+        for sym, sym_bars in list(bars_by_symbol.items()):
+            aligned = [b for b in sym_bars if b.timestamp >= common_start_ts]
+            if not aligned:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"标的 {sym} 与组合内其它标的在所选区间无重叠交易日。",
+                )
+            bars_by_symbol[sym] = aligned
+
+        def _exec_portfolio() -> dict[str, Any]:
+            allocs: list[PortfolioAllocation] = []
+            strats: dict[str, Any] = {}
+            for sym, w in weight_by_sym.items():
+                st = db.get_static(sym)
+                allocs.append(
+                    PortfolioAllocation(
+                        symbol=sym,
+                        weight=w,
+                        lot_size=st.lot_size if st else None,
+                    )
+                )
+                strats[sym] = create_strategy(strat_key, name=strat_key, params=merged_params)
+
+            engine = PortfolioBacktestEngine(
+                initial_capital=req.capital,
+                slippage_bps=req.slippage_bps,
+                rebalance_days=req.rebalance_days,
+                cash_yield_annual=req.cash_yield_annual,
+            )
+            port_res = engine.run(
+                allocations=allocs,
+                period=req.period,
+                bars_by_symbol=bars_by_symbol,
+                strategies_by_symbol=strats,
+                strategy_label=strat_key,
+                initial_state=port_initial_state,
+                record_indicators=req.include_bars,
+            )
+            payload = _serialize_backtest_result(
+                port_res.backtest,
+                params=merged_params,
+                include_series=True,
+            )
+            bars_payload: dict[str, list[dict[str, Any]]] = {}
+            indicators_payload: dict[str, dict[str, Any]] = {}
+            if req.include_bars:
+                for sym, sym_bars in bars_by_symbol.items():
+                    bars_payload[sym] = [_serialize_bar(b) for b in sym_bars]
+                    sym_inds = port_res.indicators_by_symbol.get(sym) or {}
+                    sym_panes = port_res.indicator_panes_by_symbol.get(sym) or {}
+                    indicators_payload[sym] = {
+                        ind_name: {
+                            "pane": sym_panes.get(ind_name, "sub"),
+                            "points": [{"time": int(ts.timestamp()), "value": val} for ts, val in series],
+                        }
+                        for ind_name, series in sym_inds.items()
+                    }
+            payload["portfolio"] = {
+                "strategy_type": strat_key,
+                "display_name": strat_cls.DISPLAY_NAME or strat_key,
+                "rebalance_days": port_res.rebalance_days,
+                "cash_yield_annual": port_res.cash_yield_annual,
+                "avg_total_exposure_pct": port_res.avg_total_exposure_pct,
+                "final_cash": port_res.final_cash,
+                "final_cash_pct": port_res.final_cash_pct,
+                "assets": [asdict(a) for a in port_res.asset_summaries],
+                "synced_symbols": synced_symbols,
+                "bars_by_symbol": bars_payload,
+                "indicators_by_symbol": indicators_payload,
+            }
+            return payload
+
+        return await asyncio.to_thread(_exec_portfolio)
 
     @app.get("/api/monitor/snapshot")
     async def monitor_snapshot(

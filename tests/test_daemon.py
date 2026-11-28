@@ -4,17 +4,26 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 
+from cairn.cli.main import _format_web_access_lines
 from cairn.live.daemon import (
+    DEFAULT_WEB_HOST,
     DaemonError,
     DaemonManager,
     DaemonTarget,
+    _parse_ifconfig_lan_ips,
+    _parse_ip_addr_lan_ips,
+    detect_lan_ips,
+    extract_web_bind_from_argv,
+    format_lan_web_urls,
     format_uptime,
     format_web_url,
+    is_usable_lan_ipv4,
     read_web_runtime,
     remove_web_runtime,
     write_web_runtime,
@@ -205,3 +214,90 @@ def test_web_runtime_metadata_and_stale_cleanup(tmp_path: Path) -> None:
     write_web_runtime(data_dir, pid=999999, host="127.0.0.1", port=8787)
     assert read_web_runtime(data_dir, clean_stale=True) is None
     assert not (data_dir / ".web.json").exists()
+
+
+def test_lan_ip_detection_and_url_formatting(tmp_path: Path) -> None:
+    # Default bind host allows LAN access
+    assert DEFAULT_WEB_HOST == "0.0.0.0"
+    cmd_default = DaemonManager.build_command(target=DaemonTarget.ALL)
+    assert "--host" in cmd_default
+    assert cmd_default[cmd_default.index("--host") + 1] == "0.0.0.0"
+    assert extract_web_bind_from_argv(cmd_default) == ("0.0.0.0", 8787)
+    assert extract_web_bind_from_argv(["cairn", "bot"]) is None
+
+    mgr = _make_manager(tmp_path)
+    plist = mgr.build_launchd_plist(target=DaemonTarget.ALL, cairn_home=tmp_path)
+    assert extract_web_bind_from_argv(plist["ProgramArguments"]) == ("0.0.0.0", 8787)
+
+    # Usable LAN IPv4 filtering (must exclude loopback, link-local, and proxy fake-IP 198.18.0.0/15)
+    assert is_usable_lan_ipv4("192.168.1.10") is True
+    assert is_usable_lan_ipv4("10.0.0.25") is True
+    assert is_usable_lan_ipv4("172.16.5.8") is True
+    assert is_usable_lan_ipv4("127.0.0.1") is False
+    assert is_usable_lan_ipv4("0.0.0.0") is False
+    assert is_usable_lan_ipv4("169.254.12.34") is False
+    assert is_usable_lan_ipv4("198.18.0.1") is False
+    assert is_usable_lan_ipv4("198.19.255.1") is False
+    assert is_usable_lan_ipv4("not-an-ip") is False
+
+    # macOS ifconfig parsing skips lo0, utun1024 (fake-IP TUN), bridge0, awdl0
+    macos_ifconfig = """\
+lo0: flags=8049<UP,LOOPBACK,RUNNING,MULTICAST> mtu 16384
+\tinet 127.0.0.1 netmask 0xff000000
+en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+\tinet 192.168.1.10 netmask 0xffffff00 broadcast 192.168.1.255
+en1: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+\tinet 192.168.1.5 netmask 0xffffff00 broadcast 192.168.1.255
+bridge0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+\tinet 192.168.64.1 netmask 0xffffff00 broadcast 192.168.64.255
+utun1024: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1500
+\tinet 198.18.0.1 --> 198.18.0.1 netmask 0xfffffffc
+"""
+    assert _parse_ifconfig_lan_ips(macos_ifconfig) == ["192.168.1.10", "192.168.1.5"]
+
+    # Linux `ip -4 -o addr show` parsing
+    linux_ip = """\
+1: lo    inet 127.0.0.1/8 scope host lo
+2: eth0    inet 10.10.0.42/24 brd 10.10.0.255 scope global eth0
+3: docker0    inet 172.17.0.1/16 brd 172.17.255.255 scope global docker0
+4: wlan0    inet 192.168.31.88/24 brd 192.168.31.255 scope global dynamic wlan0
+5: tun0    inet 198.18.0.1/15 scope global tun0
+"""
+    assert _parse_ip_addr_lan_ips(linux_ip) == ["10.10.0.42", "192.168.31.88"]
+
+    # Primary IP ordering & fake-IP primary rejection
+    def _fake_runner(cmd: list[str], _timeout: float) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(cmd, 0, stdout=macos_ifconfig, stderr="")
+
+    assert detect_lan_ips(runner=_fake_runner, primary_ip="192.168.1.5") == ["192.168.1.5", "192.168.1.10"]
+    assert detect_lan_ips(runner=_fake_runner, primary_ip="198.18.0.1") == ["192.168.1.10", "192.168.1.5"]
+
+    # LAN URL formatting across bind modes
+    assert format_lan_web_urls("0.0.0.0", 8787, lan_ips=["192.168.1.10", "192.168.1.5"]) == [
+        "http://192.168.1.10:8787",
+        "http://192.168.1.5:8787",
+    ]
+    assert format_lan_web_urls("127.0.0.1", 8787, lan_ips=["192.168.1.10"]) == []
+    assert format_lan_web_urls("localhost", 8787, lan_ips=["192.168.1.10"]) == []
+    assert format_lan_web_urls("192.168.1.10", 9000) == ["http://192.168.1.10:9000"]
+
+    # CLI banner lines include both 127.0.0.1 and LAN URLs when bound to 0.0.0.0
+    lines_lan = _format_web_access_lines("0.0.0.0", 8787, lan_ips=["192.168.1.10"])
+    joined_lan = "\n".join(lines_lan)
+    assert "http://127.0.0.1:8787" in joined_lan
+    assert "http://192.168.1.10:8787" in joined_lan
+
+    # Loopback-only mode clearly states LAN is disabled
+    lines_local = _format_web_access_lines("127.0.0.1", 8787, lan_ips=["192.168.1.10"])
+    joined_local = "\n".join(lines_local)
+    assert "http://127.0.0.1:8787" in joined_local
+    assert "http://192.168.1.10:8787" not in joined_local
+    assert "--host 0.0.0.0" in joined_local
+
+    # write_web_runtime stores lan_url / lan_urls
+    data_dir = tmp_path / "web_meta"
+    write_web_runtime(data_dir, pid=os.getpid(), host="192.168.1.10", port=8787)
+    meta = read_web_runtime(data_dir)
+    assert meta is not None
+    assert meta["lan_url"] == "http://192.168.1.10:8787"
+    assert meta["lan_urls"] == ["http://192.168.1.10:8787"]

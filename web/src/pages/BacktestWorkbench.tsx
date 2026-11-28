@@ -163,6 +163,7 @@ export function BacktestWorkbench({
 
   const strategyGroups = useMemo(() => {
     return {
+      macro: strategies.filter((s) => s.category === "macro"),
       volume_price: strategies.filter((s) => s.category === "volume_price"),
       ai: strategies.filter((s) => s.category === "ai"),
       classic: strategies.filter((s) => !s.category || s.category === "classic"),
@@ -500,7 +501,9 @@ export function BacktestWorkbench({
               {activeStrategy?.category && (
                 <span
                   className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-medium border ${
-                    activeStrategy.category === "volume_price"
+                    activeStrategy.category === "macro"
+                      ? "bg-amber-500/15 text-amber-300 border-amber-500/35"
+                      : activeStrategy.category === "volume_price"
                       ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/30"
                       : activeStrategy.category === "ai"
                       ? "bg-indigo-500/15 text-indigo-300 border-indigo-500/35"
@@ -508,7 +511,9 @@ export function BacktestWorkbench({
                   }`}
                 >
                   {activeStrategy.category === "ai" && <Sparkles className="w-3 h-3 shrink-0" />}
-                  {activeStrategy.category === "volume_price"
+                  {activeStrategy.category === "macro"
+                    ? "宏观资金"
+                    : activeStrategy.category === "volume_price"
                     ? "量价结合"
                     : activeStrategy.category === "ai"
                     ? "AI 融合"
@@ -519,6 +524,12 @@ export function BacktestWorkbench({
             <Select
               value={strategyType}
               options={[
+                ...strategyGroups.macro.map((s) => ({
+                  value: s.type,
+                  label: s.display_name,
+                  hint: "宏观",
+                  help: getStrategyHelp(s.type, s.display_name, s.description),
+                })),
                 ...strategyGroups.volume_price.map((s) => ({
                   value: s.type,
                   label: s.display_name,
@@ -541,6 +552,13 @@ export function BacktestWorkbench({
               ]}
               onChange={(nextType) => {
                 setStrategyType(nextType);
+                if (
+                  (nextType === "etf_flow_regime" || nextType === "macro_all_weather") &&
+                  period !== "day"
+                ) {
+                  setPeriod("day");
+                  setDaysPreset("all");
+                }
                 const meta = strategies.find((s) => s.type === nextType);
                 if (meta) {
                   const defaults: Record<string, number> = {};

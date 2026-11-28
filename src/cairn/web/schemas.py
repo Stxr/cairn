@@ -20,6 +20,7 @@ class BacktestRunRequest(BaseModel):
     days: int | None = Field(default=None, ge=1, le=3650, description="未传 start 时向前回溯天数；留空表示使用全部本地缓存")
     capital: float = Field(default=100_000.0, gt=0)
     slippage_bps: float = Field(default=2.0, ge=0.0, le=500.0)
+    cash_yield_annual: float = Field(default=0.0, ge=0.0, le=0.2, description="空仓闲置资金年化收益率（如 0.02 表示 2% 货基）")
     adjust: AdjustMode = AdjustMode.FORWARD
     session: TradeSessionFilter = TradeSessionFilter.INTRADAY
     include_bars: bool = True
@@ -40,8 +41,10 @@ class BacktestBatchRequest(BaseModel):
     days: int | None = Field(default=None, ge=1, le=3650)
     capital: float = Field(default=100_000.0, gt=0)
     slippage_bps: float = Field(default=2.0, ge=0.0, le=500.0)
+    cash_yield_annual: float = Field(default=0.0, ge=0.0, le=0.2, description="空仓闲置资金年化收益率（如 0.02 表示 2% 货基）")
     adjust: AdjustMode = AdjustMode.FORWARD
     session: TradeSessionFilter = TradeSessionFilter.INTRADAY
+    include_bars: bool = True
     auto_sync: bool = True
 
 
@@ -62,8 +65,10 @@ class BacktestCompareStrategiesRequest(BaseModel):
     days: int | None = Field(default=None, ge=1, le=3650)
     capital: float = Field(default=100_000.0, gt=0)
     slippage_bps: float = Field(default=2.0, ge=0.0, le=500.0)
+    cash_yield_annual: float = Field(default=0.0, ge=0.0, le=0.2, description="空仓闲置资金年化收益率（如 0.02 表示 2% 货基）")
     adjust: AdjustMode = AdjustMode.FORWARD
     session: TradeSessionFilter = TradeSessionFilter.INTRADAY
+    include_bars: bool = True
     auto_sync: bool = True
     ai_model: str | None = None
     ai_thinking_level: str | None = None
@@ -84,8 +89,33 @@ class GridSearchRequest(BaseModel):
     days: int | None = Field(default=None, ge=1, le=3650)
     capital: float = Field(default=100_000.0, gt=0)
     slippage_bps: float = Field(default=2.0, ge=0.0, le=500.0)
+    cash_yield_annual: float = Field(default=0.0, ge=0.0, le=0.2, description="空仓闲置资金年化收益率（如 0.02 表示 2% 货基）")
     adjust: AdjustMode = AdjustMode.FORWARD
     session: TradeSessionFilter = TradeSessionFilter.INTRADAY
+    include_bars: bool = True
+    auto_sync: bool = True
+
+
+class PortfolioAllocationItem(BaseModel):
+    symbol: str = Field(..., min_length=3, description="如 510300.SH / 159915.SZ / 588000.SH")
+    weight: float = Field(..., gt=0.0, le=100.0, description="配置权重（系统自动归一化）")
+
+
+class PortfolioBacktestRequest(BaseModel):
+    allocations: list[PortfolioAllocationItem] = Field(..., min_length=1, max_length=12)
+    period: Period = Period.DAY
+    strategy_type: str = "etf_flow_regime"
+    params: dict[str, Any] = Field(default_factory=dict)
+    rebalance_days: int = Field(default=60, ge=0, le=365, description="周期再平衡间隔交易日数（0 表示仅信号驱动）")
+    cash_yield_annual: float = Field(default=0.02, ge=0.0, le=0.2, description="空仓闲置资金年化收益率（如 0.02 表示 2% 货基）")
+    start: str | None = None
+    end: str | None = None
+    days: int | None = Field(default=None, ge=1, le=5500, description="未传 start 时向前回溯天数；留空表示全部共同历史")
+    capital: float = Field(default=100_000.0, gt=0)
+    slippage_bps: float = Field(default=3.0, ge=0.0, le=500.0)
+    adjust: AdjustMode = AdjustMode.FORWARD
+    session: TradeSessionFilter = TradeSessionFilter.INTRADAY
+    include_bars: bool = True
     auto_sync: bool = True
 
 
