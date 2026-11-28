@@ -815,12 +815,65 @@ class MacroDataStore:
                         if len(sf_yoy) >= 4:
                             credit_impulse_map[_next_month_day(ym, 18)] = round(sf_yoy[-1] - sf_yoy[-4], 4)
 
+        # 4. Monthly Profit Scissors: CPI YoY - PPI YoY (lagged to next month 15th)
+        cpi_df = self.read_table("macro", "CN_CPI")
+        ppi_df = self.read_table("macro", "CN_PPI")
+        scissors_map: dict[str, float] = {}
+        if cpi_df is not None and not cpi_df.is_empty() and ppi_df is not None and not ppi_df.is_empty():
+            cpi_by_m: dict[str, float] = {}
+            for r in cpi_df.iter_rows(named=True):
+                ym = str(r.get("month") or "")[:6]
+                val = r.get("nt_yoy")
+                if len(ym) == 6 and val is not None:
+                    cpi_by_m[ym] = float(val)
+            for r in ppi_df.sort("month").iter_rows(named=True):
+                ym = str(r.get("month") or "")[:6]
+                ppi_val = r.get("ppi_yoy")
+                if len(ym) == 6 and ppi_val is not None and ym in cpi_by_m:
+                    scissors_map[_next_month_day(ym, 15)] = round(cpi_by_m[ym] - float(ppi_val), 4)
+
         return {
             "erp_by_date": erp_map,
             "m1_accel_by_date": m1_accel_map,
             "credit_impulse_by_date": credit_impulse_map,
             "csi300_ratio_by_date": ratio_map,
+            "cpi_ppi_scissors_by_date": scissors_map,
         }
+
+    def get_etf_premium_map(self, symbols: list[str]) -> dict[str, dict[str, float]]:
+        """Build strictly point-in-time ETF secondary-market premium/discount series `{sym: {YYYY-MM-DD: prem}}`."""
+        result: dict[str, dict[str, float]] = {}
+        for raw_sym in symbols:
+            sym = raw_sym.upper().strip()
+            daily_df = self.read_table("fund_daily", sym)
+            nav_df = self.read_table("fund_nav", sym)
+            if daily_df is None or daily_df.is_empty() or nav_df is None or nav_df.is_empty():
+                continue
+            nav_by_d: dict[str, float] = {}
+            for r in nav_df.sort("nav_date").iter_rows(named=True):
+                d8 = str(r.get("nav_date") or r.get("end_date") or "")[:8]
+                u = r.get("unit_nav")
+                if len(d8) == 8 and u is not None and float(u) > 0:
+                    nav_by_d[d8] = float(u)
+            if not nav_by_d:
+                continue
+            prem_map: dict[str, float] = {}
+            last_nav: float | None = None
+            for r in daily_df.sort("trade_date").iter_rows(named=True):
+                d8 = str(r.get("trade_date") or "")[:8]
+                c = r.get("close")
+                if len(d8) != 8 or c is None or float(c) <= 0:
+                    continue
+                if d8 in nav_by_d:
+                    last_nav = nav_by_d[d8]
+                if last_nav is not None and last_nav > 0:
+                    prem = (float(c) - last_nav) / last_nav
+                    # Guard against occasional 100x unit-scale glitches between close and unit_nav
+                    if -0.5 < prem < 0.5:
+                        prem_map[f"{d8[:4]}-{d8[4:6]}-{d8[6:8]}"] = round(prem, 6)
+            if prem_map:
+                result[sym] = prem_map
+        return result
 
     def load_etf_adjusted_day_bars(
         self,
@@ -838,16 +891,45 @@ class MacroDataStore:
         if daily_df is None or daily_df.is_empty():
             return []
 
+        daily_rows = list(daily_df.sort("trade_date").iter_rows(named=True))
+        close_by_d: dict[str, float] = {}
+        for r in daily_rows:
+            d8 = str(r.get("trade_date") or "")[:8]
+            c = r.get("close")
+            if len(d8) == 8 and c is not None and float(c) > 0:
+                close_by_d[d8] = float(c)
+
         adj_map: dict[str, float] = {}
         if forward_adjust and kind == "etf":
             nav_df = self.read_table("fund_nav", sym)
             if nav_df is not None and not nav_df.is_empty():
-                for r in nav_df.iter_rows(named=True):
+                # Build chronologically and guard against unit-scale glitches in Tushare fund_nav
+                # (e.g. 511010.SH bond ETF switching adj_nav from 100-yuan par to 1-yuan par overnight
+                # while raw close price barely moved).
+                raw_pairs: list[tuple[str, float]] = []
+                for r in nav_df.sort("nav_date").iter_rows(named=True):
                     d8 = str(r.get("nav_date") or r.get("end_date") or "")[:8]
                     u = r.get("unit_nav")
                     a = r.get("adj_nav")
-                    if len(d8) == 8 and u is not None and a is not None and float(u) > 0:
-                        adj_map[d8] = float(a) / float(u)
+                    if len(d8) == 8 and u is not None and a is not None and float(u) > 0 and float(a) > 0:
+                        raw_pairs.append((d8, float(a) / float(u)))
+
+                prev_af: float | None = None
+                prev_d8: str | None = None
+                for d8, af in raw_pairs:
+                    if prev_af is not None and prev_af > 0:
+                        af_ratio = af / prev_af
+                        if af_ratio < 0.3 or af_ratio > 3.0:
+                            # Only accept a >3x adjustment factor jump if raw close actually split inversely
+                            c_now = close_by_d.get(d8)
+                            c_prev = close_by_d.get(prev_d8 or "")
+                            px_ratio = (c_now / c_prev) if (c_now and c_prev and c_prev > 0) else 1.0
+                            # True split: af_ratio * px_ratio ≈ 1.0 (within [0.7, 1.3]); unit-scale glitch violates this
+                            if not (0.7 <= af_ratio * px_ratio <= 1.3):
+                                continue
+                    adj_map[d8] = af
+                    prev_af = af
+                    prev_d8 = d8
 
         latest_af = 1.0
         if adj_map:
@@ -856,7 +938,7 @@ class MacroDataStore:
         tz = MARKET_TIMEZONES[Market.CN]
         bars: list[Bar] = []
         last_af: float | None = None
-        for r in daily_df.sort("trade_date").iter_rows(named=True):
+        for r in daily_rows:
             d8 = str(r.get("trade_date") or "")[:8]
             if len(d8) != 8:
                 continue
@@ -1353,6 +1435,26 @@ class TushareSyncer:
                 except Exception as exc:
                     log(f"  WARN macro CN10Y: {exc}")
                     state.mark_failed("p2:macro_cn10y", str(exc), self.client)
+
+            if not state.is_done("p2:macro_cn_cpi"):
+                try:
+                    rows = self.client.query("cn_cpi", {"start_m": "201101", "end_m": today_str[:6]})
+                    cnt = self.macro.upsert_rows("macro", "CN_CPI", rows, unique_cols=["month"], sort_col="month")
+                    log(f"  macro cn_cpi: {cnt} rows cached")
+                    state.mark_done("p2:macro_cn_cpi", self.client)
+                except Exception as exc:
+                    log(f"  WARN macro cn_cpi: {exc}")
+                    state.mark_failed("p2:macro_cn_cpi", str(exc), self.client)
+
+            if not state.is_done("p2:macro_cn_ppi"):
+                try:
+                    rows = self.client.query("cn_ppi", {"start_m": "201101", "end_m": today_str[:6]})
+                    cnt = self.macro.upsert_rows("macro", "CN_PPI", rows, unique_cols=["month"], sort_col="month")
+                    log(f"  macro cn_ppi: {cnt} rows cached")
+                    state.mark_done("p2:macro_cn_ppi", self.client)
+                except Exception as exc:
+                    log(f"  WARN macro cn_ppi: {exc}")
+                    state.mark_failed("p2:macro_cn_ppi", str(exc), self.client)
 
             if not state.is_done("p2:margin"):
                 try:

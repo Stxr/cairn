@@ -100,6 +100,12 @@ ops_app = typer.Typer(
 )
 app.add_typer(ops_app, name="ops")
 
+factor_app = typer.Typer(
+    help="量化因子打分面板：申万 31 行业月频景气-拥挤度排雷与跨资产 ETF 抗溢价轮动（离线零网络）",
+    no_args_is_help=True,
+)
+app.add_typer(factor_app, name="factor")
+
 console = Console()
 
 
@@ -2291,6 +2297,139 @@ def ops_alert_test_cmd() -> None:
         )
     )
     console.print(f"[bold]运维告警通道回执：[/bold]{outcomes}")
+
+
+@factor_app.command("sectors")
+def factor_sectors_cmd(
+    top: int = typer.Option(5, "--top", "-n", min=1, max=15, help="展示前 N 个景气未拥挤行业与后 N 个过热避雷行业"),
+    show_all: bool = typer.Option(False, "--all", help="展示全部 31 个申万一级行业完整排名"),
+    as_of: str | None = typer.Option(None, "--date", help="指定截止交易日（YYYYMMDD 或 YYYY-MM-DD），默认最新交易日"),
+    as_json: bool = typer.Option(False, "--json", help="以 JSON 格式输出（便于脚本或 AI 消费）"),
+) -> None:
+    """输出申万 31 个一级行业三因子正交打分（景气未拥挤 Top-N / 过热避雷 Bottom-N）。"""
+    from cairn.data.tushare import MacroDataStore
+    from cairn.research.rotation_scores import score_shenwan_l1_sectors
+
+    settings = load_settings()
+    macro = MacroDataStore(settings.cairn_data_dir)
+    try:
+        snap = score_shenwan_l1_sectors(macro, as_of_date=as_of, top_n=top)
+    except ValueError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=1) from exc
+
+    if as_json:
+        typer.echo(json.dumps(snap.to_dict(), ensure_ascii=False, indent=2))
+        return
+
+    def _render_table(title: str, rows: list[Any]) -> Table:
+        t = Table(title=title, show_lines=False)
+        t.add_column("#", justify="right", style="bold")
+        t.add_column("代码", style="cyan")
+        t.add_column("申万一级行业", style="bold")
+        t.add_column("综合得分", justify="right")
+        t.add_column("60日涨幅", justify="right")
+        t.add_column("隐含EPS增速", justify="right")
+        t.add_column("拥挤度Z240", justify="right")
+        t.add_column("PE / PB", justify="right")
+        t.add_column("趋势(MA60)", justify="center")
+        t.add_column("信号标签", justify="center")
+        for r in rows:
+            score_style = "green" if r.score > 0.3 else ("red" if r.score < -0.3 else "white")
+            tag_style = "bold green" if r.signal_tag == "景气未拥挤" else ("bold red" if r.signal_tag == "过热避雷" else "dim")
+            eps_s = f"{r.implied_eps_g60_pct:+.1f}%" if r.implied_eps_g60_pct is not None else "N/A"
+            pe_s = f"{r.pe:.1f}" if r.pe is not None else "-"
+            pb_s = f"{r.pb:.2f}" if r.pb is not None else "-"
+            t.add_row(
+                str(r.rank),
+                r.symbol,
+                r.name,
+                f"[{score_style}]{r.score:+.3f}[/{score_style}]",
+                f"{r.mom60_pct:+.1f}%",
+                eps_s,
+                f"{r.crowd_z240:+.2f}",
+                f"{pe_s} / {pb_s}",
+                "[green]↑ 站上[/green]" if r.above_ma60 else "[yellow]↓ 跌破[/yellow]",
+                f"[{tag_style}]{r.signal_tag}[/{tag_style}]",
+            )
+        return t
+
+    console.print(
+        f"\n[bold cyan]申万一级行业三因子正交打分面板 (sw31_comp3)[/bold cyan] · 截止 [bold]{snap.as_of_date}[/bold] · 共 {snap.total_sectors} 个行业"
+    )
+    if show_all:
+        console.print(_render_table("全部申万一级行业排名", snap.all_sectors))
+    else:
+        console.print(_render_table(f"景气未拥挤 Top-{snap.top_n}（优先关注 / 行业 ETF 备选）", snap.top_sectors))
+        console.print(_render_table(f"过热 / 景气走弱 Bottom-{snap.top_n}（拥挤度避雷区）", snap.bottom_sectors))
+
+
+@factor_app.command("etf")
+def factor_etf_cmd(
+    top_k: int = typer.Option(2, "--top", "-k", min=1, max=5, help="轮动精选持仓 ETF 数量（默认 2）"),
+    as_of: str | None = typer.Option(None, "--date", help="指定截止交易日（YYYYMMDD 或 YYYY-MM-DD）"),
+    prem_penalty: float = typer.Option(0.30, "--prem-penalty", help="正向溢价 Z60 惩罚系数（默认 0.30）"),
+    ma_period: int = typer.Option(60, "--ma", min=0, max=250, help="绝对趋势均线避险门槛（默认 60；0 仅看 R²>0）"),
+    equal_weight: bool = typer.Option(False, "--equal-weight", help="使用等权分配（默认 20 日逆波动率加权）"),
+    as_json: bool = typer.Option(False, "--json", help="以 JSON 格式输出"),
+) -> None:
+    """输出跨资产主力 ETF（宽基/红利/黄金/国债/纳指/中概）抗溢价动量轮动最新排名与目标仓位。"""
+    from cairn.data.tushare import MacroDataStore
+    from cairn.research.rotation_scores import score_cross_asset_etfs
+
+    settings = load_settings()
+    macro = MacroDataStore(settings.cairn_data_dir)
+    try:
+        snap = score_cross_asset_etfs(
+            macro,
+            as_of_date=as_of,
+            top_k=top_k,
+            trend_ma_period=ma_period,
+            prem_penalty=prem_penalty,
+            inv_vol_weight=not equal_weight,
+        )
+    except ValueError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=1) from exc
+
+    if as_json:
+        typer.echo(json.dumps(snap.to_dict(), ensure_ascii=False, indent=2))
+        return
+
+    t = Table(
+        title=f"跨资产主力 ETF 抗溢价轮动排名 ({snap.as_of_date} · Top-{snap.top_k} · MA{ma_period}→{snap.safe_haven_symbol})",
+        show_lines=False,
+    )
+    t.add_column("#", justify="right", style="bold")
+    t.add_column("代码", style="cyan")
+    t.add_column("资产名称", style="bold")
+    t.add_column("综合得分", justify="right")
+    t.add_column("建议仓位", justify="right")
+    t.add_column("R²斜率(25d)", justify="right")
+    t.add_column("溢价Z60", justify="right")
+    t.add_column("20日日波", justify="right")
+    t.add_column("MA60状态", justify="center")
+    t.add_column("说明")
+
+    for r in snap.rows:
+        w_style = "bold green" if r.target_weight_pct > 0 else "dim"
+        pz_s = f"{r.prem_z60:+.2f}" if r.prem_z60 is not None else "N/A"
+        vol_s = f"{r.vol_20d_pct:.2f}%" if r.vol_20d_pct is not None else "N/A"
+        t.add_row(
+            str(r.rank),
+            r.symbol,
+            r.name,
+            f"{r.score:+.3f}",
+            f"[{w_style}]{r.target_weight_pct:5.1f}%[/{w_style}]",
+            f"{r.r2_slope_25d:+.3f}",
+            pz_s,
+            vol_s,
+            "[green]↑ 站上[/green]" if r.above_ma60 else "[yellow]↓ 跌破[/yellow]",
+            r.status_note,
+        )
+    console.print(t)
+    alloc_txt = ", ".join(f"{k}: {v:.1f}%" for k, v in snap.target_allocations.items()) or "100% 现金"
+    console.print(f"[bold]最新目标配置：[/bold]{alloc_txt}")
 
 
 if __name__ == "__main__":

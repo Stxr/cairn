@@ -255,6 +255,7 @@ class BaseStrategy(ABC):
     DESCRIPTION: ClassVar[str] = ""
     CATEGORY: ClassVar[str] = "classic"  # "macro" | "volume_price" | "ai" | "classic"
     SUPPORTS_GRID: ClassVar[bool] = True
+    DYNAMIC_PORTFOLIO_ALLOCATION: ClassVar[bool] = False
     PARAM_SPECS: ClassVar[list[StrategyParamSpec]] = []
 
     @classmethod

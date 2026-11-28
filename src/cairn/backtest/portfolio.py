@@ -145,6 +145,11 @@ class PortfolioBacktestEngine:
         rules: dict[str, MarketRule] = {}
         positions: dict[str, Position] = {}
         contexts: dict[str, StrategyContext] = {}
+        shared_state: dict[str, Any] = {}
+        is_dynamic_alloc = any(
+            getattr(strategies_by_symbol[a.symbol], "DYNAMIC_PORTFOLIO_ALLOCATION", False)
+            for a in norm_allocs
+        )
         for a in norm_allocs:
             mkt = Market.from_symbol(a.symbol)
             rules[a.symbol] = get_market_rule(mkt, a.symbol, slippage_bps=self.slippage_bps)
@@ -153,9 +158,20 @@ class PortfolioBacktestEngine:
             ctx = StrategyContext(max_history=600, record_indicators=record_indicators)
             if initial_state:
                 ctx.state.update(initial_state)
+            ctx.state["_portfolio_contexts"] = contexts
+            ctx.state["_portfolio_shared"] = shared_state
             ctx.positions[a.symbol] = pos
-            strategies_by_symbol[a.symbol].on_init(ctx)
             contexts[a.symbol] = ctx
+        for a in norm_allocs:
+            strategies_by_symbol[a.symbol].on_init(contexts[a.symbol])
+
+        def _effective_weight(alloc: PortfolioAllocation) -> float:
+            if not is_dynamic_alloc:
+                return alloc.weight * signal_weights[alloc.symbol]
+            raw_sum = sum(signal_weights[x.symbol] for x in norm_allocs)
+            if raw_sum > 1.0 + 1e-6:
+                return signal_weights[alloc.symbol] / raw_sum
+            return signal_weights[alloc.symbol]
 
         cash = self.initial_capital
         fills: list[Fill] = []
@@ -236,7 +252,7 @@ class PortfolioBacktestEngine:
                 for a in norm_allocs:
                     if a.symbol not in present_bars:
                         continue
-                    eff_w = a.weight * signal_weights[a.symbol]
+                    eff_w = _effective_weight(a)
                     target_val = total_eq_open * eff_w * self.position_pct
                     cur_val = positions[a.symbol].quantity * open_prices[a.symbol]
                     diff_val = target_val - cur_val
@@ -271,7 +287,7 @@ class PortfolioBacktestEngine:
                         rejected_orders += 1
                         continue
                     exec_px = rl.apply_slippage(SignalSide.SELL, bar_obj.open)
-                    eff_w = a.weight * signal_weights[sym]
+                    eff_w = _effective_weight(a)
                     if eff_w <= 1e-6:
                         qty = pos.available_quantity
                     else:
@@ -340,7 +356,7 @@ class PortfolioBacktestEngine:
                         pos.available_quantity += qty
                     pos.avg_cost = (prev_notional + total_cost) / pos.quantity
                     pos.last_buy_trade_date = last_local_day[sym]
-                    eff_w = a.weight * signal_weights[sym]
+                    eff_w = _effective_weight(a)
                     reason_txt = pending_reasons.get(sym) or f"组合调仓至 {eff_w * 100:.1f}%"
                     fill = Fill(
                         fill_id=uuid.uuid4().hex[:12],
@@ -424,7 +440,7 @@ class PortfolioBacktestEngine:
                 max_drift = max(
                     abs(
                         (positions[a.symbol].quantity * last_close[a.symbol]) / equity
-                        - a.weight * signal_weights[a.symbol] * self.position_pct
+                        - _effective_weight(a) * self.position_pct
                     )
                     for a in norm_allocs
                 )
@@ -432,7 +448,7 @@ class PortfolioBacktestEngine:
                     for a in norm_allocs:
                         pending_reasons.setdefault(
                             a.symbol,
-                            f"周期再平衡(每{self.rebalance_days}日) → 目标 {a.weight * signal_weights[a.symbol] * 100:.1f}%",
+                            f"周期再平衡(每{self.rebalance_days}日) → 目标 {_effective_weight(a) * 100:.1f}%",
                         )
                     pending_rebalance = True
 
@@ -457,7 +473,7 @@ class PortfolioBacktestEngine:
             px = last_close[sym]
             mv = pos.quantity * px
             bh_ret = ((px / first_close[sym]) - 1.0) * 100.0 if first_close[sym] > 0 else 0.0
-            eff_target_pct = a.weight * signal_weights[sym] * 100.0
+            eff_target_pct = _effective_weight(a) * 100.0
             asset_summaries.append(
                 PortfolioAssetSummary(
                     symbol=sym,

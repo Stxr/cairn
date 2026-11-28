@@ -89,14 +89,15 @@ cairn/
 │   ├── core/                   # models.py (Bar/Signal/OrderIntent), config.py, errors.py (领域异常)
 │   ├── broker/                 # auth.py (OAuth/Token, 双向时区转换, 模拟盘守卫)
 │   ├── data/                   # quota.py (SQLite WAL + 双限流 + symbol_catalog), catalog.py, storage.py (Parquet+DuckDB), syncer.py, tushare.py (零依赖 HTTP 客户端 + MacroDataStore)
-│   ├── strategy/               # base.py + builtins/{macro_all_weather, etf_flow_regime, vwap_reversion, vpa_breakout, mfi_flow, ai_fusion, ema_cross, rsi_reversion, orb_breakout}.py
-│   ├── backtest/               # market_rules.py, engine.py (含 target_weight 分仓), portfolio.py (多标的共享资金池组合引擎), metrics.py, grid.py (参数网格寻优)
+│   ├── strategy/               # base.py + builtins/{macro_all_weather(五维全天候), cross_asset_rotation(跨资产ETF抗溢价轮动), etf_flow_regime, vwap_reversion, vpa_breakout, mfi_flow, ai_fusion, ema_cross, rsi_reversion, orb_breakout}.py
+│   ├── backtest/               # market_rules.py, engine.py (含 target_weight 分仓), portfolio.py (多标的共享资金池与动态横截面轮动引擎), metrics.py, grid.py (参数网格寻优)
+│   ├── research/               # factor_lab.py (轻量 Polars 因子评估器与 RD-Agent 式量化防火墙), rotation_scores.py (申万 31 行业月频与跨资产 ETF 实时打分)
 │   ├── notify/                 # cards.py (Card 2.0 卡片/原生表格), dispatcher.py, lark_bot.py (lark-oapi + WS)
 │   ├── execution/              # risk.py (A股硬禁/美股合规), oms.py (幂等下单/TradePush)
 │   ├── live/                   # quote_hub.py (单 WS 预热/实盘落盘/A股延迟告警), daemon.py (后台 start/stop/restart)
 │   ├── service/                # auth_service.py, runtime_manager.py, backup_service.py (rclone+launchd 云端增量备份), news_service.py (长桥资讯/社区/市场温度), ai_service.py (LLMProvider 抽象 + GeminiProvider + AiService)
 │   ├── web/                    # app.py, schemas.py (FastAPI REST+SSE 与 web/dist 托管)
-│   └── cli/                    # main.py (cairn 命令入口，含 init/upgrade/daemon/web，与 Web 共享 service/)
+│   └── cli/                    # main.py (cairn 命令入口，含 init/upgrade/daemon/web/factor，与 Web 共享 service/)
 └── tests/                      # 全链路离线单元测试（零外部网络依赖）
 ```
 
