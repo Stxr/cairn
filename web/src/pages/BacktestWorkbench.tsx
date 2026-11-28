@@ -20,6 +20,7 @@ import { PnlDistributionChart } from "../components/charts/PnlDistributionChart"
 import { DateRangePicker } from "../components/ui/DatePicker";
 import { HelpPopover } from "../components/ui/HelpPopover";
 import { KpiCard } from "../components/ui/KpiCard";
+import { NumberInput } from "../components/ui/NumberInput";
 import { Select, type SelectOption } from "../components/ui/Select";
 import { SymbolInput } from "../components/ui/SymbolInput";
 import { toast } from "../components/ui/Toast";
@@ -31,9 +32,17 @@ import {
   formatSignedPct,
   safeExternalUrl,
 } from "../lib/api";
+import {
+  BACKTEST_ADJUST_OPTIONS,
+  BACKTEST_PERIOD_OPTIONS,
+  BACKTEST_SESSION_OPTIONS,
+  type BacktestCommonPrefs,
+  buildBacktestDaysOptions,
+  buildDefaultStrategyParams,
+  useBacktestCommonPrefs,
+} from "../lib/backtestPrefs";
 import { KPI_GLOSSARY, getStrategyHelp } from "../lib/glossary";
 import type {
-  AdjustMode,
   AiStatus,
   BacktestRunResponse,
   BarPoint,
@@ -41,7 +50,6 @@ import type {
   NewsContentItem,
   Period,
   StrategyMeta,
-  TradeSessionFilter,
   UniverseSymbolItem,
   WorkbenchPreset,
 } from "../types/api";
@@ -62,45 +70,21 @@ interface BacktestWorkbenchProps {
   onDataChanged?: () => void;
 }
 
-const PERIODS: Period[] = ["1m", "5m", "15m", "30m", "1h", "day", "week", "month"];
-const PERIOD_OPTIONS: SelectOption<Period>[] = PERIODS.map((p) => ({ value: p, label: p }));
+const DAYS_PRESET_OPTIONS: SelectOption<string>[] = buildBacktestDaysOptions("全部本地缓存");
 
-const ADJUST_OPTIONS: SelectOption<AdjustMode>[] = [
-  { value: "forward", label: "动态前复权" },
-  { value: "none", label: "原始不复权" },
-];
-
-const DAYS_PRESET_OPTIONS: SelectOption<string>[] = [
-  { value: "all", label: "全部本地缓存" },
-  { value: "7", label: "最近 7 天" },
-  { value: "15", label: "最近 15 天" },
-  { value: "30", label: "最近 30 天" },
-  { value: "90", label: "最近 90 天" },
-  { value: "365", label: "最近 1 年", hint: "365 天" },
-  { value: "1095", label: "最近 3 年", hint: "1095 天" },
-  { value: "2920", label: "最近 8 年", hint: "2920 天" },
-  { value: "custom", label: "自定义起止日期" },
-];
-
-const SESSION_OPTIONS: SelectOption<TradeSessionFilter>[] = [
-  { value: "intraday", label: "常规盘 (Intraday)" },
-  { value: "all", label: "全时段 (含盘前盘后)" },
-];
-
-function buildDefaultParams(
-  strategies: StrategyMeta[],
-  strategyType: string,
-  overrides?: Record<string, number>
-): Record<string, number> {
-  const meta = strategies.find((s) => s.type === strategyType);
-  if (!meta) return overrides ? { ...overrides } : {};
-  const next: Record<string, number> = {};
-  for (const spec of meta.params) {
-    next[spec.name] =
-      overrides && overrides[spec.name] !== undefined ? overrides[spec.name] : spec.default;
-  }
-  return next;
-}
+const WORKBENCH_COMMON_DEFAULTS: BacktestCommonPrefs = {
+  daysPreset: "365",
+  startDate: "",
+  endDate: "",
+  period: "1h",
+  adjust: "forward",
+  session: "intraday",
+  rebalanceDays: 60,
+  cashYield: 0.02,
+  capital: 100000,
+  slippageBps: 2,
+  autoSync: true,
+};
 
 export function BacktestWorkbench({
   cacheItems,
@@ -118,17 +102,14 @@ export function BacktestWorkbench({
   const [symbol, setSymbol] = useState<string>(
     () => preset?.symbol ?? cacheItems[0]?.symbol ?? universeSymbols[0]?.symbol ?? "700.HK"
   );
-  const [period, setPeriod] = useState<Period>(() => preset?.period ?? "1h");
-  const [adjust, setAdjust] = useState<AdjustMode>("forward");
-  const [session, setSession] = useState<TradeSessionFilter>("intraday");
-  const [daysPreset, setDaysPreset] = useState<string>("365");
-  const [startDate, setStartDate] = useState<string>("");
-  const [endDate, setEndDate] = useState<string>("");
+  const { prefs, setPref, updatePrefs } = useBacktestCommonPrefs(WORKBENCH_COMMON_DEFAULTS);
+  const { period, adjust, session, daysPreset, startDate, endDate, capital, slippageBps, autoSync } =
+    prefs;
   const [strategyType, setStrategyType] = useState<string>(
     () => preset?.strategyType ?? strategies[0]?.type ?? "vwap_reversion"
   );
   const [params, setParams] = useState<Record<string, number>>(() =>
-    buildDefaultParams(
+    buildDefaultStrategyParams(
       strategies,
       preset?.strategyType ?? strategies[0]?.type ?? "vwap_reversion",
       preset?.params
@@ -136,9 +117,6 @@ export function BacktestWorkbench({
   );
   const [aiModel, setAiModel] = useState<string>(aiStatus?.model ?? "gemini-4-neon");
   const [aiThinking, setAiThinking] = useState<string>(aiStatus?.thinking_level ?? "medium");
-  const [capital, setCapital] = useState<number>(100000);
-  const [slippageBps, setSlippageBps] = useState<number>(2);
-  const [autoSync, setAutoSync] = useState<boolean>(true);
 
   const hasAutoRunRef = useRef<boolean>(Boolean(preset));
   const lastPresetRef = useRef<WorkbenchPreset | null>(null);
@@ -249,6 +227,10 @@ export function BacktestWorkbench({
     const stParams = override?.params ?? params;
 
     if (!sym) return;
+    if (daysPreset === "custom" && !startDate) {
+      toast.warning("自定义区间请先选择起始日期");
+      return;
+    }
     const seq = ++runSeqRef.current;
     setLoading(true);
     try {
@@ -298,7 +280,7 @@ export function BacktestWorkbench({
 
   useEffect(() => {
     if (!activeStrategy) return;
-    setParams((prev) => buildDefaultParams(strategies, activeStrategy.type, prev));
+    setParams((prev) => buildDefaultStrategyParams(strategies, activeStrategy.type, prev));
   }, [activeStrategy?.type, strategies]);
 
   useEffect(() => {
@@ -310,15 +292,15 @@ export function BacktestWorkbench({
     const targetPeriod = preset.period;
     const targetStrategyType = preset.strategyType ?? strategyType;
     const targetParams = preset.params
-      ? buildDefaultParams(strategies, targetStrategyType, preset.params)
+      ? buildDefaultStrategyParams(strategies, targetStrategyType, preset.params)
       : preset.strategyType
-      ? buildDefaultParams(strategies, targetStrategyType)
+      ? buildDefaultStrategyParams(strategies, targetStrategyType)
       : Object.keys(params).length > 0
       ? params
-      : buildDefaultParams(strategies, targetStrategyType);
+      : buildDefaultStrategyParams(strategies, targetStrategyType);
 
     setSymbol(targetSymbol);
-    setPeriod(targetPeriod);
+    if (preset.period) setPref("period", targetPeriod);
     if (preset.strategyType) setStrategyType(targetStrategyType);
     setParams(targetParams);
 
@@ -335,16 +317,17 @@ export function BacktestWorkbench({
   useEffect(() => {
     if (!hasAutoRunRef.current && !preset && cacheItems.length > 0 && strategies.length > 0) {
       hasAutoRunRef.current = true;
-      const first = cacheItems.find((c) => c.period === "1h") ?? cacheItems[0];
+      const targetPeriod = period;
+      const first = cacheItems.find((c) => c.period === targetPeriod) ?? cacheItems[0];
       const strat = strategies[0];
-      const defParams = buildDefaultParams(strategies, strat.type);
+      const defParams = buildDefaultStrategyParams(strategies, strat.type);
       setSymbol(first.symbol);
-      setPeriod("1h");
       setStrategyType(strat.type);
       setParams(defParams);
+      if (daysPreset === "custom" && !startDate) return;
       void executeBacktest({
         symbol: first.symbol,
-        period: "1h",
+        period: targetPeriod,
         strategyType: strat.type,
         params: defParams,
       });
@@ -383,7 +366,6 @@ export function BacktestWorkbench({
               onChange={setSymbol}
               onSelectItem={(item) => {
                 if (item.name) onResolveSymbolName?.(item.symbol, item.name);
-                if (item.cached && item.cached_period) setPeriod(item.cached_period);
               }}
               onCatalogSynced={onDataChanged}
               placeholder="输入代码或名称，如 工业富联 / 中际旭创 / AMD"
@@ -394,10 +376,7 @@ export function BacktestWorkbench({
                   <button
                     key={item.symbol}
                     type="button"
-                    onClick={() => {
-                      setSymbol(item.symbol);
-                      if (item.cachedBars > 0) setPeriod(item.period);
-                    }}
+                    onClick={() => setSymbol(item.symbol)}
                     className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-mono-num border transition cursor-pointer ${
                       symbol === item.symbol
                         ? "bg-cyan-500/20 text-cyan-200 border-cyan-500/40"
@@ -425,8 +404,8 @@ export function BacktestWorkbench({
               <label className="block text-[11px] font-medium text-slate-400 mb-1">K 线周期</label>
               <Select
                 value={period}
-                options={PERIOD_OPTIONS}
-                onChange={setPeriod}
+                options={BACKTEST_PERIOD_OPTIONS}
+                onChange={(v) => setPref("period", v)}
                 buttonClassName="px-2.5 py-1.5 font-mono-num"
                 ariaLabel="K 线周期"
               />
@@ -435,8 +414,8 @@ export function BacktestWorkbench({
               <label className="block text-[11px] font-medium text-slate-400 mb-1">复权口径</label>
               <Select
                 value={adjust}
-                options={ADJUST_OPTIONS}
-                onChange={setAdjust}
+                options={BACKTEST_ADJUST_OPTIONS}
+                onChange={(v) => setPref("adjust", v)}
                 buttonClassName="px-2.5 py-1.5"
                 ariaLabel="复权口径"
               />
@@ -449,7 +428,7 @@ export function BacktestWorkbench({
               <Select
                 value={daysPreset}
                 options={DAYS_PRESET_OPTIONS}
-                onChange={setDaysPreset}
+                onChange={(v) => setPref("daysPreset", v)}
                 buttonClassName="px-2.5 py-1.5"
                 ariaLabel="回测窗口"
               />
@@ -458,8 +437,8 @@ export function BacktestWorkbench({
               <label className="block text-[11px] font-medium text-slate-400 mb-1">交易时段</label>
               <Select
                 value={session}
-                options={SESSION_OPTIONS}
-                onChange={setSession}
+                options={BACKTEST_SESSION_OPTIONS}
+                onChange={(v) => setPref("session", v)}
                 buttonClassName="px-2.5 py-1.5"
                 ariaLabel="交易时段"
               />
@@ -472,10 +451,7 @@ export function BacktestWorkbench({
               <DateRangePicker
                 startDate={startDate}
                 endDate={endDate}
-                onChange={(s, e) => {
-                  setStartDate(s);
-                  setEndDate(e);
-                }}
+                onChange={(s, e) => updatePrefs({ startDate: s, endDate: e })}
               />
             </div>
           )}
@@ -552,13 +528,6 @@ export function BacktestWorkbench({
               ]}
               onChange={(nextType) => {
                 setStrategyType(nextType);
-                if (
-                  (nextType === "etf_flow_regime" || nextType === "macro_all_weather") &&
-                  period !== "day"
-                ) {
-                  setPeriod("day");
-                  setDaysPreset("all");
-                }
                 const meta = strategies.find((s) => s.type === nextType);
                 if (meta) {
                   const defaults: Record<string, number> = {};
@@ -660,24 +629,26 @@ export function BacktestWorkbench({
         <div className="border-t border-slate-800/80 pt-3.5 grid grid-cols-2 gap-2.5">
           <div>
             <label className="block text-[11px] text-slate-400 mb-1">初始资金 (本币)</label>
-            <input
-              type="number"
+            <NumberInput
               min={1000}
               step={10000}
+              fallback={100000}
               value={capital}
-              onChange={(e) => setCapital(Math.max(1000, Number(e.target.value) || 100000))}
+              onChange={(v) => setPref("capital", v)}
+              ariaLabel="初始资金 (本币)"
               className="w-full rounded-lg border border-slate-700/80 bg-slate-900/90 px-2.5 py-1.5 text-xs text-slate-100 font-mono-num focus:border-cyan-500 focus:outline-none"
             />
           </div>
           <div>
-            <label className="block text-[11px] text-slate-400 mb-1">双边滑点 (bps)</label>
-            <input
-              type="number"
+            <label className="block text-[11px] text-slate-400 mb-1">单边滑点 (bps)</label>
+            <NumberInput
               min={0}
               max={100}
               step={0.5}
+              fallback={0}
               value={slippageBps}
-              onChange={(e) => setSlippageBps(Math.max(0, Number(e.target.value) || 0))}
+              onChange={(v) => setPref("slippageBps", v)}
+              ariaLabel="单边滑点 (bps)"
               className="w-full rounded-lg border border-slate-700/80 bg-slate-900/90 px-2.5 py-1.5 text-xs text-slate-100 font-mono-num focus:border-cyan-500 focus:outline-none"
             />
           </div>
@@ -692,7 +663,7 @@ export function BacktestWorkbench({
           <input
             type="checkbox"
             checked={autoSync}
-            onChange={(e) => setAutoSync(e.target.checked)}
+            onChange={(e) => setPref("autoSync", e.target.checked)}
             className="h-4 w-4 accent-cyan-400 rounded cursor-pointer"
           />
         </label>

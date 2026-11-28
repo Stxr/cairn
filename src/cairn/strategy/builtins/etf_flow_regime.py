@@ -15,16 +15,9 @@ from __future__ import annotations
 
 from bisect import bisect_right
 from typing import Any, ClassVar
-from zoneinfo import ZoneInfo
 
-from cairn.core.models import Bar, Market, Signal, SignalSide
+from cairn.core.models import MARKET_TIMEZONES, Bar, Signal, SignalSide
 from cairn.strategy.base import BaseStrategy, StrategyContext, StrategyParamSpec, calc_sma
-
-_MARKET_TZ: dict[Market, ZoneInfo] = {
-    Market.CN: ZoneInfo("Asia/Shanghai"),
-    Market.HK: ZoneInfo("Asia/Hong_Kong"),
-    Market.US: ZoneInfo("America/New_York"),
-}
 
 
 class EtfFlowRegimeStrategy(BaseStrategy):
@@ -170,7 +163,7 @@ class EtfFlowRegimeStrategy(BaseStrategy):
             return []
 
         m_dates, m_vals = macro_pair
-        tz = _MARKET_TZ[bar.market]
+        tz = MARKET_TIMEZONES[bar.market]
         local_day = bar.timestamp.astimezone(tz).strftime("%Y-%m-%d")
 
         # Point-in-time lookup: strictly <= local_day (zero look-ahead)

@@ -14,13 +14,20 @@ import { KlineChart } from "../components/charts/KlineChart";
 import { DateRangePicker } from "../components/ui/DatePicker";
 import { HelpPopover } from "../components/ui/HelpPopover";
 import { KpiCard } from "../components/ui/KpiCard";
+import { NumberInput } from "../components/ui/NumberInput";
 import { Select, type SelectOption } from "../components/ui/Select";
 import { SymbolInput } from "../components/ui/SymbolInput";
 import { toast } from "../components/ui/Toast";
 import { api, formatIsoShort, formatMoney, formatSignedPct } from "../lib/api";
+import {
+  type BacktestCommonPrefs,
+  buildBacktestDaysOptions,
+  buildDefaultStrategyParams,
+  ensurePeriodOption,
+  useBacktestCommonPrefs,
+} from "../lib/backtestPrefs";
 import { KPI_GLOSSARY, getStrategyHelp } from "../lib/glossary";
 import type {
-  AdjustMode,
   BarPoint,
   IndicatorSeriesData,
   Period,
@@ -51,9 +58,6 @@ interface PortfolioPreset {
   allocations: { symbol: string; weight: number }[];
   strategyType: string;
   params?: Record<string, number>;
-  daysPreset: string;
-  rebalanceDays: number;
-  cashYield: number;
 }
 
 const PORTFOLIO_PRESETS: PortfolioPreset[] = [
@@ -76,9 +80,6 @@ const PORTFOLIO_PRESETS: PortfolioPreset[] = [
       severe_outflow_pct: -0.15,
       hold_days: 240,
     },
-    daysPreset: "all",
-    rebalanceDays: 60,
-    cashYield: 0.02,
   },
   {
     id: "300_cyb_dual",
@@ -98,9 +99,6 @@ const PORTFOLIO_PRESETS: PortfolioPreset[] = [
       trend_ma_period: 60,
       pulse_weight: 0.5,
     },
-    daysPreset: "all",
-    rebalanceDays: 60,
-    cashYield: 0.02,
   },
   {
     id: "300_star50_dual",
@@ -120,9 +118,6 @@ const PORTFOLIO_PRESETS: PortfolioPreset[] = [
       trend_ma_period: 60,
       pulse_weight: 0.5,
     },
-    daysPreset: "all",
-    rebalanceDays: 60,
-    cashYield: 0.02,
   },
   {
     id: "trio_300_500_cyb",
@@ -144,20 +139,10 @@ const PORTFOLIO_PRESETS: PortfolioPreset[] = [
       severe_outflow_pct: -0.15,
       hold_days: 240,
     },
-    daysPreset: "all",
-    rebalanceDays: 60,
-    cashYield: 0.02,
   },
 ];
 
-const DAYS_OPTIONS: SelectOption<string>[] = [
-  { value: "all", label: "全部共同历史" },
-  { value: "1095", label: "最近 3 年", hint: "1095 天" },
-  { value: "1460", label: "近 4 年（国家队时代）", hint: "1460 天" },
-  { value: "1825", label: "最近 5 年", hint: "1825 天" },
-  { value: "3650", label: "最近 10 年", hint: "3650 天" },
-  { value: "custom", label: "自定义起止日期" },
-];
+const DAYS_OPTIONS: SelectOption<string>[] = buildBacktestDaysOptions("全部共同历史");
 
 const REBALANCE_OPTIONS: SelectOption<string>[] = [
   { value: "0", label: "仅信号驱动（不定期再平衡）" },
@@ -178,20 +163,19 @@ const PERIOD_OPTIONS: SelectOption<Period>[] = [
   { value: "1h", label: "1h" },
 ];
 
-function buildDefaultParams(
-  strategies: StrategyMeta[],
-  strategyType: string,
-  overrides?: Record<string, number>
-): Record<string, number> {
-  const meta = strategies.find((s) => s.type === strategyType);
-  if (!meta) return overrides ? { ...overrides } : {};
-  const next: Record<string, number> = {};
-  for (const spec of meta.params) {
-    next[spec.name] =
-      overrides && overrides[spec.name] !== undefined ? overrides[spec.name] : spec.default;
-  }
-  return next;
-}
+const PORTFOLIO_COMMON_DEFAULTS: BacktestCommonPrefs = {
+  daysPreset: "all",
+  startDate: "2023-01-01",
+  endDate: "",
+  period: "day",
+  adjust: "forward",
+  session: "intraday",
+  rebalanceDays: 60,
+  cashYield: 0.02,
+  capital: 100000,
+  slippageBps: 3,
+  autoSync: true,
+};
 
 export function PortfolioBacktestView({
   strategies,
@@ -210,18 +194,22 @@ export function PortfolioBacktestView({
   ]);
   const [strategyType, setStrategyType] = useState<string>("macro_all_weather");
   const [params, setParams] = useState<Record<string, number>>(() =>
-    buildDefaultParams(strategies, "macro_all_weather")
+    buildDefaultStrategyParams(strategies, "macro_all_weather")
   );
-  const [period, setPeriod] = useState<Period>("day");
-  const [daysPreset, setDaysPreset] = useState<string>("all");
-  const [startDate, setStartDate] = useState<string>("2023-01-01");
-  const [endDate, setEndDate] = useState<string>("");
-  const [rebalanceDays, setRebalanceDays] = useState<number>(60);
-  const [cashYield, setCashYield] = useState<number>(0.02);
-  const [capital, setCapital] = useState<number>(100000);
-  const [slippageBps, setSlippageBps] = useState<number>(3);
-  const [adjust] = useState<AdjustMode>("forward");
-  const [autoSync, setAutoSync] = useState<boolean>(true);
+  const { prefs, setPref, updatePrefs } = useBacktestCommonPrefs(PORTFOLIO_COMMON_DEFAULTS);
+  const {
+    period,
+    daysPreset,
+    startDate,
+    endDate,
+    rebalanceDays,
+    cashYield,
+    capital,
+    slippageBps,
+    adjust,
+    autoSync,
+  } = prefs;
+  const periodOptions = useMemo(() => ensurePeriodOption(PERIOD_OPTIONS, period), [period]);
 
   const [loading, setLoading] = useState<boolean>(false);
   const [result, setResult] = useState<PortfolioBacktestResponse | null>(null);
@@ -240,7 +228,7 @@ export function PortfolioBacktestView({
 
   useEffect(() => {
     if (!activeStrategy) return;
-    setParams((prev) => buildDefaultParams(strategies, activeStrategy.type, prev));
+    setParams((prev) => buildDefaultStrategyParams(strategies, activeStrategy.type, prev));
   }, [activeStrategy?.type, strategies]);
 
   const totalRawWeight = useMemo(
@@ -252,9 +240,6 @@ export function PortfolioBacktestView({
     allocations?: { symbol: string; weight: number }[];
     strategyType?: string;
     params?: Record<string, number>;
-    daysPreset?: string;
-    rebalanceDays?: number;
-    cashYield?: number;
   }) => {
     const targetAllocs = (override?.allocations ?? allocations)
       .map((a) => ({ symbol: a.symbol.trim().toUpperCase(), weight: Number(a.weight) }))
@@ -263,26 +248,27 @@ export function PortfolioBacktestView({
       toast.error("请至少配置一个有效标的且权重 > 0");
       return;
     }
+    if (daysPreset === "custom" && !startDate) {
+      toast.warning("自定义区间请先选择起始日期");
+      return;
+    }
 
     const effStrategy = override?.strategyType ?? strategyType;
     const effParams = override?.params ?? params;
-    const effDaysPreset = override?.daysPreset ?? daysPreset;
-    const effRebal = override?.rebalanceDays ?? rebalanceDays;
-    const effCash = override?.cashYield ?? cashYield;
 
     setLoading(true);
     try {
       const daysVal =
-        effDaysPreset === "all" || effDaysPreset === "custom" ? null : Number(effDaysPreset);
+        daysPreset === "all" || daysPreset === "custom" ? null : Number(daysPreset);
       const data = await api.runPortfolioBacktest({
         allocations: targetAllocs,
         period,
         strategy_type: effStrategy,
         params: effParams,
-        rebalance_days: effRebal,
-        cash_yield_annual: effCash,
-        start: effDaysPreset === "custom" && startDate ? startDate : null,
-        end: effDaysPreset === "custom" && endDate ? endDate : null,
+        rebalance_days: rebalanceDays,
+        cash_yield_annual: cashYield,
+        start: daysPreset === "custom" && startDate ? startDate : null,
+        end: daysPreset === "custom" && endDate ? endDate : null,
         days: daysVal,
         capital,
         slippage_bps: slippageBps,
@@ -316,18 +302,12 @@ export function PortfolioBacktestView({
       }))
     );
     setStrategyType(preset.strategyType);
-    const nextParams = buildDefaultParams(strategies, preset.strategyType, preset.params);
+    const nextParams = buildDefaultStrategyParams(strategies, preset.strategyType, preset.params);
     setParams(nextParams);
-    setDaysPreset(preset.daysPreset);
-    setRebalanceDays(preset.rebalanceDays);
-    setCashYield(preset.cashYield);
     void runPortfolio({
       allocations: preset.allocations,
       strategyType: preset.strategyType,
       params: nextParams,
-      daysPreset: preset.daysPreset,
-      rebalanceDays: preset.rebalanceDays,
-      cashYield: preset.cashYield,
     });
   };
 
@@ -551,7 +531,7 @@ export function PortfolioBacktestView({
               onChange={(nextType) => {
                 setActivePresetId("");
                 setStrategyType(nextType);
-                setParams(buildDefaultParams(strategies, nextType));
+                setParams(buildDefaultStrategyParams(strategies, nextType));
               }}
               ariaLabel="组合统一策略"
             />
@@ -596,7 +576,7 @@ export function PortfolioBacktestView({
                 <Select
                   value={daysPreset}
                   options={DAYS_OPTIONS}
-                  onChange={setDaysPreset}
+                  onChange={(v) => setPref("daysPreset", v)}
                   buttonClassName="px-2.5 py-1.5"
                   ariaLabel="回测窗口"
                 />
@@ -605,8 +585,8 @@ export function PortfolioBacktestView({
                 <label className="block text-[11px] text-slate-400 mb-1">K 线周期</label>
                 <Select
                   value={period}
-                  options={PERIOD_OPTIONS}
-                  onChange={setPeriod}
+                  options={periodOptions}
+                  onChange={(v) => setPref("period", v)}
                   buttonClassName="px-2.5 py-1.5 font-mono-num"
                   ariaLabel="K 线周期"
                 />
@@ -619,10 +599,7 @@ export function PortfolioBacktestView({
                 <DateRangePicker
                   startDate={startDate}
                   endDate={endDate}
-                  onChange={(s, e) => {
-                    setStartDate(s);
-                    setEndDate(e);
-                  }}
+                  onChange={(s, e) => updatePrefs({ startDate: s, endDate: e })}
                 />
               </div>
             )}
@@ -633,7 +610,7 @@ export function PortfolioBacktestView({
                 <Select
                   value={String(rebalanceDays)}
                   options={REBALANCE_OPTIONS}
-                  onChange={(v) => setRebalanceDays(Number(v))}
+                  onChange={(v) => setPref("rebalanceDays", Number(v))}
                   buttonClassName="px-2.5 py-1.5"
                   ariaLabel="周期再平衡"
                 />
@@ -643,7 +620,7 @@ export function PortfolioBacktestView({
                 <Select
                   value={String(cashYield)}
                   options={CASH_YIELD_OPTIONS}
-                  onChange={(v) => setCashYield(Number(v))}
+                  onChange={(v) => setPref("cashYield", Number(v))}
                   buttonClassName="px-2.5 py-1.5"
                   ariaLabel="空仓闲置收益"
                 />
@@ -653,24 +630,26 @@ export function PortfolioBacktestView({
             <div className="grid grid-cols-2 gap-2">
               <div>
                 <label className="block text-[11px] text-slate-400 mb-1">初始资金</label>
-                <input
-                  type="number"
-                  min={10000}
+                <NumberInput
+                  min={1000}
                   step={10000}
+                  fallback={100000}
                   value={capital}
-                  onChange={(e) => setCapital(Math.max(1000, Number(e.target.value)))}
+                  onChange={(v) => setPref("capital", v)}
+                  ariaLabel="初始资金"
                   className="w-full rounded-md border border-slate-700/80 bg-slate-950/90 px-2.5 py-1.5 text-xs font-mono-num text-slate-100"
                 />
               </div>
               <div>
                 <label className="block text-[11px] text-slate-400 mb-1">单边滑点 (bps)</label>
-                <input
-                  type="number"
+                <NumberInput
                   min={0}
-                  max={50}
-                  step={1}
+                  max={100}
+                  step={0.5}
+                  fallback={0}
                   value={slippageBps}
-                  onChange={(e) => setSlippageBps(Math.max(0, Number(e.target.value)))}
+                  onChange={(v) => setPref("slippageBps", v)}
+                  ariaLabel="单边滑点 (bps)"
                   className="w-full rounded-md border border-slate-700/80 bg-slate-950/90 px-2.5 py-1.5 text-xs font-mono-num text-slate-100"
                 />
               </div>
@@ -680,7 +659,7 @@ export function PortfolioBacktestView({
               <input
                 type="checkbox"
                 checked={autoSync}
-                onChange={(e) => setAutoSync(e.target.checked)}
+                onChange={(e) => setPref("autoSync", e.target.checked)}
                 className="rounded border-slate-700 bg-slate-900"
               />
               缓存缺失时自动拉取缺失标的 K 线

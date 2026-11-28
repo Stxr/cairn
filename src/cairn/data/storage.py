@@ -19,7 +19,6 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from zoneinfo import ZoneInfo
 
 try:
     import fcntl
@@ -29,7 +28,16 @@ except ImportError:  # pragma: no cover - Windows fallback
 import duckdb
 import polars as pl
 
-from cairn.core.models import AdjustMode, Bar, CorpAction, Market, Period, TradeSessionFilter
+from cairn.core.models import (
+    MARKET_TIMEZONES,
+    AdjustMode,
+    Bar,
+    CorpAction,
+    Market,
+    Period,
+    TradeSessionFilter,
+    normalize_volume,
+)
 from cairn.data.quota import StateDatabase
 
 BAR_SCHEMA: dict[str, pl.DataType] = {
@@ -45,12 +53,6 @@ BAR_SCHEMA: dict[str, pl.DataType] = {
     "raw_volume": pl.Int64,
     "turnover": pl.Float64,
     "session": pl.String,
-}
-
-MARKET_TIMEZONES: dict[Market, ZoneInfo] = {
-    Market.HK: ZoneInfo("Asia/Hong_Kong"),
-    Market.CN: ZoneInfo("Asia/Shanghai"),
-    Market.US: ZoneInfo("America/New_York"),
 }
 
 
@@ -73,15 +75,7 @@ def _symbol_write_lock(sym_dir: Path) -> Iterator[None]:
                 fcntl.flock(lock_fp.fileno(), fcntl.LOCK_UN)
 
 
-def normalize_volume(market: Market, raw_volume: int) -> int:
-    """Normalize Longbridge volume to shares.
-
-    Live-verified behavior: Longbridge returns CN A-share volume in lots (100 shares/lot),
-    while HK and US volumes are returned in shares.
-    """
-    if market == Market.CN:
-        return int(raw_volume) * 100
-    return int(raw_volume)
+__all__ = ["BAR_SCHEMA", "MARKET_TIMEZONES", "MarketDataStore", "normalize_volume"]
 
 
 class MarketDataStore:

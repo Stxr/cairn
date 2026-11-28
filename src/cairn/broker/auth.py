@@ -25,8 +25,7 @@ from longbridge.openapi import (
 
 from cairn.core.config import CairnSettings
 from cairn.core.errors import AuthRequiredError
-from cairn.core.models import Bar, ExecutionMode, Market, Period, TradeSessionFilter
-from cairn.data.storage import normalize_volume
+from cairn.core.models import Bar, ExecutionMode, Market, Period, TradeSessionFilter, normalize_volume
 
 OAUTH_REGISTER_URLS = {
     "cn": "https://openapi.longbridge.cn/oauth2/register",
