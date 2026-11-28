@@ -718,8 +718,18 @@ export function OpsCenterView({ active, onDataChanged }: OpsCenterViewProps) {
               <tbody className="divide-y divide-slate-800/60">
                 {(gapsData?.gaps ?? []).map((g) => (
                   <tr key={g.gap_key} className="hover:bg-slate-800/35">
-                    <td className="px-3 py-2 font-mono font-medium text-cyan-300 whitespace-nowrap">
-                      {g.symbol}
+                    <td className="px-3 py-2 whitespace-nowrap">
+                      <div className="flex items-center gap-2">
+                        <span className="font-mono font-medium text-cyan-300">{g.symbol}</span>
+                        {g.name && (
+                          <span
+                            className="text-slate-200 font-sans truncate max-w-[180px]"
+                            title={g.name}
+                          >
+                            {g.name}
+                          </span>
+                        )}
+                      </div>
                     </td>
                     <td className="px-3 py-2 whitespace-nowrap">
                       <span className={`px-1.5 py-0.5 rounded border text-[10px] ${marketBadgeStyle(g.market)}`}>

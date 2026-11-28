@@ -38,10 +38,10 @@
 pnpm --dir web install
 pnpm --dir web build
 
-# 2. 前台启动 Cairn Web 工作台（默认监听 127.0.0.1:8787 并自动打开浏览器）
+# 2. 前台启动 Cairn Web 工作台（默认监听 0.0.0.0:8787，同时支持本机 127.0.0.1 与局域网访问并自动打开浏览器）
 cairn web
 
-# 或作为后台守护进程常驻（Web 工作台 + 实时监控 + 飞书 WS 三合一，并在 status 中展示本地链接）
+# 或作为后台守护进程常驻（Web 工作台 + 实时监控 + 飞书 WS 三合一，并在启动与 status 中同时展示本机与局域网链接）
 cairn daemon start
 cairn daemon status
 ```
@@ -50,7 +50,7 @@ cairn daemon status
 
 ```bash
 cairn web --port 8787 --no-open
-cairn web --host 127.0.0.1 --port 9000
+cairn web --host 127.0.0.1 --port 9000   # 仅限本机访问
 ```
 
 ### 方式二：前后端热更新开发模式
@@ -69,7 +69,7 @@ pnpm --dir web dev
 
 ---
 
-## 3. 企业级左侧导航、URL 路由体系与十大工作区（与 CLI 能力全面共通）
+## 3. 企业级左侧导航、URL 路由体系与十一大工作区（与 CLI 能力全面共通）
 
 > **URL 路由与深链接分享**：全站采用基于浏览器 History API 的零依赖路由体系（`web/src/lib/router.ts`），搭配 FastAPI SPA Fallback 托管。每个工作区均有语义化路径，支持刷新保活、浏览器前进/后退、`Cmd/Ctrl + 点击` 新标签页打开，以及顶部一键「分享」复制含当前核心选项的完整 URL（默认选项自动省略以保持链接简洁）。
 >
@@ -79,6 +79,7 @@ pnpm --dir web dev
 > | `/research` | 大盘与历史研究 | `symbol`、`period`、`days`（`start`/`end`）、`adjust`、`session`、`ind` |
 > | `/intel` | 资讯与 AI 投研 | `view`（`macro_csi300`）、`symbol`、`feed`、`period`、`scope` |
 > | `/backtest` | 单标的回测（默认） | `symbol`、`period`、`strategy`、`days`（`start`/`end`）、`adjust`、`session`、`capital`、`slippage`、`tab`、`p.<param>`、`focus` |
+> | `/portfolio` | 多标的组合回测 | `allocs`、`strategy`、`period`、`days`（`start`/`end`）、`rebalance`、`yield`、`capital`、`slippage`、`adjust`、`p.<param>` |
 > | `/compare` | 策略与标的横评 | `mode`、`symbol`、`strategy`、`symbols`、`period`、`metric`、`days`（`start`/`end`）、`adjust`、`session` |
 > | `/grid` | 参数网格寻优 | `symbol`、`period`、`strategy`、`metric`、`days`（`start`/`end`）、`adjust`、`x`、`y` |
 > | `/monitor` | 实时监控看板 | `tab`（`signals`/`orders`/`events`）、`market`、`side` |
@@ -109,8 +110,11 @@ pnpm --dir web dev
 ### 🧪 量化实验室
 4. **单标的回测（Backtest Workbench）**
    - **缓存优先 + 缺失自动拉取**：本地有缓存时直接走 DuckDB 零 API 消耗；本地无缓存且开启「缓存缺失时自动拉取」（默认开启）时，后端自动通过统一 `DataSyncService`（支持 Longbridge HTTP 与 Tushare 自动路由）拉取落盘并无缝完成回测。
-   - **分组策略库**：涵盖主流**量价结合策略**（`VWAP 量价通道回归`、`VPA 量价动能突破`、`MFI 资金流量共振`）、**AI 融合策略**（`AI 量价资讯融合`，基于可插拔 `LLMProvider` 抽象，严格过滤 `published_at <= bar.timestamp` 防未来函数）以及**经典技术策略**（`EMA 双均线`、`ORB 开盘区间突破`、`RSI + 布林带`）。
+   - **分组策略库**：涵盖**宏观资金流与经济周期策略**（`四维宏观全天候打分卡`，融合股债性价比 ERP + M1 3M 拐头 + 社融信用脉冲 + 300ETF 国家队资金/MA60，严格次月 18 日滞后防未来函数；以及 `300ETF 宏观资金流双引擎`，基于四大头部沪深300 ETF 占流通市值比 + 标的 MA60，支持 `0%/50%/100%` 分档仓位与纯脉冲模式）、**量价结合策略**（`VWAP 量价通道回归`、`VPA 量价动能突破`、`MFI 资金流量共振`）、**AI 融合策略**（`AI 量价资讯融合`，基于可插拔 `LLMProvider` 抽象，严格过滤 `published_at <= bar.timestamp` 防未来函数）以及**经典技术策略**（`EMA 双均线`、`ORB 开盘区间突破`、`RSI + 布林带`）。
    - **专注单标的深度复盘**：默认 1 小时线 + 最近 1 年并支持暗色自定义起止日期；K 线主图自动叠加策略指标线（多副图独立分屏）与买卖点箭头；底部聚焦「完整回合」「成交流水」「长桥资讯」三视图联动，点击任意成交/回合行平滑定位 K 线。
+5. **多标的组合回测（Portfolio Backtest）**
+   - 基于 `PortfolioBacktestEngine` 共享资金池引擎，支持自定义多只标的配比篮子（内置 `四维宏观全天候 50% 300 + 50% 创业板`、`50% 沪深300 + 50% 创业板双引擎`、`50% 沪深300 + 50% 科创50` 与 `均衡三剑客` 一键模板）、周期再平衡（如每 60 交易日）与空仓货基计息。
+   - 复用统一 `BaseStrategy.on_bar()` 与三地交易规则（先卖后买、A 股 ETF 免印花税、T+1 与整手约束），输出组合净值/水下回撤曲线、**分标的 K 线买卖点与宏观指标复盘图（点击任意成交行平滑定位对应标的 K 线）**、**最新一期建议目标仓位卡片**、分标的收益归因与调仓流水。
 5. **策略与标的横评（Strategy & Symbol Compare）**
    - 独立全宽择优大屏，支持双模式切换：**同股比策略（选最优策略，单次读盘零重复 IO）** 与 **同策略比股票（选最优标的）**。
    - 顶部展示 Top 3 优胜卡片 + ECharts 横向对比柱状图 + 全宽排序明细表，支持按夏普/总收益/超额 α/卡玛/索提诺/胜率/盈亏比/最小回撤即时重排，并一键载入最优组合跳转「单标的回测」看 K 线。
@@ -166,7 +170,8 @@ pnpm --dir web dev
 | `POST /api/ai/analyze` | 综合 K 线量价特征 + 自动内置策略回测验证 + 长桥资讯与市场温度生成结构化 AI 研判报告并持久化落盘 |
 | `GET /api/ai/history` | 查询历史 AI 研判记录并结合本地缓存后续 K 线核算方向命中率、高置信度命中率与按模型准度统计 |
 | `GET /api/macro/csi300-etf-ratio` | 从本地 Parquet 宏观库计算头部 4 只沪深300 ETF 合并市值占沪深300当日流通市值比例日频序列与历史分位 |
-| `POST /api/backtest/run` | 单标的完整回测（支持 `auto_sync=true` 缺失自动拉取） |
+| `POST /api/backtest/run` | 单标的完整回测（支持 `target_weight` 分档仓位、空仓计息与 `auto_sync=true` 缺失自动拉取） |
+| `POST /api/backtest/portfolio` | 多标的共享资金池组合回测（支持自定义配比篮子、周期再平衡、空仓货基计息与分标的归因/最新建议目标仓位） |
 | `POST /api/backtest/compare-strategies` | 单标的多策略横向对比择优（支持全选或自选策略列表、多指标排序，单次读盘零重复 IO） |
 | `POST /api/backtest/batch` | 同策略多自选标的横向回测对比择优（支持 `auto_sync=true` 与多指标排序） |
 | `POST /api/backtest/grid` | 1D/2D 参数网格寻优与热力图数据（支持 `auto_sync=true`） |
@@ -177,7 +182,7 @@ pnpm --dir web dev
 | `POST /api/monitor/notify-test` | 发送测试信号验证全推送通道并返回回执 |
 | `GET /api/backup/status` / `POST /api/backup/run` / `POST /api/backup/schedule` | 查询 Google Drive 备份与 30T 容量状态、后台触发 SQLite WAL 热快照 + Parquet 增量备份、启停 macOS `launchd` 纯脚本定时同步（0 AI） |
 
-> **安全边界**：所有 Web API 默认仅监听 `127.0.0.1`，且**绝不返回**任何 Token、App Secret、Member ID 或 Webhook 密钥，也不暴露直接下单接口。
+> **安全边界**：Web 服务默认监听 `0.0.0.0:8787` 以便局域网多设备访问（如需仅限本机，请传 `--host 127.0.0.1`）。所有 Web API **绝不返回**任何 Token、App Secret、Member ID 或 Webhook 密钥，也不暴露直接下单接口（实时监控在 Web 端强制锁定 `SIGNAL_ONLY`）。
 
 ---
 

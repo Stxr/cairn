@@ -8,6 +8,7 @@ import {
   Database,
   Globe,
   Grid3X3,
+  Layers,
   LineChart,
   Link2,
   Menu,
@@ -40,6 +41,7 @@ import { LiveMonitorView } from "./pages/LiveMonitorView";
 import { MarketResearchView } from "./pages/MarketResearchView";
 import { NewsAiView } from "./pages/NewsAiView";
 import { OpsCenterView } from "./pages/OpsCenterView";
+import { PortfolioBacktestView } from "./pages/PortfolioBacktestView";
 import { StrategyCompareView } from "./pages/StrategyCompareView";
 import { SystemConnectView } from "./pages/SystemConnectView";
 import type {
@@ -97,6 +99,12 @@ const NAV_GROUPS: NavGroup[] = [
         label: "单标的回测",
         desc: "1 标的 × 1 策略深度复盘：K 线买卖点、净值回撤与回合流水",
         icon: CandlestickChart,
+      },
+      {
+        id: "portfolio",
+        label: "多标的组合回测",
+        desc: "共享资金池混买配比（如 50% 沪深300 + 50% 创业板/科创50）、分档仓位与周期再平衡",
+        icon: Layers,
       },
       {
         id: "compare",
@@ -604,6 +612,18 @@ export default function App() {
                 aiStatus={strategiesData?.ai_status ?? null}
                 onOpenCompare={() => switchTab("compare")}
                 onOpenResearch={handleOpenInResearch}
+                onResolveSymbolName={rememberSymbolName}
+                onDataChanged={() => void loadBootstrap()}
+              />
+            </div>
+          )}
+
+          {mountedTabs.includes("portfolio") && (
+            <div className={activeTab === "portfolio" ? "" : "hidden"}>
+              <PortfolioBacktestView
+                active={activeTab === "portfolio"}
+                strategies={strategiesData?.builtins ?? []}
+                symbolNames={symbolNameMap}
                 onResolveSymbolName={rememberSymbolName}
                 onDataChanged={() => void loadBootstrap()}
               />

@@ -7,6 +7,7 @@ export type TabId =
   | "research"
   | "intel"
   | "backtest"
+  | "portfolio"
   | "compare"
   | "grid"
   | "monitor"
@@ -283,7 +284,7 @@ export interface StrategyParamSpec {
   description: string;
 }
 
-export type StrategyCategory = "volume_price" | "ai" | "classic";
+export type StrategyCategory = "macro" | "volume_price" | "ai" | "classic";
 
 export interface StrategyMeta {
   type: string;
@@ -554,6 +555,7 @@ export interface DailyReturnPoint {
 
 export interface FillRecord {
   fill_id: string;
+  symbol?: string;
   time: number;
   timestamp: string;
   side: "BUY" | "SELL";
@@ -600,6 +602,40 @@ export interface BacktestRunResponse {
   bars?: BarPoint[];
   sync_info?: SyncInfo;
   ai_stats?: AiBacktestStats;
+}
+
+export interface PortfolioAssetSummary {
+  symbol: string;
+  market: string;
+  allocation_weight: number;
+  bars_count: number;
+  trades: number;
+  total_fees: number;
+  buy_hold_return_pct: number;
+  avg_exposure_pct: number;
+  final_quantity: number;
+  final_price: number;
+  final_market_value: number;
+  final_weight_pct: number;
+  latest_signal_weight: number;
+  latest_target_portfolio_pct: number;
+  latest_reason: string;
+}
+
+export interface PortfolioBacktestResponse extends BacktestRunResponse {
+  portfolio: {
+    strategy_type: string;
+    display_name: string;
+    rebalance_days: number;
+    cash_yield_annual: number;
+    avg_total_exposure_pct: number;
+    final_cash: number;
+    final_cash_pct: number;
+    assets: PortfolioAssetSummary[];
+    synced_symbols: string[];
+    bars_by_symbol?: Record<string, BarPoint[]>;
+    indicators_by_symbol?: Record<string, Record<string, IndicatorSeriesData>>;
+  };
 }
 
 export interface BacktestBatchResponse {
@@ -1110,6 +1146,7 @@ export interface OpsReportResponse {
 
 export interface OpsGapItem {
   symbol: string;
+  name?: string;
   market: Market;
   period: Period;
   session: TradeSessionFilter;

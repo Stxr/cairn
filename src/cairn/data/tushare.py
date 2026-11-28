@@ -45,6 +45,7 @@ EXTRA_BROAD_INDICES: list[str] = [
     "000905.SH",  # 中证500
     "000852.SH",  # 中证1000
     "399006.SZ",  # 创业板指
+    "000688.SH",  # 科创50
 ]
 
 EXTRA_FLAGSHIP_ETFS: list[str] = [
@@ -52,6 +53,7 @@ EXTRA_FLAGSHIP_ETFS: list[str] = [
     "510500.SH",  # 中证500ETF
     "512100.SH",  # 中证1000ETF
     "159915.SZ",  # 创业板ETF
+    "588000.SH",  # 科创50ETF
 ]
 
 
@@ -723,6 +725,181 @@ class MacroDataStore:
             "sync_state": self.read_sync_state(),
         }
 
+    def get_csi300_ratio_series_map(self) -> dict[str, float]:
+        """Return `{YYYY-MM-DD: ratio_pct}` map for strategy context injection (zero API calls)."""
+        rep = self.build_csi300_etf_ratio_report()
+        if not rep.get("ready"):
+            return {}
+        return {
+            str(item["date"])[:10]: float(item["ratio_pct"])
+            for item in rep.get("series") or []
+            if item.get("date") and item.get("ratio_pct") is not None
+        }
+
+    def get_macro_all_weather_bundle(self) -> dict[str, Any]:
+        """Build strictly point-in-time Chinese macro factor bundle from local `macro/` archive.
+
+        Zero look-ahead publication lags:
+        - Monthly M1 (`cn_m`) & Social Financing (`sf_month`): effective on the 18th of next month.
+        - Daily CN 10Y Treasury yield (`yc_cb`), CSI 300 PE_TTM (`index_dailybasic`),
+          and Top-4 CSI 300 ETF ratio: effective on exact trade date close.
+        """
+        ratio_map = self.get_csi300_ratio_series_map()
+        idx_basic = self.read_table("index_dailybasic", "000300.SH")
+        cn10y_df = self.read_table("macro", "CN10Y")
+        cn_m_df = self.read_table("macro", "CN_M")
+        sf_df = self.read_table("macro", "SF_MONTH")
+
+        def _next_month_day(ym: str, day: int) -> str:
+            y, m = int(ym[:4]), int(ym[4:6])
+            m += 1
+            if m > 12:
+                m = 1
+                y += 1
+            return f"{y:04d}-{m:02d}-{day:02d}"
+
+        # 1. Daily ERP = 100 / PE_TTM(000300.SH) - CN10Y(%)
+        cn10y_map: dict[str, float] = {}
+        if cn10y_df is not None and not cn10y_df.is_empty():
+            for r in cn10y_df.iter_rows(named=True):
+                d8 = str(r.get("trade_date") or "")[:8]
+                y_val = r.get("yield")
+                if len(d8) == 8 and y_val is not None:
+                    cn10y_map[f"{d8[:4]}-{d8[4:6]}-{d8[6:8]}"] = float(y_val)
+
+        erp_map: dict[str, float] = {}
+        if idx_basic is not None and not idx_basic.is_empty() and cn10y_map:
+            last_y: float | None = None
+            yield_dates = sorted(cn10y_map.keys())
+            y_idx = 0
+            for r in idx_basic.sort("trade_date").iter_rows(named=True):
+                d8 = str(r.get("trade_date") or "")[:8]
+                pe = r.get("pe_ttm")
+                if len(d8) != 8 or pe is None or float(pe) <= 0:
+                    continue
+                d_iso = f"{d8[:4]}-{d8[4:6]}-{d8[6:8]}"
+                while y_idx < len(yield_dates) and yield_dates[y_idx] <= d_iso:
+                    last_y = cn10y_map[yield_dates[y_idx]]
+                    y_idx += 1
+                if last_y is not None:
+                    erp_map[d_iso] = round(100.0 / float(pe) - last_y, 4)
+
+        # 2. Monthly M1 YoY 3-month acceleration (lagged to next month 18th)
+        m1_accel_map: dict[str, float] = {}
+        if cn_m_df is not None and not cn_m_df.is_empty():
+            m1_hist: list[float] = []
+            for r in cn_m_df.sort("month").iter_rows(named=True):
+                ym = str(r.get("month") or "")[:6]
+                m1 = r.get("m1_yoy")
+                if len(ym) != 6 or m1 is None:
+                    continue
+                m1_hist.append(float(m1))
+                if len(m1_hist) >= 4:
+                    m1_accel_map[_next_month_day(ym, 18)] = round(m1_hist[-1] - m1_hist[-4], 4)
+
+        # 3. Monthly Credit Impulse: 12M rolling SF increment YoY 3-month acceleration (lagged to next month 18th)
+        credit_impulse_map: dict[str, float] = {}
+        if sf_df is not None and not sf_df.is_empty():
+            sf_inc: list[float] = []
+            sf_yoy: list[float] = []
+            for r in sf_df.sort("month").iter_rows(named=True):
+                ym = str(r.get("month") or "")[:6]
+                inc = r.get("inc_month")
+                if len(ym) != 6 or inc is None:
+                    continue
+                sf_inc.append(float(inc))
+                if len(sf_inc) >= 24:
+                    prev12 = sum(sf_inc[-24:-12])
+                    if prev12 > 0:
+                        sf_yoy.append((sum(sf_inc[-12:]) / prev12 - 1.0) * 100.0)
+                        if len(sf_yoy) >= 4:
+                            credit_impulse_map[_next_month_day(ym, 18)] = round(sf_yoy[-1] - sf_yoy[-4], 4)
+
+        return {
+            "erp_by_date": erp_map,
+            "m1_accel_by_date": m1_accel_map,
+            "credit_impulse_by_date": credit_impulse_map,
+            "csi300_ratio_by_date": ratio_map,
+        }
+
+    def load_etf_adjusted_day_bars(
+        self,
+        symbol: str,
+        *,
+        start_dt: datetime | None = None,
+        end_dt: datetime | None = None,
+        forward_adjust: bool = True,
+    ) -> list[Bar]:
+        """Build dividend-adjusted CN ETF/index daily Bars from local `macro/` archive (0 API calls)."""
+        sym = symbol.upper().strip()
+        kind = classify_cn_symbol(sym)
+        daily_table = "index_daily" if kind == "index" else "fund_daily"
+        daily_df = self.read_table(daily_table, sym)
+        if daily_df is None or daily_df.is_empty():
+            return []
+
+        adj_map: dict[str, float] = {}
+        if forward_adjust and kind == "etf":
+            nav_df = self.read_table("fund_nav", sym)
+            if nav_df is not None and not nav_df.is_empty():
+                for r in nav_df.iter_rows(named=True):
+                    d8 = str(r.get("nav_date") or r.get("end_date") or "")[:8]
+                    u = r.get("unit_nav")
+                    a = r.get("adj_nav")
+                    if len(d8) == 8 and u is not None and a is not None and float(u) > 0:
+                        adj_map[d8] = float(a) / float(u)
+
+        latest_af = 1.0
+        if adj_map:
+            latest_af = adj_map[max(adj_map.keys())] or 1.0
+
+        tz = MARKET_TIMEZONES[Market.CN]
+        bars: list[Bar] = []
+        last_af: float | None = None
+        for r in daily_df.sort("trade_date").iter_rows(named=True):
+            d8 = str(r.get("trade_date") or "")[:8]
+            if len(d8) != 8:
+                continue
+            if d8 in adj_map:
+                last_af = adj_map[d8]
+            o, h, l_px, c = r.get("open"), r.get("high"), r.get("low"), r.get("close")
+            if o is None or h is None or l_px is None or c is None:
+                continue
+            o_f, h_f, l_f, c_f = float(o), float(h), float(l_px), float(c)
+            if o_f <= 0 or c_f <= 0:
+                continue
+
+            scale = (last_af / latest_af) if (forward_adjust and adj_map and last_af is not None) else 1.0
+            try:
+                local_dt = datetime(int(d8[:4]), int(d8[4:6]), int(d8[6:8]), 9, 30, tzinfo=tz)
+            except ValueError:
+                continue
+            ts_utc = local_dt.astimezone(timezone.utc)
+            if start_dt is not None and ts_utc < start_dt:
+                continue
+            if end_dt is not None and ts_utc > end_dt:
+                continue
+
+            raw_v = int(float(r.get("vol") or 0.0))
+            amt_yuan = float(r.get("amount") or 0.0) * 1000.0
+            bars.append(
+                Bar(
+                    symbol=sym,
+                    market=Market.CN,
+                    period=Period.DAY,
+                    timestamp=ts_utc,
+                    open=round(o_f * scale, 4),
+                    high=round(h_f * scale, 4),
+                    low=round(l_f * scale, 4),
+                    close=round(c_f * scale, 4),
+                    volume=raw_v * 100,
+                    raw_volume=raw_v,
+                    turnover=amt_yuan,
+                    session="Intraday",
+                )
+            )
+        return bars
+
 
 # ---------------------------------------------------------------------------
 # Cache-First Tushare Single-Symbol Syncer & Resumable Archive Engine
@@ -1138,6 +1315,44 @@ class TushareSyncer:
                 except Exception as exc:
                     log(f"  WARN moneyflow_hsgt: {exc}")
                     state.mark_failed("p2:moneyflow_hsgt", str(exc), self.client)
+
+            # Macro economic tables powering MacroAllWeatherStrategy (cn_m, sf_month, CN10Y)
+            if not state.is_done("p2:macro_cn_m"):
+                try:
+                    rows = self.client.query("cn_m", {"start_m": "201101", "end_m": today_str[:6]})
+                    cnt = self.macro.upsert_rows("macro", "CN_M", rows, unique_cols=["month"], sort_col="month")
+                    log(f"  macro cn_m: {cnt} rows cached")
+                    state.mark_done("p2:macro_cn_m", self.client)
+                except Exception as exc:
+                    log(f"  WARN macro cn_m: {exc}")
+                    state.mark_failed("p2:macro_cn_m", str(exc), self.client)
+
+            if not state.is_done("p2:macro_sf_month"):
+                try:
+                    rows = self.client.query("sf_month", {"start_m": "201101", "end_m": today_str[:6]})
+                    cnt = self.macro.upsert_rows("macro", "SF_MONTH", rows, unique_cols=["month"], sort_col="month")
+                    log(f"  macro sf_month: {cnt} rows cached")
+                    state.mark_done("p2:macro_sf_month", self.client)
+                except Exception as exc:
+                    log(f"  WARN macro sf_month: {exc}")
+                    state.mark_failed("p2:macro_sf_month", str(exc), self.client)
+
+            if not state.is_done("p2:macro_cn10y"):
+                try:
+                    rows = self.client.query_date_paginated(
+                        "yc_cb",
+                        {"ts_code": "1001.CB", "curve_type": "0", "curve_term": 10.0},
+                        start_date="20110101",
+                        end_date=today_str,
+                        fields="trade_date,curve_term,yield",
+                        page_size_hint=1900,
+                    )
+                    cnt = self.macro.upsert_rows("macro", "CN10Y", rows, unique_cols=["trade_date"])
+                    log(f"  macro CN10Y: {cnt} rows cached")
+                    state.mark_done("p2:macro_cn10y", self.client)
+                except Exception as exc:
+                    log(f"  WARN macro CN10Y: {exc}")
+                    state.mark_failed("p2:macro_cn10y", str(exc), self.client)
 
             if not state.is_done("p2:margin"):
                 try:

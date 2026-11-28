@@ -406,7 +406,11 @@ def run_strategy_backtest_benchmark(
             "strategies": [],
         }
 
-    target_types = [key for key, cls in STRATEGY_REGISTRY.items() if cls.SUPPORTS_GRID]
+    target_types = [
+        key
+        for key, cls in STRATEGY_REGISTRY.items()
+        if cls.SUPPORTS_GRID and cls.CATEGORY != "macro"
+    ]
     rows: list[dict[str, Any]] = []
     buy_hold_return_pct: float | None = None
 

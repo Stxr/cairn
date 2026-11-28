@@ -650,6 +650,7 @@ def test_web_api_ops_report_and_gaps_endpoints(tmp_path: Path) -> None:
         gbody = gaps.json()
         assert gbody["total_gaps"] == 1
         assert gbody["gaps"][0]["symbol"] == "600519.SH"
+        assert gbody["gaps"][0]["name"] == "贵州茅台"
         assert gbody["gaps"][0]["start_local"] == "11:00"
 
 

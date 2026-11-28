@@ -17,6 +17,7 @@ export const ROUTES: readonly RouteDefinition[] = [
   { id: "research", path: "/research", title: "大盘与历史研究" },
   { id: "intel", path: "/intel", title: "资讯与 AI 投研", aliases: ["/news", "/ai"] },
   { id: "backtest", path: "/backtest", title: "单标的回测" },
+  { id: "portfolio", path: "/portfolio", title: "多标的组合回测" },
   { id: "compare", path: "/compare", title: "策略与标的横评" },
   { id: "grid", path: "/grid", title: "参数网格寻优" },
   { id: "monitor", path: "/monitor", title: "实时监控看板", aliases: ["/live"] },

@@ -38,9 +38,9 @@ flowchart TB
         TYPES["types/api.ts<br/>前后端强类型契约"]
     end
 
-    subgraph PAGES["十大业务工作区 (web/src/pages/)"]
+    subgraph PAGES["十一大业务工作区 (web/src/pages/)"]
         P_MKT["行情与投研<br/>GlobalMarkets / MarketResearch / NewsAi"]
-        P_LAB["量化实验室<br/>BacktestWorkbench / StrategyCompare / GridOptimizer"]
+        P_LAB["量化实验室<br/>Backtest / PortfolioBacktest / StrategyCompare / GridOptimizer"]
         P_LIVE["实盘与信号<br/>LiveMonitor (SSE 实时流)"]
         P_SYS["数据与系统<br/>CacheQuota / OpsCenter / SystemConnect"]
     end
@@ -112,13 +112,15 @@ web/
     │   └── api.ts                    # 全站 REST/SSE 响应与领域联合类型 (TabId / Period / Backtest* 等)
     ├── lib/
     │   ├── router.ts                 # 零依赖 History API 路由器、ROUTES 单一路由表与 useTabQuerySync
+    │   ├── backtestPrefs.ts          # 量化实验室共用参数持久化 Store (localStorage + URL 参数覆写)
     │   ├── api.ts                    # 统一 HTTP 客户端、ApiError、AUTH_REQUIRED 拦截与格式化工具
     │   └── glossary.ts               # 新手友好 ? 知识浮层文案（指标 / 策略 / KPI / 宏观资产）
-    ├── pages/                        # 10 个独立业务工作区（均接入 URL 路由与查询参数同步）
+    ├── pages/                        # 11 个独立业务工作区（均接入 URL 路由与查询参数同步）
     │   ├── GlobalMarketsView.tsx     # /markets   全球 6 大资产板块 + 时间轴回溯 + 宏观/情绪 + 收藏
     │   ├── MarketResearchView.tsx    # /research  大盘与个股纯看盘复盘 + 多指标自由叠加
     │   ├── NewsAiView.tsx            # /intel     长桥资讯/热议 + AI 研判台账 + 沪深300 ETF 占比
     │   ├── BacktestWorkbench.tsx     # /backtest  单标的回测工作台（默认首页）
+    │   ├── PortfolioBacktestView.tsx # /portfolio 多标的共享资金池组合回测与周期再平衡
     │   ├── StrategyCompareView.tsx   # /compare   同股比策略 / 同策略比标的横评 + 页内预览
     │   ├── GridOptimizer.tsx         # /grid      1D/2D 参数网格寻优与热力图
     │   ├── LiveMonitorView.tsx       # /monitor   QuoteHub & 飞书 WS 启停、观察池管理、SSE 信号流

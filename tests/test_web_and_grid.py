@@ -1241,6 +1241,7 @@ def test_spa_deep_routes_fallback_and_api_404(tmp_path: Path) -> None:
         "/research?symbol=700.HK&period=day",
         "/intel?view=macro_csi300",
         "/backtest?symbol=NVDA.US&strategy=ema_cross&p.fast_period=7",
+        "/portfolio?strategy=macro_all_weather&allocs=510300.SH:50,159915.SZ:50",
         "/compare?mode=symbols&strategy=vwap_reversion",
         "/grid?symbol=700.HK&metric=sharpe_ratio",
         "/monitor?tab=events&market=HK",

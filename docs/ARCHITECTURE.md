@@ -89,8 +89,8 @@ cairn/
 │   ├── core/                   # models.py (Bar/Signal/OrderIntent), config.py, errors.py (领域异常)
 │   ├── broker/                 # auth.py (OAuth/Token, 双向时区转换, 模拟盘守卫)
 │   ├── data/                   # quota.py (SQLite WAL + 双限流 + symbol_catalog), catalog.py, storage.py (Parquet+DuckDB), syncer.py, tushare.py (零依赖 HTTP 客户端 + MacroDataStore)
-│   ├── strategy/               # base.py + builtins/{vwap_reversion, vpa_breakout, mfi_flow, ai_fusion, ema_cross, rsi_reversion, orb_breakout}.py
-│   ├── backtest/               # market_rules.py, engine.py, metrics.py, grid.py (参数网格寻优)
+│   ├── strategy/               # base.py + builtins/{macro_all_weather, etf_flow_regime, vwap_reversion, vpa_breakout, mfi_flow, ai_fusion, ema_cross, rsi_reversion, orb_breakout}.py
+│   ├── backtest/               # market_rules.py, engine.py (含 target_weight 分仓), portfolio.py (多标的共享资金池组合引擎), metrics.py, grid.py (参数网格寻优)
 │   ├── notify/                 # cards.py (Card 2.0 卡片/原生表格), dispatcher.py, lark_bot.py (lark-oapi + WS)
 │   ├── execution/              # risk.py (A股硬禁/美股合规), oms.py (幂等下单/TradePush)
 │   ├── live/                   # quote_hub.py (单 WS 预热/实盘落盘/A股延迟告警), daemon.py (后台 start/stop/restart)

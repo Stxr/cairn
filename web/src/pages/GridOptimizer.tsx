@@ -3,31 +3,31 @@ import { ArrowUpRight, Flame, Grid3X3, Loader2, Sparkles } from "lucide-react";
 import { GridHeatmapChart } from "../components/charts/GridHeatmapChart";
 import { DateRangePicker } from "../components/ui/DatePicker";
 import { HelpPopover } from "../components/ui/HelpPopover";
+import { NumberInput } from "../components/ui/NumberInput";
 import { Select, type SelectOption } from "../components/ui/Select";
 import { SymbolInput } from "../components/ui/SymbolInput";
 import { toast } from "../components/ui/Toast";
 import { api, formatSignedPct } from "../lib/api";
-import { getStrategyHelp } from "../lib/glossary";
 import {
-  getInitialTabParams,
-  readDateParam,
-  readEnumParam,
-  useTabQuerySync,
-} from "../lib/router";
+  BACKTEST_ADJUST_OPTIONS,
+  BACKTEST_PERIOD_OPTIONS,
+  type BacktestCommonPrefs,
+  buildBacktestDaysOptions,
+  extractBacktestPrefsFromQuery,
+  updateBacktestCommonPrefs,
+  useBacktestCommonPrefs,
+} from "../lib/backtestPrefs";
+import { getStrategyHelp } from "../lib/glossary";
+import { getInitialTabParams, readEnumParam, useTabQuerySync } from "../lib/router";
 import type {
-  AdjustMode,
   CacheItem,
   GridCell,
   GridSearchResponse,
   Period,
   StrategyMeta,
-  TradeSessionFilter,
   UniverseSymbolItem,
   WorkbenchPreset,
 } from "../types/api";
-
-const VALID_GRID_PERIODS: readonly Period[] = ["1m", "5m", "15m", "30m", "1h", "day"];
-const VALID_GRID_DAYS = ["all", "7", "15", "30", "90", "365", "1095", "2920", "custom"] as const;
 
 interface GridOptimizerProps {
   active?: boolean;
@@ -50,27 +50,21 @@ const OBJECTIVE_LABELS: Record<string, string> = {
   max_drawdown_pct: "最小最大回撤 (%)",
 };
 
-const GRID_PERIOD_OPTIONS: SelectOption<Period>[] = (["1m", "5m", "15m", "30m", "1h", "day"] as Period[]).map((p) => ({
-  value: p,
-  label: p,
-}));
+const GRID_DAYS_OPTIONS: SelectOption<string>[] = buildBacktestDaysOptions("全部本地缓存");
 
-const GRID_DAYS_OPTIONS: SelectOption<string>[] = [
-  { value: "all", label: "全部本地缓存" },
-  { value: "7", label: "近 7 天" },
-  { value: "15", label: "近 15 天" },
-  { value: "30", label: "近 30 天" },
-  { value: "90", label: "近 90 天" },
-  { value: "365", label: "近 1 年", hint: "365 天" },
-  { value: "1095", label: "近 3 年", hint: "1095 天" },
-  { value: "2920", label: "近 8 年", hint: "2920 天" },
-  { value: "custom", label: "自定义起止日期" },
-];
-
-const GRID_ADJUST_OPTIONS: SelectOption<AdjustMode>[] = [
-  { value: "forward", label: "动态前复权" },
-  { value: "none", label: "原始不复权" },
-];
+const GRID_COMMON_DEFAULTS: BacktestCommonPrefs = {
+  daysPreset: "365",
+  startDate: "",
+  endDate: "",
+  period: "1h",
+  adjust: "forward",
+  session: "intraday",
+  rebalanceDays: 60,
+  cashYield: 0.02,
+  capital: 100000,
+  slippageBps: 2,
+  autoSync: true,
+};
 
 const OBJECTIVE_OPTIONS: SelectOption<string>[] = Object.entries(OBJECTIVE_LABELS).map(([k, label]) => ({
   value: k,
@@ -154,18 +148,17 @@ export function GridOptimizer({
   );
   const getSymbolName = (sym: string): string => symbolNames?.[sym.trim().toUpperCase()] ?? "";
   const currentSymbolName = getSymbolName(symbol);
-  const [period, setPeriod] = useState<Period>(() =>
-    readEnumParam<Period>(initialQuery, "period", VALID_GRID_PERIODS, "1h")
-  );
-  const [adjust, setAdjust] = useState<AdjustMode>(() =>
-    readEnumParam<AdjustMode>(initialQuery, "adjust", ["forward", "none"], "forward")
-  );
-  const [session] = useState<TradeSessionFilter>("intraday");
-  const [daysPreset, setDaysPreset] = useState<string>(() =>
-    readEnumParam(initialQuery, "days", VALID_GRID_DAYS, "365")
-  );
-  const [startDate, setStartDate] = useState<string>(() => readDateParam(initialQuery, "start", ""));
-  const [endDate, setEndDate] = useState<string>(() => readDateParam(initialQuery, "end", ""));
+  const initialPrefPatchRef = useRef(false);
+  if (!initialPrefPatchRef.current) {
+    initialPrefPatchRef.current = true;
+    const patch = extractBacktestPrefsFromQuery(initialQuery);
+    if (Object.keys(patch).length > 0) {
+      updateBacktestCommonPrefs(patch);
+    }
+  }
+  const { prefs, setPref, updatePrefs } = useBacktestCommonPrefs(GRID_COMMON_DEFAULTS);
+  const { period, adjust, session, daysPreset, startDate, endDate, capital, slippageBps, autoSync } =
+    prefs;
   const gridStrategies = useMemo(
     () => strategies.filter((s) => s.supports_grid !== false),
     [strategies]
@@ -177,9 +170,6 @@ export function GridOptimizer({
   const [metric, setMetric] = useState<string>(() =>
     readEnumParam(initialQuery, "metric", Object.keys(OBJECTIVE_LABELS), "sharpe_ratio")
   );
-  const [capital, setCapital] = useState<number>(100000);
-  const [slippageBps, setSlippageBps] = useState<number>(2);
-  const [autoSync, setAutoSync] = useState<boolean>(true);
 
   const activeStrategy = useMemo(
     () => gridStrategies.find((s) => s.type === strategyType) ?? gridStrategies[0],
@@ -289,9 +279,12 @@ export function GridOptimizer({
       y: yParam !== defaultYParam ? (yParam || "none") : undefined,
     },
     (params) => {
+      const prefPatch = extractBacktestPrefsFromQuery(params);
+      if (Object.keys(prefPatch).length > 0) {
+        updatePrefs(prefPatch);
+      }
       const nextSym = params.get("symbol")?.trim().toUpperCase();
       if (nextSym) setSymbol(nextSym);
-      setPeriod(readEnumParam<Period>(params, "period", VALID_GRID_PERIODS, "1h"));
       const nextStrat = params.get("strategy")?.trim() || "vwap_reversion";
       const nextX = params.get("x")?.trim() || undefined;
       const rawY = params.get("y")?.trim();
@@ -301,11 +294,6 @@ export function GridOptimizer({
       }
       setStrategyType(nextStrat);
       setMetric(readEnumParam(params, "metric", Object.keys(OBJECTIVE_LABELS), "sharpe_ratio"));
-      const nextDays = readEnumParam(params, "days", VALID_GRID_DAYS, "365");
-      setDaysPreset(nextDays);
-      setStartDate(nextDays === "custom" ? readDateParam(params, "start", "") : "");
-      setEndDate(nextDays === "custom" ? readDateParam(params, "end", "") : "");
-      setAdjust(readEnumParam<AdjustMode>(params, "adjust", ["forward", "none"], "forward"));
     }
   );
 
@@ -351,15 +339,14 @@ export function GridOptimizer({
                 onChange={setSymbol}
                 onSelectItem={(item) => {
                   if (item.name) onResolveSymbolName?.(item.symbol, item.name);
-                  if (item.cached && item.cached_period) setPeriod(item.cached_period);
                 }}
                 onCatalogSynced={onDataChanged}
                 placeholder="如 工业富联 / AMD / 700.HK"
               />
               <Select
                 value={period}
-                options={GRID_PERIOD_OPTIONS}
-                onChange={setPeriod}
+                options={BACKTEST_PERIOD_OPTIONS}
+                onChange={(v) => setPref("period", v)}
                 buttonClassName="px-2.5 py-2 font-mono-num"
                 ariaLabel="K 线周期"
               />
@@ -385,7 +372,7 @@ export function GridOptimizer({
                 options={gridStrategies.map((s) => ({
                   value: s.type,
                   label: s.display_name,
-                  hint: s.category === "volume_price" ? "量价" : "经典",
+                  hint: s.category === "macro" ? "宏观" : s.category === "volume_price" ? "量价" : "经典",
                   help: getStrategyHelp(s.type, s.display_name, s.description),
                 }))}
                 onChange={setStrategyType}
@@ -411,7 +398,7 @@ export function GridOptimizer({
               <Select
                 value={daysPreset}
                 options={GRID_DAYS_OPTIONS}
-                onChange={setDaysPreset}
+                onChange={(v) => setPref("daysPreset", v)}
                 buttonClassName="px-2.5 py-1.5"
                 ariaLabel="时间窗口"
               />
@@ -420,8 +407,8 @@ export function GridOptimizer({
               <label className="block text-[11px] text-slate-400 mb-1">复权方式</label>
               <Select
                 value={adjust}
-                options={GRID_ADJUST_OPTIONS}
-                onChange={setAdjust}
+                options={BACKTEST_ADJUST_OPTIONS}
+                onChange={(v) => setPref("adjust", v)}
                 buttonClassName="px-2.5 py-1.5"
                 ariaLabel="复权方式"
               />
@@ -434,10 +421,7 @@ export function GridOptimizer({
               <DateRangePicker
                 startDate={startDate}
                 endDate={endDate}
-                onChange={(s, e) => {
-                  setStartDate(s);
-                  setEndDate(e);
-                }}
+                onChange={(s, e) => updatePrefs({ startDate: s, endDate: e })}
               />
             </div>
           )}
@@ -512,20 +496,26 @@ export function GridOptimizer({
           <div className="grid grid-cols-2 gap-2">
             <div>
               <label className="block text-[11px] text-slate-400 mb-1">初始资金</label>
-              <input
-                type="number"
+              <NumberInput
+                min={1000}
+                step={10000}
+                fallback={100000}
                 value={capital}
-                onChange={(e) => setCapital(Math.max(1000, Number(e.target.value) || 100000))}
+                onChange={(v) => setPref("capital", v)}
+                ariaLabel="初始资金"
                 className="w-full rounded-lg border border-slate-700/80 bg-slate-900/90 px-2.5 py-1.5 text-xs text-slate-100 font-mono-num"
               />
             </div>
             <div>
-              <label className="block text-[11px] text-slate-400 mb-1">双边滑点 (bps)</label>
-              <input
-                type="number"
+              <label className="block text-[11px] text-slate-400 mb-1">单边滑点 (bps)</label>
+              <NumberInput
+                min={0}
+                max={100}
                 step={0.5}
+                fallback={0}
                 value={slippageBps}
-                onChange={(e) => setSlippageBps(Math.max(0, Number(e.target.value) || 0))}
+                onChange={(v) => setPref("slippageBps", v)}
+                ariaLabel="单边滑点 (bps)"
                 className="w-full rounded-lg border border-slate-700/80 bg-slate-900/90 px-2.5 py-1.5 text-xs text-slate-100 font-mono-num"
               />
             </div>
@@ -536,7 +526,7 @@ export function GridOptimizer({
             <input
               type="checkbox"
               checked={autoSync}
-              onChange={(e) => setAutoSync(e.target.checked)}
+              onChange={(e) => setPref("autoSync", e.target.checked)}
               className="h-4 w-4 accent-cyan-400 rounded cursor-pointer"
             />
           </label>

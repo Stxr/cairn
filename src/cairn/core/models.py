@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from enum import StrEnum
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, Field
 
@@ -24,6 +25,24 @@ class Market(StrEnum):
         if suffix in ("SH", "SZ"):
             return cls.CN
         raise ValueError(f"Unsupported market suffix in symbol: {symbol}")
+
+
+MARKET_TIMEZONES: dict[Market, ZoneInfo] = {
+    Market.HK: ZoneInfo("Asia/Hong_Kong"),
+    Market.CN: ZoneInfo("Asia/Shanghai"),
+    Market.US: ZoneInfo("America/New_York"),
+}
+
+
+def normalize_volume(market: Market, raw_volume: int) -> int:
+    """Normalize Longbridge volume to shares.
+
+    Live-verified behavior: Longbridge returns CN A-share volume in lots (100 shares/lot),
+    while HK and US volumes are returned in shares.
+    """
+    if market == Market.CN:
+        return int(raw_volume) * 100
+    return int(raw_volume)
 
 
 class Period(StrEnum):
@@ -134,6 +153,7 @@ class Signal(BaseModel):
     strength: float = 1.0
     indicators: dict[str, float | str] = Field(default_factory=dict)
     suggested_qty: int | None = None
+    target_weight: float | None = Field(default=None, ge=0.0, le=1.0)
 
 
 class OrderIntent(BaseModel):
