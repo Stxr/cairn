@@ -83,17 +83,18 @@ cairn/
 │   ├── package.json
 │   └── src/                    # pages/ (回测工作台/参数寻优/缓存配额/实时监控) + components/charts/
 ├── scripts/
-│   └── sync_symbol_catalog.py  # 独立可复现脚本：拉取港/美/A 全市场证券名称目录到本地 SQLite（零配额）
+│   ├── sync_symbol_catalog.py  # 独立可复现脚本：拉取港/美/A 全市场证券名称目录到本地 SQLite（零配额）
+│   └── sync_tushare_archive.py # 独立可断点续传脚本：限频拉取 Tushare 沪深300 ETF 占比、8 年三地日线、宏观资金面、估值因子与 A 股 1m 归档
 ├── src/cairn/
 │   ├── core/                   # models.py (Bar/Signal/OrderIntent), config.py, errors.py (领域异常)
 │   ├── broker/                 # auth.py (OAuth/Token, 双向时区转换, 模拟盘守卫)
-│   ├── data/                   # quota.py (SQLite WAL + 双限流 + symbol_catalog), catalog.py (三地目录同步/在线兜底), storage.py (Parquet+DuckDB), syncer.py
+│   ├── data/                   # quota.py (SQLite WAL + 双限流 + symbol_catalog), catalog.py, storage.py (Parquet+DuckDB), syncer.py, tushare.py (零依赖 HTTP 客户端 + MacroDataStore)
 │   ├── strategy/               # base.py + builtins/{vwap_reversion, vpa_breakout, mfi_flow, ai_fusion, ema_cross, rsi_reversion, orb_breakout}.py
 │   ├── backtest/               # market_rules.py, engine.py, metrics.py, grid.py (参数网格寻优)
 │   ├── notify/                 # cards.py (Card 2.0 卡片/原生表格), dispatcher.py, lark_bot.py (lark-oapi + WS)
 │   ├── execution/              # risk.py (A股硬禁/美股合规), oms.py (幂等下单/TradePush)
 │   ├── live/                   # quote_hub.py (单 WS 预热/实盘落盘/A股延迟告警), daemon.py (后台 start/stop/restart)
-│   ├── service/                # auth_service.py, runtime_manager.py, news_service.py (长桥资讯/社区/市场温度), ai_service.py (LLMProvider 抽象 + GeminiProvider + AiService)
+│   ├── service/                # auth_service.py, runtime_manager.py, backup_service.py (rclone+launchd 云端增量备份), news_service.py (长桥资讯/社区/市场温度), ai_service.py (LLMProvider 抽象 + GeminiProvider + AiService)
 │   ├── web/                    # app.py, schemas.py (FastAPI REST+SSE 与 web/dist 托管)
 │   └── cli/                    # main.py (cairn 命令入口，含 init/upgrade/daemon/web，与 Web 共享 service/)
 └── tests/                      # 全链路离线单元测试（零外部网络依赖）
@@ -140,6 +141,7 @@ flowchart TB
 | **实时监控与飞书 WS** | `RuntimeManager` | `cairn monitor` / `cairn bot` / `cairn daemon` | 实时监控看板**一键启停监控与飞书 WS**、查看实时事件流 | `/pause` `/resume` `/status` |
 | **通知通道联调** | `RuntimeManager.send_test_signal()` | `cairn notify-test` | 页面一键「测试通知」并实时展示终端 / macOS / 飞书回执 | 收到测试卡片 |
 | **AI 模型与推理档位配置** | `AuthService` + `AiService` (`LLMProvider`) | `cairn ai status` / `cairn ai config --model ... --thinking ...` | 「连接与体检」与「资讯与 AI」页可视化配置并热生效 | `/ai` Card 2.0 按钮一键切换并热生效 |
+| **Google Drive 云端增量备份** | `BackupService` (`rclone` + `launchd` · 0 AI) | `cairn backup status/run/schedule` | 「缓存配额」页一键增量备份、查 30T 容量与配置 1~24h 定时 | `/backup` Card 2.0 按钮触发备份与开关定时 |
 
 ### 4.2 四项关键工程设计
 
@@ -165,7 +167,7 @@ flowchart TB
 | :--- | :--- | :--- | :--- |
 | **配置与凭证** | `~/.cairn/.env`、`~/.cairn/config/{universe,strategies}.yaml` | Pydantic Settings + YAML | 任意目录调用 `cairn` / `cairn web` 均读取同一份配置与密钥（`cairn init` 自动初始化模板）。 |
 | **K 线列式缓存** | `~/.cairn/data/cache/bars/{market}/{period}/{session}/{symbol}/{year}.parquet` | Polars 写（原子 `.tmp` 替换）+ DuckDB 读（内存实例） | Zstd 压缩比高（20,000 根 1m Bar 仅约 `0.44 MB`）；`monitor` 写入与 `backtest` / `web` 查询互不锁库。 |
-| **元数据与审计库** | `~/.cairn/data/cairn_state.sqlite`、`~/.cairn/data/daemon.json`、`~/.cairn/data/.monitor.lock` | SQLite WAL 模式 + 原子 JSON | 维护 `monthly_symbol_quota`、`sync_coverage`（水位线与账户历史下限）、`security_static`、`symbol_catalog`（26,000+ 三地证券名称检索目录）、`corp_actions`、`signals_log`、`orders_log`、守护进程状态与单 WS 锁。 |
+| **元数据与审计库** | `~/.cairn/data/cairn_state.sqlite`、`~/.cairn/data/daemon.json`、`~/.cairn/data/.monitor.lock` | SQLite WAL 模式 + 原子 JSON | 维护 `monthly_symbol_quota`、`sync_coverage`（水位线与账户历史下限）、`security_static`、`symbol_catalog`（26,000+ 三地证券名称检索目录）、`corp_actions`、`signals_log`、`orders_log`、`ai_analyses`（AI 研判快照与前向准度验证）、守护进程状态与单 WS 锁。 |
 | **守护进程日志** | `~/.cairn/logs/cairn-daemon.log` | 标准库自动 20 MB 轮转 | 记录后台 `monitor` / `bot` 实时输出，支持 `cairn daemon logs -f`。 |
 
 ### 5.2 不可变缓存 + 动态前复权

@@ -1,12 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
-  AlertTriangle,
   ArrowDownRight,
   ArrowUpRight,
   BarChart3,
   Check,
-  CloudDownload,
   ExternalLink,
   Layers,
   Loader2,
@@ -20,9 +18,11 @@ import {
 import { EquityDrawdownChart } from "../components/charts/EquityDrawdownChart";
 import { KlineChart } from "../components/charts/KlineChart";
 import { PnlDistributionChart } from "../components/charts/PnlDistributionChart";
+import { Alert } from "../components/ui/Alert";
 import { KpiCard } from "../components/ui/KpiCard";
 import { Select, type SelectOption } from "../components/ui/Select";
 import { SymbolInput, SymbolMultiInput } from "../components/ui/SymbolInput";
+import { toast } from "../components/ui/Toast";
 import {
   api,
   cleanLongbridgeText,
@@ -45,7 +45,6 @@ import type {
   NewsContentItem,
   Period,
   StrategyMeta,
-  SyncInfo,
   TradeSessionFilter,
   UniverseSymbolItem,
   WorkbenchPreset,
@@ -191,8 +190,6 @@ export function BacktestWorkbench({
   const [loading, setLoading] = useState(false);
   const [batchLoading, setBatchLoading] = useState(false);
   const [strategyCompareLoading, setStrategyCompareLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [syncNotice, setSyncNotice] = useState<SyncInfo | null>(null);
   const [result, setResult] = useState<BacktestRunResponse | null>(null);
   const [batchResult, setBatchResult] = useState<BacktestBatchResponse | null>(null);
   const [strategyCompareResult, setStrategyCompareResult] =
@@ -311,8 +308,6 @@ export function BacktestWorkbench({
     if (!sym) return;
     const seq = ++runSeqRef.current;
     setLoading(true);
-    setError(null);
-    setSyncNotice(null);
     try {
       const daysVal =
         daysPreset === "all" || daysPreset === "custom" ? null : Number(daysPreset);
@@ -335,7 +330,12 @@ export function BacktestWorkbench({
       if (runSeqRef.current !== seq) return;
       setResult(data);
       if (data.sync_info?.synced) {
-        setSyncNotice(data.sync_info);
+        toast.success(`已自动同步 ${data.sync_info.fetched_bars.toLocaleString()} 根 K 线`, {
+          description: `${data.sync_info.api_calls} 次 API · ${
+            data.sync_info.new_quota_consumed ? "新占 1 个月度标的配额" : "复用本月配额"
+          }，已写入本地缓存`,
+          duration: 5000,
+        });
         onDataChanged?.();
       }
       if (override?.focusTime) {
@@ -346,7 +346,7 @@ export function BacktestWorkbench({
       if (tableTab === "batch" || tableTab === "strategy_compare") setTableTab("roundtrips");
     } catch (err) {
       if (runSeqRef.current !== seq) return;
-      setError(err instanceof Error ? err.message : String(err));
+      toast.error(err instanceof Error ? err.message : String(err));
     } finally {
       if (runSeqRef.current === seq) {
         setLoading(false);
@@ -428,11 +428,10 @@ export function BacktestWorkbench({
         ? selectedCompareStrategies
         : strategies.filter((s) => s.supports_grid !== false).map((s) => s.type);
     if (picked.length === 0) {
-      setError("请至少选择一个策略进行横向对比。");
+      toast.warning("请至少选择一个策略进行横向对比");
       return;
     }
     setStrategyCompareLoading(true);
-    setError(null);
     setTableTab("strategy_compare");
     scrollToComparison();
     try {
@@ -457,12 +456,14 @@ export function BacktestWorkbench({
       });
       setStrategyCompareResult(res);
       if (res.sync_info?.synced) {
-        setSyncNotice(res.sync_info);
+        toast.success(`已自动同步 ${res.sync_info.fetched_bars.toLocaleString()} 根 K 线`, {
+          description: `${res.sync_info.api_calls} 次 API · 已写入本地缓存`,
+        });
         onDataChanged?.();
       }
       setTableTab("strategy_compare");
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      toast.error(err instanceof Error ? err.message : String(err));
     } finally {
       setStrategyCompareLoading(false);
     }
@@ -482,14 +483,13 @@ export function BacktestWorkbench({
     const explicit = overrideSymbols ?? compareSymbols;
     const targets = explicit.length > 0 ? explicit : getDefaultCompareSymbols();
     if (targets.length === 0) {
-      setError("请至少选择一个标的进行横向对比。");
+      toast.warning("请至少选择一个标的进行横向对比");
       return;
     }
     if (compareSymbols.length === 0) {
       setCompareSymbols(targets);
     }
     setBatchLoading(true);
-    setError(null);
     setTableTab("batch");
     scrollToComparison();
     try {
@@ -512,11 +512,14 @@ export function BacktestWorkbench({
       });
       setBatchResult(res);
       if (res.synced_symbols && res.synced_symbols.length > 0) {
+        toast.info(`已自动同步 ${res.synced_symbols.length} 只缺失标的缓存`, {
+          description: res.synced_symbols.join(" · "),
+        });
         onDataChanged?.();
       }
       setTableTab("batch");
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      toast.error(err instanceof Error ? err.message : String(err));
     } finally {
       setBatchLoading(false);
     }
@@ -896,19 +899,6 @@ export function BacktestWorkbench({
 
       {/* Main Research Workspace */}
       <div className="xl:col-span-9 space-y-5 min-w-0">
-        {syncNotice && (
-          <div className="flex items-start gap-2.5 rounded-xl border border-emerald-500/35 bg-emerald-500/10 px-4 py-3 text-xs text-emerald-200">
-            <CloudDownload className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
-            <span>
-              本地原无缓存，已自动通过 Longbridge HTTP 同步{" "}
-              <strong className="font-mono-num">{syncNotice.fetched_bars.toLocaleString()}</strong> 根 K 线（
-              <strong className="font-mono-num">{syncNotice.api_calls}</strong> 次 API，
-              {syncNotice.new_quota_consumed ? "新占 1 个月度标的配额" : "复用本月配额"}
-              ）并写入本地 Parquet 缓存，后续回测零请求。
-            </span>
-          </div>
-        )}
-
         {result?.ai_stats && (
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-indigo-500/35 bg-indigo-500/10 px-4 py-2.5 text-xs text-indigo-200">
             <div className="inline-flex items-center gap-2">
@@ -926,13 +916,6 @@ export function BacktestWorkbench({
               <span className="text-rose-300">SELL {result.ai_stats.sell_votes}</span>
               <span className="text-slate-400">HOLD {result.ai_stats.hold_votes}</span>
             </div>
-          </div>
-        )}
-
-        {error && (
-          <div className="flex items-start gap-2.5 rounded-xl border border-rose-500/35 bg-rose-500/10 px-4 py-3 text-xs text-rose-200">
-            <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
-            <span>{error}</span>
           </div>
         )}
 
@@ -1273,7 +1256,11 @@ export function BacktestWorkbench({
                     正在拉取 {result.summary.symbol} 长桥实时资讯...
                   </div>
                 ) : newsError ? (
-                  <div className="p-4 text-xs text-rose-300">{newsError}</div>
+                  <div className="p-4">
+                    <Alert tone="error" compact>
+                      {newsError}
+                    </Alert>
+                  </div>
                 ) : symbolNews.length === 0 ? (
                   <div className="py-10 text-center text-xs text-slate-500">
                     暂无 {result.summary.symbol} 相关长桥资讯
@@ -1598,12 +1585,12 @@ export function BacktestWorkbench({
                 )}
 
                 {strategyCompareResult && strategyCompareResult.skipped.length > 0 && (
-                  <div className="rounded-lg border border-amber-500/25 bg-amber-500/8 px-3 py-2 text-[11px] text-amber-200/90">
+                  <Alert tone="warning" compact>
                     已跳过策略：
                     {strategyCompareResult.skipped
                       .map((s) => `${s.strategy_type}（${s.reason}）`)
                       .join("；")}
-                  </div>
+                  </Alert>
                 )}
               </div>
             )}
@@ -1854,9 +1841,9 @@ export function BacktestWorkbench({
                 )}
 
                 {batchResult && batchResult.missing_symbols.length > 0 && (
-                  <div className="rounded-lg border border-amber-500/25 bg-amber-500/8 px-3 py-2 text-[11px] text-amber-200/90">
+                  <Alert tone="warning" compact>
                     以下标的暂无可用 K 线或跳过：{batchResult.missing_symbols.join("、")}
-                  </div>
+                  </Alert>
                 )}
               </div>
             )}

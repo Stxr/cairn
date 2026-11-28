@@ -7,9 +7,11 @@ import os
 import shutil
 import signal
 import subprocess
+import sys
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import FrameType
 from typing import Optional
 
 import typer
@@ -53,6 +55,7 @@ from cairn.live.daemon import (
 )
 from cairn.service.ai_service import AiService
 from cairn.service.auth_service import AuthService
+from cairn.service.backup_service import BackupService
 from cairn.service.runtime_manager import RuntimeManager
 from cairn.service.watchlist_service import WatchlistService
 from cairn.strategy import STRATEGY_REGISTRY, create_strategy
@@ -76,6 +79,9 @@ app.add_typer(catalog_app, name="catalog")
 
 watchlist_app = typer.Typer(help="管理三地观察池 (universe.yaml)，与 Web 和飞书三端共享", no_args_is_help=True)
 app.add_typer(watchlist_app, name="watchlist")
+
+backup_app = typer.Typer(help="Google Drive 云端增量备份与定时同步（rclone + launchd · 0 AI）", no_args_is_help=True)
+app.add_typer(backup_app, name="backup")
 
 console = Console()
 
@@ -128,6 +134,51 @@ def init_cmd(
         f"下一步：运行 `cairn catalog sync` 同步港/美/A 三地证券名称目录（零配额），"
         f"编辑 [cyan]{root / '.env'}[/cyan] 并运行 `cairn doctor` 验证连通。"
     )
+
+
+def _resolve_installed_cairn_python() -> str:
+    """Return the Python interpreter backing the global `cairn` executable after upgrade."""
+    cairn_bin = shutil.which("cairn")
+    if cairn_bin:
+        try:
+            lines = Path(cairn_bin).read_text(encoding="utf-8", errors="ignore").splitlines()
+            if lines and lines[0].startswith("#!"):
+                shebang = lines[0][2:].strip()
+                if shebang and not shebang.startswith("/usr/bin/env "):
+                    interp = shebang.split()[0]
+                    if Path(interp).is_file():
+                        return interp
+        except Exception:
+            pass
+    return sys.executable
+
+
+def _rewrite_daemon_argv_python(argv: list[str], python_exe: str) -> list[str]:
+    """Ensure restarted daemon uses the refreshed global interpreter instead of an old worktree .venv."""
+    if argv and "-m" in argv and "cairn.cli.main" in argv:
+        return [python_exe, *argv[1:]]
+    return list(argv)
+
+
+def _sync_home_scripts_link(repo: Path, cairn_home: Path) -> Path | None:
+    """Keep `~/.cairn/scripts` symlinked to the active repo's `scripts/` directory."""
+    src_scripts = (repo / "scripts").resolve()
+    if not src_scripts.is_dir():
+        return None
+    link_path = cairn_home / "scripts"
+    try:
+        if link_path.is_symlink():
+            if link_path.resolve() == src_scripts:
+                return link_path
+            link_path.unlink()
+        elif link_path.exists():
+            # Respect a user-managed physical directory
+            return None
+        link_path.parent.mkdir(parents=True, exist_ok=True)
+        link_path.symlink_to(src_scripts)
+        return link_path
+    except OSError:
+        return None
 
 
 @app.command("upgrade")
@@ -197,11 +248,18 @@ def upgrade_cmd(
         raise typer.Exit(code=res.returncode)
 
     console.print(f"[bold green]✓ 全局 cairn 已强制刷新[/bold green]（源码: [dim]{repo}[/dim]）")
+    scripts_link = _sync_home_scripts_link(repo, load_settings().cairn_home)
+    if scripts_link is not None:
+        console.print(f"[dim]运维脚本入口已链接: {scripts_link} -> {repo / 'scripts'}[/dim]")
 
     if prev_state is not None and restart_daemon:
         try:
-            new_state = mgr.start(
+            restart_argv = _rewrite_daemon_argv_python(
                 prev_state.argv,
+                _resolve_installed_cairn_python(),
+            )
+            new_state = mgr.start(
+                restart_argv,
                 target=prev_state.target,
                 mode=prev_state.mode,
                 web_url=prev_state.web_url,
@@ -642,10 +700,24 @@ def web_cmd(
     if open_browser:
         threading.Timer(0.8, lambda: webbrowser.open(url)).start()
 
+    class _GracefulUvicornServer(uvicorn.Server):
+        def handle_exit(self, sig: int, frame: FrameType | None) -> None:
+            signal_shutdown = getattr(web_app.state, "signal_shutdown", None)
+            if callable(signal_shutdown):
+                signal_shutdown()
+            super().handle_exit(sig, frame)
+
     my_pid = os.getpid()
     write_web_runtime(settings.cairn_data_dir, pid=my_pid, host=host, port=port)
     try:
-        uvicorn.run(web_app, host=host, port=port, log_level="warning")
+        uv_config = uvicorn.Config(
+            web_app,
+            host=host,
+            port=port,
+            log_level="warning",
+            timeout_graceful_shutdown=3,
+        )
+        _GracefulUvicornServer(uv_config).run()
     finally:
         remove_web_runtime(settings.cairn_data_dir, pid=my_pid)
 
@@ -1074,51 +1146,276 @@ def watchlist_list_cmd(
     console.print(f"[dim]配置文件: {data['universe_path']}[/dim]")
 
 
+def _flatten_symbol_args(raw_args: list[str]) -> list[str]:
+    """Split space/comma-separated CLI symbol arguments into clean uppercase tickers."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in raw_args:
+        for part in raw.replace("，", ",").split(","):
+            sym = part.strip().upper()
+            if sym and sym not in seen:
+                seen.add(sym)
+                out.append(sym)
+    return out
+
+
 @watchlist_app.command("add")
 def watchlist_add_cmd(
-    symbol: str = typer.Argument(..., help="标的代码，如 700.HK / NVDA.US / 600519.SH"),
-    name: str = typer.Option("", "--name", "-n", help="可选名称（留空自动从本地目录补全）"),
+    symbols: list[str] = typer.Argument(..., help="一个或多个标的代码（空格或逗号分隔），如 700.HK NVDA.US 600519.SH"),
+    name: str = typer.Option("", "--name", "-n", help="仅单标的添加时生效的可选名称（留空自动从本地目录补全）"),
     session: Optional[TradeSessionFilter] = typer.Option(None, "--session", "-s", help="交易时段: intraday | all"),
     universe_file: Optional[Path] = typer.Option(None, "--universe-file", help="可选覆盖观察池文件"),
 ) -> None:
-    """向三地观察池添加标的（原子写入 universe.yaml，与 Web 和飞书三端同步）。"""
+    """向三地观察池添加单个或多个标的（原子写入 universe.yaml，与 Web 和飞书三端同步）。"""
     settings, state_db, _, _, _ = _load_runtime(universe_file=universe_file)
     eff_uni = universe_file.expanduser().resolve() if universe_file is not None else settings.universe_file
     svc = WatchlistService(universe_path=eff_uni, state_db=state_db)
+    parsed = _flatten_symbol_args(symbols)
+    if not parsed:
+        console.print("[bold red]✗ 请至少提供一个标的代码[/bold red]")
+        raise typer.Exit(code=1)
+
+    if len(parsed) == 1:
+        try:
+            res = svc.add_symbol(parsed[0], name=name, session=session)
+        except ValueError as exc:
+            console.print(f"[bold red]✗ {exc}[/bold red]")
+            raise typer.Exit(code=1) from exc
+        label = f"{res['symbol']} {res['name']}".strip()
+        if res["added"]:
+            console.print(f"[bold green]✓ 已添加到 {res['market']} 观察池：{label}[/bold green]（共 {res['total_count']} 只）")
+        else:
+            console.print(f"[yellow]ℹ {label} 已在 {res['market']} 观察池中[/yellow]（共 {res['total_count']} 只）")
+        return
+
     try:
-        res = svc.add_symbol(symbol, name=name, session=session)
+        res = svc.add_symbols(parsed, session=session)
     except ValueError as exc:
         console.print(f"[bold red]✗ {exc}[/bold red]")
         raise typer.Exit(code=1) from exc
-    label = f"{res['symbol']} {res['name']}".strip()
-    if res["added"]:
-        console.print(f"[bold green]✓ 已添加到 {res['market']} 观察池：{label}[/bold green]（共 {res['total_count']} 只）")
-    else:
-        console.print(f"[yellow]ℹ {label} 已在 {res['market']} 观察池中[/yellow]（共 {res['total_count']} 只）")
+
+    if res["added_count"] > 0:
+        added_labels = "、".join(f"{x['symbol']}({x['market']})" for x in res["added"])
+        console.print(
+            f"[bold green]✓ 已批量添加 {res['added_count']} 只标的[/bold green]：{added_labels}（共 {res['total_count']} 只）"
+        )
+    if res["already_exists_count"] > 0:
+        dup_labels = "、".join(x["symbol"] for x in res["already_exists"])
+        console.print(f"[yellow]ℹ 已跳过 {res['already_exists_count']} 只已存在标的[/yellow]：{dup_labels}")
+    if res["invalid_count"] > 0:
+        for inv in res["invalid"]:
+            console.print(f"[bold red]✗ {inv['symbol']}：{inv['reason']}[/bold red]")
+        if res["added_count"] == 0 and res["already_exists_count"] == 0:
+            raise typer.Exit(code=1)
 
 
 @watchlist_app.command("remove")
 @watchlist_app.command("rm", hidden=True)
 def watchlist_remove_cmd(
-    symbol: str = typer.Argument(..., help="待移除的标的代码，如 700.HK / NVDA.US"),
+    symbols: Optional[list[str]] = typer.Argument(None, help="一个或多个待移除的标的代码（空格或逗号分隔）"),
+    market: Optional[str] = typer.Option(None, "--market", "-m", help="搭配 --all 清空指定市场: HK | US | CN"),
+    all_items: bool = typer.Option(False, "--all", help="清空指定市场（或全部三地）观察池"),
+    yes: bool = typer.Option(False, "--yes", "-y", help="跳过清空确认提示"),
     universe_file: Optional[Path] = typer.Option(None, "--universe-file", help="可选覆盖观察池文件"),
 ) -> None:
-    """从三地观察池移除标的（原子写入 universe.yaml，与 Web 和飞书三端同步）。"""
+    """从三地观察池移除单个/多个标的，或清空指定市场（原子写入 universe.yaml，与 Web 和飞书三端同步）。"""
     settings, state_db, _, _, _ = _load_runtime(universe_file=universe_file)
     eff_uni = universe_file.expanduser().resolve() if universe_file is not None else settings.universe_file
     svc = WatchlistService(universe_path=eff_uni, state_db=state_db)
+
+    if all_items:
+        mkt_enum = None
+        if market and market.strip():
+            try:
+                from cairn.core.models import Market as _Market
+
+                mkt_enum = _Market(market.strip().upper())
+            except ValueError as exc:
+                console.print(f"[bold red]✗ 无效市场 '{market}'（仅支持 HK / US / CN）[/bold red]")
+                raise typer.Exit(code=1) from exc
+        scope = mkt_enum.value if mkt_enum is not None else "全部三地"
+        if not yes and not typer.confirm(f"确认清空 {scope} 观察池？", default=False):
+            console.print("[dim]已取消操作[/dim]")
+            return
+        res = svc.clear_market(mkt_enum)
+        if res["removed_count"] > 0:
+            console.print(
+                f"[bold green]✓ 已清空 {scope} 观察池，共移除 {res['removed_count']} 只标的[/bold green]（剩余 {res['total_count']} 只）"
+            )
+        else:
+            console.print(f"[yellow]ℹ {scope} 观察池当前为空[/yellow]")
+        return
+
+    parsed = _flatten_symbol_args(symbols or [])
+    if not parsed:
+        console.print("[bold red]✗ 请提供待移除的标的代码，或使用 --all [--market HK|US|CN] 清空观察池[/bold red]")
+        raise typer.Exit(code=1)
+
+    if len(parsed) == 1:
+        try:
+            res = svc.remove_symbol(parsed[0])
+        except ValueError as exc:
+            console.print(f"[bold red]✗ {exc}[/bold red]")
+            raise typer.Exit(code=1) from exc
+        if res["removed"]:
+            console.print(
+                f"[bold green]✓ 已从 {res['market']} 观察池移除：{res['symbol']}[/bold green]（剩余 {res['total_count']} 只）"
+            )
+        else:
+            console.print(f"[yellow]⚠ 观察池中未找到 {res['symbol']}[/yellow]")
+            raise typer.Exit(code=1)
+        return
+
     try:
-        res = svc.remove_symbol(symbol)
+        res = svc.remove_symbols(parsed)
     except ValueError as exc:
         console.print(f"[bold red]✗ {exc}[/bold red]")
         raise typer.Exit(code=1) from exc
-    if res["removed"]:
+
+    if res["removed_count"] > 0:
+        rm_labels = "、".join(x["symbol"] for x in res["removed"])
         console.print(
-            f"[bold green]✓ 已从 {res['market']} 观察池移除：{res['symbol']}[/bold green]（剩余 {res['total_count']} 只）"
+            f"[bold green]✓ 已批量移除 {res['removed_count']} 只标的[/bold green]：{rm_labels}（剩余 {res['total_count']} 只）"
+        )
+    if res["not_found_count"] > 0:
+        console.print(f"[yellow]⚠ 未找到 {res['not_found_count']} 只标的[/yellow]：{'、'.join(res['not_found'])}")
+    if res["removed_count"] == 0:
+        raise typer.Exit(code=1)
+
+
+def _fmt_backup_bytes(num_bytes: int | float | None) -> str:
+    if num_bytes is None:
+        return "—"
+    val = float(num_bytes)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if abs(val) < 1024.0 or unit == "TB":
+            return f"{val:.2f} {unit}" if unit != "B" else f"{int(val)} B"
+        val /= 1024.0
+    return f"{val:.2f} TB"
+
+
+@backup_app.command("status")
+def backup_status_cmd(
+    remote: Optional[str] = typer.Option(None, "--remote", help="覆盖 rclone 目标路径（默认 gdrive:cairn-backup）"),
+    remote_info: bool = typer.Option(False, "--remote-info", "-r", help="同时向 Google Drive 查询云端配额与已备份体积"),
+) -> None:
+    """查看 Google Drive 云端增量备份与定时任务状态。"""
+    settings = load_settings()
+    settings.ensure_dirs()
+    svc = BackupService(settings, remote=remote)
+    st = svc.get_status(include_remote=remote_info)
+    sched = st["schedule"]
+
+    tbl = Table(title="Cairn Google Drive 云端增量备份状态")
+    tbl.add_column("项目", style="bold cyan")
+    tbl.add_column("状态 / 值")
+    tbl.add_row("rclone 工具", st["rclone_bin"] or "[red]未安装[/red]")
+    tbl.add_row(
+        "目标云端路径",
+        f"{st['remote']} ({'[green]已就绪[/green]' if st['remote_configured'] else '[red]未配置[/red]'})",
+    )
+    tbl.add_row("当前状态", "[bold cyan]同步中...[/bold cyan]" if st["running"] else str(st["last_status"]))
+    tbl.add_row("本地数据库体积", f"{st['local_data_mb']:.2f} MB")
+    tbl.add_row("上次同步完成", str(st["last_finished_at"] or st["last_run_at"] or "尚未同步"))
+    if st["last_duration_seconds"] is not None:
+        tbl.add_row("上次耗时 / 来源", f"{st['last_duration_seconds']}s · {st['last_source'] or '-'}")
+    if st["last_error"]:
+        tbl.add_row("最近错误", f"[red]{st['last_error']}[/red]")
+    if st["quota_total_bytes"] is not None:
+        tbl.add_row(
+            "Drive 剩余 / 总空间",
+            f"{_fmt_backup_bytes(st['quota_free_bytes'])} / {_fmt_backup_bytes(st['quota_total_bytes'])}",
+        )
+    if st["backup_bytes"] is not None:
+        fc = st["backup_file_count"]
+        tbl.add_row(
+            "云端已备份体积",
+            f"{_fmt_backup_bytes(st['backup_bytes'])}" + (f" ({int(fc):,} 文件)" if fc is not None else ""),
+        )
+    sched_str = (
+        f"[green]已开启[/green] · 每 {sched['interval_hours']} 小时自动增量同步（macOS launchd 纯脚本 · 0 AI）"
+        if sched["enabled"]
+        else f"[yellow]未开启[/yellow]（默认 {sched['interval_hours']} 小时 · 运行 `cairn backup schedule --enable --hours 6` 开启）"
+    )
+    tbl.add_row("定时增量同步", sched_str)
+    tbl.add_row("备份日志", st["log_file"])
+    console.print(tbl)
+
+
+@backup_app.command("run")
+def backup_run_cmd(
+    remote: Optional[str] = typer.Option(None, "--remote", help="覆盖 rclone 目标路径（默认 gdrive:cairn-backup）"),
+    data_only: bool = typer.Option(False, "--data-only", help="仅备份 ~/.cairn/data（跳过 config 和 reports）"),
+    mirror: bool = typer.Option(False, "--mirror", help="使用 rclone sync 镜像删除远端多余文件（默认安全 copy）"),
+    dry_run: bool = typer.Option(False, "--dry-run", help="仅预演变更，不上传文件"),
+    source: str = typer.Option("cli", "--source", hidden=True, help="触发来源标识 (cli|launchd|web|feishu)"),
+) -> None:
+    """执行一次 SQLite WAL 热快照 + Parquet 增量备份到 Google Drive（纯本地脚本 · 0 AI）。"""
+    settings = load_settings()
+    settings.ensure_dirs()
+    svc = BackupService(settings, remote=remote)
+    mode_tag = "DRY-RUN" if dry_run else ("mirror/sync" if mirror else "incremental copy")
+    console.print(f"[cyan]开始备份至 {svc.remote}[/cyan]（模式={mode_tag} · SQLite WAL 热快照 + Parquet 增量）...")
+    try:
+        res = svc.run_backup(
+            source=source,
+            remote=remote,
+            data_only=data_only,
+            mirror=mirror,
+            dry_run=dry_run,
+        )
+    except (RuntimeError, ValueError) as exc:
+        console.print(f"[bold red]✗ 备份失败：{exc}[/bold red]")
+        raise typer.Exit(code=1) from exc
+
+    stage_names = ", ".join(s["name"] for s in res["stages"])
+    console.print(
+        f"[bold green]✓ 云端增量备份完成[/bold green] · 耗时 [bold]{res['duration_seconds']}s[/bold] · "
+        f"SQLite 快照 {_fmt_backup_bytes(res['sqlite_snapshot_bytes'])} · 本地数据 {res['local_data_mb']:.2f} MB\n"
+        f"[dim]已完成阶段：{stage_names} · 目标：{res['remote']}[/dim]"
+    )
+
+
+@backup_app.command("schedule")
+def backup_schedule_cmd(
+    enable: Optional[bool] = typer.Option(None, "--enable/--disable", help="开启或关闭 macOS launchd 定时增量备份"),
+    hours: int = typer.Option(6, "--hours", "-H", help="自动同步间隔（小时，支持 1 / 2 / 4 / 6 / 12 / 24）"),
+    remote: Optional[str] = typer.Option(None, "--remote", help="覆盖目标路径（默认 gdrive:cairn-backup）"),
+    data_only: bool = typer.Option(False, "--data-only", help="定时任务仅同步 ~/.cairn/data"),
+) -> None:
+    """配置或查看 macOS launchd 定时增量同步（纯脚本守护 · 0 AI、0 Token 消耗）。"""
+    settings = load_settings()
+    settings.ensure_dirs()
+    svc = BackupService(settings, remote=remote)
+
+    if enable is None:
+        sched = svc.get_schedule_status()
+        state = "[green]已开启[/green]" if sched["enabled"] else "[yellow]未开启[/yellow]"
+        console.print(
+            f"定时同步状态: {state} · 间隔: [bold]{sched['interval_hours']} 小时[/bold] · "
+            f"目标: [cyan]{sched['remote']}[/cyan]\n"
+            f"Plist: [dim]{sched['plist_path']}[/dim]"
+        )
+        return
+
+    try:
+        sched = svc.configure_schedule(
+            enabled=enable,
+            interval_hours=hours,
+            remote=remote,
+            data_only=data_only,
+        )
+    except (RuntimeError, ValueError) as exc:
+        console.print(f"[bold red]✗ 配置定时任务失败：{exc}[/bold red]")
+        raise typer.Exit(code=1) from exc
+
+    if sched["enabled"]:
+        console.print(
+            f"[bold green]✓ 已开启 macOS launchd 定时增量同步[/bold green]：每 [bold]{sched['interval_hours']} 小时[/bold] 自动备份至 [cyan]{sched['remote']}[/cyan]\n"
+            f"[dim]Plist: {sched['plist_path']} · 日志: {sched['log_path']}[/dim]"
         )
     else:
-        console.print(f"[yellow]⚠ 观察池中未找到 {res['symbol']}[/yellow]")
-        raise typer.Exit(code=1)
+        console.print("[yellow]✓ 已关闭并卸载 macOS launchd 定时增量同步任务。[/yellow]")
 
 
 if __name__ == "__main__":

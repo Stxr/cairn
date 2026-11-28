@@ -642,3 +642,90 @@ async def test_three_adapter_watchlist_web_cli_feishu(tmp_path: Path, monkeypatc
     assert "AMD.US" in final_syms
     assert "NVDA.US" not in final_syms
     assert "601138.SH" not in final_syms
+
+    # 4. Batch add / batch remove via shared WatchlistService -> Web API & CLI
+    r_badd = client.post(
+        "/api/watchlist/batch",
+        json={
+            "items": [
+                {"symbol": "nvda.us"},
+                {"symbol": "601138.sh"},
+                {"symbol": "9988.HK"},  # already exists
+                {"symbol": "INVALID_CODE"},  # invalid
+            ]
+        },
+    )
+    assert r_badd.status_code == 200, r_badd.text
+    d_badd = r_badd.json()
+    assert d_badd["added_count"] == 2
+    assert d_badd["already_exists_count"] == 1
+    assert d_badd["invalid_count"] == 1
+    cn_after_batch = next(x for x in d_badd["items"] if x["symbol"] == "601138.SH")
+    assert cn_after_batch["tradeable"] is False and cn_after_batch["cn_hard_locked"] is True
+
+    r_brm = client.post(
+        "/api/watchlist/batch-remove",
+        json={"symbols": ["NVDA.US", "601138.SH", "NO_SUCH.US"]},
+    )
+    assert r_brm.status_code == 200, r_brm.text
+    d_brm = r_brm.json()
+    assert d_brm["removed_count"] == 2
+    assert d_brm["not_found_count"] == 1
+    assert d_brm["not_found"] == ["NO_SUCH.US"]
+
+    # CLI batch add, batch remove, and market clear
+    res_cli_badd = runner.invoke(cli_app, ["watchlist", "add", "700.HK", "3690.HK", "AAPL.US"])
+    assert res_cli_badd.exit_code == 0, res_cli_badd.output
+    assert "批量添加" in res_cli_badd.output
+
+    res_cli_brm = runner.invoke(cli_app, ["watchlist", "rm", "700.HK", "AAPL.US"])
+    assert res_cli_brm.exit_code == 0, res_cli_brm.output
+    assert "批量移除 2 只" in res_cli_brm.output
+
+    res_cli_clear = runner.invoke(cli_app, ["watchlist", "rm", "--market", "HK", "--all", "--yes"])
+    assert res_cli_clear.exit_code == 0, res_cli_clear.output
+    assert "已清空 HK 观察池" in res_cli_clear.output
+    hk_after_clear = client.get("/api/watchlist", params={"market": "HK"}).json()["items"]
+    assert hk_after_clear == []
+
+
+async def test_monitor_sse_stream_exits_immediately_on_shutdown(tmp_path: Path) -> None:
+    import asyncio
+    import time
+    import httpx
+
+    cfg = CairnSettings(cairn_data_dir=tmp_path / "data")
+    state_db = StateDatabase(tmp_path / "state.sqlite")
+    store = MarketDataStore(tmp_path / "data", state_db)
+    uni_path = tmp_path / "universe.yaml"
+    strat_path = tmp_path / "strategies.yaml"
+    uni_path.write_text("markets: {}\n", encoding="utf-8")
+    strat_path.write_text("strategies: []\n", encoding="utf-8")
+
+    web_app = create_app(
+        settings=cfg,
+        state_db=state_db,
+        store=store,
+        universe_path=uni_path,
+        strategies_path=strat_path,
+        dist_dir=tmp_path / "no_dist",
+    )
+
+    t0 = time.monotonic()
+
+    async def _trigger_shutdown_soon() -> None:
+        await asyncio.sleep(0.25)
+        web_app.state.signal_shutdown()
+
+    trigger_task = asyncio.create_task(_trigger_shutdown_soon())
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=web_app), base_url="http://test") as ac:
+            resp = await ac.get("/api/monitor/stream", params={"interval": 30.0})
+    finally:
+        await trigger_task
+
+    elapsed = time.monotonic() - t0
+    assert resp.status_code == 200
+    assert "event: snapshot" in resp.text
+    assert elapsed < 3.0, f"SSE stream hung on shutdown ({elapsed:.2f}s)"
+

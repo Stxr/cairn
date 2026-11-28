@@ -13,9 +13,11 @@ import {
   Sparkles,
   Stethoscope,
 } from "lucide-react";
+import { Alert } from "../components/ui/Alert";
 import { KpiCard } from "../components/ui/KpiCard";
 import { Select, type SelectOption } from "../components/ui/Select";
 import { SymbolInput } from "../components/ui/SymbolInput";
+import { toast } from "../components/ui/Toast";
 import { api, formatIsoShort } from "../lib/api";
 import type { AiStatus, AuthStatus, DoctorReport, NotifyTestResponse } from "../types/api";
 
@@ -108,24 +110,20 @@ export function SystemConnectView({
   onDataChanged,
 }: SystemConnectViewProps) {
   const [doctorLoading, setDoctorLoading] = useState(false);
-  const [doctorError, setDoctorError] = useState<string | null>(null);
   const [doctorReport, setDoctorReport] = useState<DoctorReport | null>(null);
 
   const [testSymbol, setTestSymbol] = useState("600519.SH");
   const [notifyBusy, setNotifyBusy] = useState(false);
   const [notifyRes, setNotifyRes] = useState<NotifyTestResponse | null>(null);
-  const [notifyError, setNotifyError] = useState<string | null>(null);
 
   const [seedInput, setSeedInput] = useState("");
   const [seedBusy, setSeedBusy] = useState(false);
-  const [seedMsg, setSeedMsg] = useState<string | null>(null);
 
   const [regionBusy, setRegionBusy] = useState(false);
 
   const [aiModel, setAiModel] = useState(aiStatus?.model ?? "gemini-4-neon");
   const [aiThinking, setAiThinking] = useState(aiStatus?.thinking_level ?? "medium");
   const [aiBusy, setAiBusy] = useState(false);
-  const [aiMsg, setAiMsg] = useState<{ tone: "ok" | "err"; text: string } | null>(null);
 
   useEffect(() => {
     if (aiStatus?.model) setAiModel(aiStatus.model);
@@ -135,19 +133,17 @@ export function SystemConnectView({
   const handleSaveAiConfig = async () => {
     if (!aiModel.trim()) return;
     setAiBusy(true);
-    setAiMsg(null);
     try {
       const updated = await api.updateAiConfig({
         model: aiModel.trim(),
         thinking_level: aiThinking,
       });
-      setAiMsg({
-        tone: "ok",
-        text: `已保存并热生效：${updated.model} (${updated.thinking_level})，三端共享 ~/.cairn/.env`,
+      toast.success("已保存并热生效三端默认 AI 模型", {
+        description: `${updated.model} (${updated.thinking_level}) · 三端共享 ~/.cairn/.env`,
       });
       onDataChanged();
     } catch (err) {
-      setAiMsg({ tone: "err", text: err instanceof Error ? err.message : String(err) });
+      toast.error(err instanceof Error ? err.message : String(err));
     } finally {
       setAiBusy(false);
     }
@@ -155,13 +151,15 @@ export function SystemConnectView({
 
   const handleRunDoctor = async () => {
     setDoctorLoading(true);
-    setDoctorError(null);
     try {
       const rep = await api.runDoctor();
       setDoctorReport(rep);
+      toast.success("系统全链路体检完成", {
+        description: `Member ${rep.member_id} · ${rep.packages.length} 个已激活行情包`,
+      });
       onDataChanged();
     } catch (err) {
-      setDoctorError(err instanceof Error ? err.message : String(err));
+      toast.error(err instanceof Error ? err.message : String(err));
     } finally {
       setDoctorLoading(false);
     }
@@ -169,14 +167,23 @@ export function SystemConnectView({
 
   const handleNotifyTest = async () => {
     setNotifyBusy(true);
-    setNotifyError(null);
     setNotifyRes(null);
     try {
       const res = await api.sendTestNotification(testSymbol);
       setNotifyRes(res);
+      const summary = Object.entries(res.outcomes)
+        .map(([k, ok]) => `${k}:${ok ? "✓" : "✗"}`)
+        .join(" · ");
+      if (res.feishu_error) {
+        toast.warning(`测试发送完成 (${summary})`, {
+          description: `飞书错误: ${res.feishu_error}`,
+        });
+      } else {
+        toast.success(`测试信号已送达 (${summary})`);
+      }
       onDataChanged();
     } catch (err) {
-      setNotifyError(err instanceof Error ? err.message : String(err));
+      toast.error(err instanceof Error ? err.message : String(err));
     } finally {
       setNotifyBusy(false);
     }
@@ -189,14 +196,15 @@ export function SystemConnectView({
       .filter(Boolean);
     if (syms.length === 0) return;
     setSeedBusy(true);
-    setSeedMsg(null);
     try {
       const res = await api.seedQuota(syms);
-      setSeedMsg(`已补登 ${res.added} 只标的到 ${res.month} 账本（当前 ${res.used}/${res.budget}）`);
+      toast.success(`已补登 ${res.added} 只标的至 ${res.month} 账本`, {
+        description: `当前月度配额 ${res.used} / ${res.budget}`,
+      });
       setSeedInput("");
       onDataChanged();
     } catch (err) {
-      setSeedMsg(err instanceof Error ? err.message : String(err));
+      toast.error(err instanceof Error ? err.message : String(err));
     } finally {
       setSeedBusy(false);
     }
@@ -206,7 +214,10 @@ export function SystemConnectView({
     setRegionBusy(true);
     try {
       await api.updateConnectionPrefs({ region: nextRegion });
+      toast.success(`已切换接入节点为 ${nextRegion}`);
       onDataChanged();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err));
     } finally {
       setRegionBusy(false);
     }
@@ -329,17 +340,6 @@ export function SystemConnectView({
           </div>
 
           <div className="space-y-2">
-            {aiMsg && (
-              <div
-                className={`rounded-lg border px-3 py-1.5 text-[11px] ${
-                  aiMsg.tone === "ok"
-                    ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-200"
-                    : "border-rose-500/35 bg-rose-500/10 text-rose-200"
-                }`}
-              >
-                {aiMsg.text}
-              </div>
-            )}
             <button
               type="button"
               disabled={aiBusy || !aiModel.trim()}
@@ -408,7 +408,6 @@ export function SystemConnectView({
               )}
             </div>
           )}
-          {notifyError && <div className="text-xs text-rose-300">{notifyError}</div>}
         </div>
 
         {/* Quota Seed Card */}
@@ -438,11 +437,6 @@ export function SystemConnectView({
               </button>
             </div>
           </div>
-          {seedMsg && (
-            <div className="rounded-lg border border-slate-800 bg-slate-900/70 px-3 py-2 text-[11px] text-cyan-200">
-              {seedMsg}
-            </div>
-          )}
         </div>
       </div>
 
@@ -470,13 +464,6 @@ export function SystemConnectView({
             {doctorLoading ? "体检探测中..." : "立即运行系统体检"}
           </button>
         </div>
-
-        {doctorError && (
-          <div className="flex items-start gap-2 rounded-lg border border-rose-500/35 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-200">
-            <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
-            <span>{doctorError}</span>
-          </div>
-        )}
 
         {doctorReport ? (
           (() => {
@@ -557,9 +544,9 @@ export function SystemConnectView({
               </div>
             )}
             {doctorReport.balance_warning && (
-              <div className="text-xs text-amber-300/90 bg-amber-500/10 border border-amber-500/25 rounded-lg px-3 py-2">
+              <Alert tone="warning" compact>
                 {doctorReport.balance_warning}
-              </div>
+              </Alert>
             )}
 
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">

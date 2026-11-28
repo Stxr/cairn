@@ -286,6 +286,7 @@ def build_help_card() -> dict[str, Any]:
             {"cmd": "**/quota**", "desc": "当月免费独立标的配额账本", "example": "`/quota` 或 `配额`"},
             {"cmd": "**/watch**", "desc": "查看或增删三地观察池 (HK/US/CN)", "example": "`/watch add NVDA.US` / `/watch rm 700.HK`"},
             {"cmd": "**/ai**", "desc": "查看或一键切换 AI 模型与推理档位", "example": "`/ai` 或 `/ai gemini-4-neon medium`"},
+            {"cmd": "**/backup**", "desc": "Google Drive 增量备份与定时同步控制", "example": "`/backup` / `/backup run` / `/backup schedule on 6`"},
             {"cmd": "**/pause**", "desc": "暂停实时信号推送（缓存照常）", "example": "`/pause`"},
             {"cmd": "**/resume**", "desc": "恢复实时信号推送", "example": "`/resume`"},
         ],
@@ -691,6 +692,122 @@ def build_watchlist_card(
         elements=elements,
         width_mode="fill",
         summary=f"Cairn 观察池共 {total} 只 (HK {hk_cnt} / US {us_cnt} / CN {cn_cnt})",
+    )
+
+
+def _fmt_bytes(num_bytes: int | float | None) -> str:
+    if num_bytes is None:
+        return "—"
+    val = float(num_bytes)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if abs(val) < 1024.0 or unit == "TB":
+            return f"{val:.2f} {unit}" if unit != "B" else f"{int(val)} B"
+        val /= 1024.0
+    return f"{val:.2f} TB"
+
+
+def build_backup_card(
+    status: dict[str, Any],
+    *,
+    notice: str = "",
+) -> dict[str, Any]:
+    """Card 2.0 interactive panel for Google Drive incremental backup & launchd scheduler."""
+    running = bool(status.get("running", False))
+    remote_ok = bool(status.get("remote_configured", False))
+    remote = str(status.get("remote", "gdrive:cairn-backup"))
+    local_mb = float(status.get("local_data_mb", 0.0) or 0.0)
+    last_status = str(status.get("last_status", "never"))
+    last_finished = str(status.get("last_finished_at") or status.get("last_run_at") or "尚未同步")
+    if len(last_finished) >= 19 and "T" in last_finished:
+        last_finished = last_finished[:19].replace("T", " ") + " UTC"
+    last_dur = status.get("last_duration_seconds")
+    last_source = str(status.get("last_source") or "—")
+    last_err = str(status.get("last_error") or "")
+
+    sched = status.get("schedule") or {}
+    sched_enabled = bool(sched.get("enabled", False))
+    sched_hours = int(sched.get("interval_hours", 6) or 6)
+
+    if running:
+        state_label, state_color, template = "同步中...", "blue", "blue"
+    elif not remote_ok:
+        state_label, state_color, template = "未配置 rclone", "orange", "orange"
+    elif last_status == "error":
+        state_label, state_color, template = "上次失败", "red", "red"
+    elif last_status == "ok":
+        state_label, state_color, template = "已同步", "green", "green"
+    else:
+        state_label, state_color, template = "待首次同步", "turquoise", "blue"
+
+    sched_label = f"每 {sched_hours}h 自动" if sched_enabled else "已关闭"
+    sched_color = "green" if sched_enabled else "orange"
+
+    fields: list[tuple[str, str]] = [
+        ("目标云端路径", f"`{remote}`"),
+        ("上次同步时间", last_finished),
+        ("上次耗时 / 来源", f"{last_dur}s · `{last_source}`" if last_dur is not None else f"`{last_source}`"),
+        ("定时引擎", "macOS `launchd`（纯脚本 · 0 AI）"),
+    ]
+    if status.get("quota_free_bytes") is not None:
+        fields.append(
+            (
+                "Drive 剩余 / 总空间",
+                f"{_fmt_bytes(status.get('quota_free_bytes'))} / {_fmt_bytes(status.get('quota_total_bytes'))}",
+            )
+        )
+    if status.get("backup_bytes") is not None:
+        fc = status.get("backup_file_count")
+        fields.append(
+            (
+                "云端已备份体积",
+                f"{_fmt_bytes(status.get('backup_bytes'))}" + (f" ({int(fc):,} 文件)" if fc is not None else ""),
+            )
+        )
+
+    elements: list[dict[str, Any]] = [
+        _kpi_row(
+            [
+                ("备份状态", state_label, state_color),
+                ("本地数据库体积", f"{local_mb:.1f} MB", "turquoise"),
+                ("定时增量同步", sched_label, sched_color),
+            ]
+        ),
+        _fields_div(fields),
+    ]
+    if notice:
+        elements.append({"tag": "markdown", "content": f"**{notice}**"})
+    if last_err:
+        elements.append({"tag": "markdown", "content": f"<font color='red'>最近错误：{last_err[:240]}</font>"})
+
+    toggle_label = f"关闭 {sched_hours}h 定时" if sched_enabled else f"开启每 {sched_hours}h 定时"
+    elements.append(
+        _button_row(
+            [
+                _cb_button(
+                    "同步运行中..." if running else "立即增量同步",
+                    {"action": "backup_run"},
+                    btn_type="primary_filled" if not running else "default",
+                ),
+                _cb_button("刷新状态", {"action": "backup_refresh"}, btn_type="default"),
+                _cb_button(toggle_label, {"action": "backup_toggle_schedule"}, btn_type="default"),
+            ]
+        )
+    )
+    elements.append(
+        {
+            "tag": "markdown",
+            "content": "<font color='grey'>指令：`/backup run` 立即同步 · `/backup schedule on 6` 开启每6小时定时 · `/backup schedule off` 关闭定时（SQLite WAL 热快照 + Parquet 增量，不传 .env 密钥）</font>",
+            "text_size": "notation",
+        }
+    )
+
+    return _card_shell(
+        title="Cairn Google Drive 云端增量备份",
+        subtitle="SQLite WAL 一致性热快照 + Parquet 不可变分区增量 · 三端统一控制",
+        template=template,
+        tags=[(state_label, state_color), (sched_label, sched_color)],
+        elements=elements,
+        summary=f"Cairn 云端备份: {state_label} · {sched_label}",
     )
 
 

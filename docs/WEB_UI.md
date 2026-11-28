@@ -82,7 +82,9 @@ pnpm --dir web dev
    - **点击热力图任意格子或排行榜行**，可一键载入该参数组合并跳转回测工作台展开完整 K 线复盘。
 3. **资讯与 AI 投研中心（News & AI Intel）**
    - 通过 Longbridge `AsyncContentContext` 与 `AsyncQuoteContext` 实时展示港/美/A 三地**市场温度计（温度/估值/情绪）**、个股**长桥实时资讯**与**社区热议**（带 180s TTL 缓存）。
-   - 内置**可插拔 AI 深度研判**面板（通过 `LLMProvider` 抽象与具体厂商解耦，当前默认 Google Gemini，`CAIRN_AI_PROVIDER=gemini`），一键综合 K 线量价特征（VWAP/RVOL/CMF/MFI/OBV）+ 长桥资讯输出结构化方向评级、量价诊断、资讯催化、支撑/阻力位与风险提示，并支持**一键套用推荐策略跳转回测**。
+   - 内置**可插拔 AI 深度研判与自动回测闭环**（通过 `LLMProvider` 抽象与具体厂商解耦，当前默认 Google Gemini，`CAIRN_AI_PROVIDER=gemini`）：一键综合 K 线量价特征（VWAP/RVOL/CMF/MFI/OBV）+ **全部内置确定性策略自动回测验证结果** + 长桥资讯输出结构化方向评级、量价诊断、资讯催化、支撑/阻力位、风险提示与实测背书的策略推荐，并支持**一键套用任意策略跳转回测**。
+   - 内置**AI 研判准度追踪台账**：每次研判快照自动落盘至 SQLite `ai_analyses` 表，结合后续本地缓存 K 线自动核算实际涨跌、方向命中率、高置信度（≥70%）命中率、平均方向收益及按模型统计（零额外 API 消耗）。
+   - 内置**A 股宏观看板 · 头部沪深300 ETF 市值占比**：读取本地 Parquet 宏观归档库（`~/.cairn/data/macro/`），展示华泰柏瑞(`510300`)/易方达(`510310`)/华夏(`510330`)/嘉实(`159919`)四大龙头 300ETF 合并日频市值占沪深300当日流通市值比例、沪深300点位叠加、历史分位与四只 ETF 规模堆叠图。
 4. **缓存与配额（Cache & Quota）**
    - 内置「在线增量同步」工具条，支持按中文简称 / 英文 / 代码多标的自动补全（如 `工业富联`、`中际旭创`、`AMD`），支持 7 天 / 15 天 / 30 天 / 90 天 / 1 年 / 3 年 / 8 年及自定义日期区间回补（长周期每 20,000 根自动分段落盘支持断点续传，3 年升档 8 年自动探测头部历史）。
    - 内置「三地名称目录」一键同步（等价于 `cairn catalog sync` 或 `uv run python scripts/sync_symbol_catalog.py`），将港/美/A 全市场股票与 ETF 目录缓存到本地 SQLite `symbol_catalog`（零 Longbridge 配额消耗），并在未命中时自动走免费在线联想兜底并写回缓存。
@@ -90,7 +92,7 @@ pnpm --dir web dev
    - 内置交互式历史 K 线浏览器，支持实时切换前复权/不复权查看分红除权前后价格曲线。
 5. **实时监控看板（Live Monitor）**
    - 支持**网页一键启动 / 停止 `QuoteHub` 实时监控**（安全锁定 `SIGNAL_ONLY`）与**飞书 WS 机器人**，内置 `data/.monitor.lock` 跨进程单 WebSocket 防冲突锁（如终端已跑 `cairn monitor`，自动切换为只读实时观测）。
-   - 内置**三地观察池管理条**（基于统一 `WatchlistService`），支持按名称/代码搜索补全一键添加与单行移除港/美/A 观察标的（原子写入 `universe.yaml`，A 股自动强制只读），与 CLI `cairn watchlist`、飞书 `/watch` 三端完全同步，并支持实时过滤浏览。
+   - 内置**三地观察池管理条**（基于统一 `WatchlistService`），支持按名称/代码**多选自动补全批量添加**（含逗号粘贴多代码）与**统一批量管理模式**（单列全选 / 筛选后全选当前可见 / 一键选无缓存 / 跨市场勾选 + 二次确认批量移除，同时保留单行快捷移除），原子写入 `universe.yaml` 并强制 A 股只读，与 CLI `cairn watchlist`（同步支持多标的批量增删与 `--market ... --all` 清空）及飞书 `/watch` 三端共享。
    - 通过 SSE（`/api/monitor/stream`，默认 3 秒间隔）持续推送最新快照、三地观察池最新价与**实时确认 K 线 / 系统事件流**。
    - 支持一键发送测试通知，实时查看 `signals_log` 信号审计流与 `orders_log` 风控流水，点击任意历史信号可一键跳转 K 线复盘。
 6. **连接与体检（System & Doctor）**
@@ -122,15 +124,40 @@ pnpm --dir web dev
 | `GET /api/news` | 拉取长桥个股资讯、社区热议与港/美/A 三地市场温度（180s TTL 缓存） |
 | `GET /api/ai/status` | 查询当前可插拔 AI Provider 就绪状态、默认模型（默认 `gemini-4-neon`）与推理档位（默认 `medium`）（绝不回传 API Key） |
 | `POST /api/ai/config` | 持久化修改默认 AI Provider / 模型 / 推理思考档位至 `~/.cairn/.env` 并热生效（与 CLI `cairn ai config`、飞书 `/ai` 卡片同步） |
-| `POST /api/ai/analyze` | 综合 K 线量价特征 + 长桥资讯与市场温度生成结构化 AI 研判报告 |
+| `POST /api/ai/analyze` | 综合 K 线量价特征 + 自动内置策略回测验证 + 长桥资讯与市场温度生成结构化 AI 研判报告并持久化落盘 |
+| `GET /api/ai/history` | 查询历史 AI 研判记录并结合本地缓存后续 K 线核算方向命中率、高置信度命中率与按模型准度统计 |
+| `GET /api/macro/csi300-etf-ratio` | 从本地 Parquet 宏观库计算头部 4 只沪深300 ETF 合并市值占沪深300当日流通市值比例日频序列与历史分位 |
 | `POST /api/backtest/run` | 单标的完整回测（支持 `auto_sync=true` 缺失自动拉取） |
 | `POST /api/backtest/compare-strategies` | 单标的多策略横向对比择优（支持全选或自选策略列表、多指标排序，单次读盘零重复 IO） |
 | `POST /api/backtest/batch` | 同策略多自选标的横向回测对比择优（支持 `auto_sync=true` 与多指标排序） |
 | `POST /api/backtest/grid` | 1D/2D 参数网格寻优与热力图数据（支持 `auto_sync=true`） |
-| `GET /api/watchlist` / `POST /api/watchlist` / `DELETE /api/watchlist/{symbol}` | 查询、添加或移除三地观察池（原子写入 `universe.yaml`，与 CLI `cairn watchlist`、飞书 `/watch` 三端共享） |
+| `GET /api/watchlist` / `POST /api/watchlist` / `POST /api/watchlist/batch` / `POST /api/watchlist/batch-remove` / `DELETE /api/watchlist/{symbol}` | 查询、单个或批量添加/移除三地观察池（原子写入 `universe.yaml`，共享 `WatchlistService`） |
 | `GET /api/monitor/snapshot` / `GET /api/monitor/stream` | 实时监控看板快照与 SSE 推送流（含运行态与实时日志流） |
 | `POST /api/monitor/start` / `POST /api/monitor/stop` | 启停 `QuoteHub` 单长连接监控（Web 强制锁定 `SIGNAL_ONLY`） |
 | `POST /api/monitor/bot/start` / `POST /api/monitor/bot/stop` | 独立启停飞书 WebSocket 长连接机器人 |
 | `POST /api/monitor/notify-test` | 发送测试信号验证全推送通道并返回回执 |
+| `GET /api/backup/status` / `POST /api/backup/run` / `POST /api/backup/schedule` | 查询 Google Drive 备份与 30T 容量状态、后台触发 SQLite WAL 热快照 + Parquet 增量备份、启停 macOS `launchd` 纯脚本定时同步（0 AI） |
 
 > **安全边界**：所有 Web API 默认仅监听 `127.0.0.1`，且**绝不返回**任何 Token、App Secret、Member ID 或 Webhook 密钥，也不暴露直接下单接口。
+
+---
+
+## 5. 前端统一提示系统（Toast & Alert 规范）
+
+为保证全站暗色金融终端视觉一致且不因瞬时提示抖动布局，前端统一封装了两层反馈原语（共享 `success` / `info` / `warning` / `error` 四套语义色板与图标）：
+
+| 组件 | 位置 | 适用场景 | 交互特性 |
+| :--- | :--- | :--- | :--- |
+| **Toast（轻提示）** | `web/src/components/ui/Toast.tsx` (`toast.*` + `<ToastViewport />`) | 瞬时操作反馈：观察池增删、监控/飞书 WS 启停、数据/目录同步完成、配置保存、参数校验、请求报错、复制链接等 | 挂载于右上角 Portal（不挤压布局）、四语义左侧色条、静默自动消失（`success`/`info` 3.6s，`warning` 5s，`error` 6s）、悬停/聚焦暂停计时、同内容自动去重刷新、最多堆叠 5 条 |
+| **Alert（内联提示条）** | `web/src/components/ui/Alert.tsx` (`<Alert />`) | 与当前视图状态绑定的持久上下文提示：外部监控进程占锁只读提示、多年回补说明、横向对比跳过项明细、弹窗内表单错误等 | 复用同一套语义色板与图标，支持 `compact` 紧凑模式与可选 `dismissible` 手动关闭 |
+
+示例：
+
+```ts
+import { toast } from "../components/ui/Toast";
+
+toast.success("已添加 AAPL.US 至 US 观察池", { description: "三端同步生效，当前共 12 只标的" });
+toast.info("DIA.US 道琼斯ETF-SPDR 已在 US 观察池中");
+toast.warning("自定义区间请先选择起始日期");
+toast.error("同步失败", { description: err.message });
+```

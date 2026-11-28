@@ -21,7 +21,7 @@ from cairn.data.storage import MarketDataStore
 from cairn.execution.oms import OrderManager
 from cairn.execution.risk import RiskManager
 from cairn.live.quote_hub import QuoteHub
-from cairn.notify.cards import QuoteSnapshot
+from cairn.notify.cards import QuoteSnapshot, build_backup_card
 from cairn.notify.dispatcher import (
     BaseNotifier,
     ConsoleNotifier,
@@ -32,6 +32,7 @@ from cairn.notify.dispatcher import (
 from cairn.notify.lark_bot import LarkAppNotifier, LarkCommandRouter, LarkWsBot
 from cairn.service.ai_service import AiService
 from cairn.service.auth_service import AuthService
+from cairn.service.backup_service import BackupService
 from cairn.service.watchlist_service import WatchlistService
 from cairn.strategy import create_strategy
 
@@ -68,6 +69,7 @@ class RuntimeManager:
         console: Console | None = None,
         ai_service: AiService | None = None,
         watchlist_service: WatchlistService | None = None,
+        backup_service: BackupService | None = None,
     ) -> None:
         self.auth_service = auth_service
         self.state_db = state_db
@@ -80,6 +82,7 @@ class RuntimeManager:
             universe_path=self.universe_path,
             state_db=self.state_db,
         )
+        self.backup_service = backup_service or BackupService(auth_service.settings)
 
         self.lock_path = self.auth_service.settings.cairn_data_dir / ".monitor.lock"
         self._lock = asyncio.Lock()
@@ -291,6 +294,33 @@ class RuntimeManager:
         except Exception:
             quote_fetcher = None
 
+        main_loop = asyncio.get_running_loop()
+
+        def _trigger_backup_from_feishu(source: str = "feishu") -> dict[str, Any]:
+            def _on_done(res: dict[str, Any]) -> None:
+                ok = bool(res.get("ok"))
+                dur = res.get("duration_seconds")
+                notice = (
+                    f"✓ 云端增量备份完成（耗时 {dur}s）"
+                    if ok
+                    else f"✗ 云端增量备份失败：{res.get('error', '未知错误')}"
+                )
+                self._emit_status_event("system" if ok else "error", f"[Google Drive] {notice}")
+                if lark_app.receive_id and main_loop.is_running():
+                    card = build_backup_card(
+                        self.backup_service.get_status(include_remote=False),
+                        notice=notice,
+                    )
+                    try:
+                        asyncio.run_coroutine_threadsafe(lark_app.send_card(card), main_loop)
+                    except Exception:
+                        pass
+
+            return self.backup_service.start_backup_background(
+                source=source,
+                on_complete=_on_done,
+            )
+
         router = LarkCommandRouter(
             state_db=self.state_db,
             store=self.store,
@@ -308,6 +338,9 @@ class RuntimeManager:
             watchlist_provider=self.watchlist_service.list_watchlist,
             watchlist_adder=self.watchlist_service.add_symbol,
             watchlist_remover=self.watchlist_service.remove_symbol,
+            backup_status_provider=self.backup_service.get_status,
+            backup_runner=_trigger_backup_from_feishu,
+            backup_scheduler=self.backup_service.configure_schedule,
         )
         ws_bot = LarkWsBot(
             app_id=s.cairn_feishu_app_id,
@@ -315,7 +348,7 @@ class RuntimeManager:
             notifier=lark_app,
             router=router,
             domain=s.cairn_feishu_domain,
-            main_loop=asyncio.get_running_loop(),
+            main_loop=main_loop,
             console=self.console,
         )
         ws_bot.start_in_background()

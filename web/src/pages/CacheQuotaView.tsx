@@ -1,21 +1,44 @@
-import { useEffect, useMemo, useState } from "react";
-import { AlertTriangle, ArrowUpRight, CloudDownload, Database, Gauge, HardDrive, Info, Layers, Loader2, RefreshCw, Search } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { ArrowUpRight, Clock, CloudDownload, CloudUpload, Database, Gauge, HardDrive, Layers, Loader2, RefreshCw, Search } from "lucide-react";
 import { KlineChart } from "../components/charts/KlineChart";
+import { Alert } from "../components/ui/Alert";
 import { KpiCard } from "../components/ui/KpiCard";
 import { Select, type SelectOption } from "../components/ui/Select";
 import { SymbolMultiInput } from "../components/ui/SymbolInput";
+import { toast } from "../components/ui/Toast";
 import { api, formatIsoShort, marketBadgeStyle } from "../lib/api";
 import type {
   AdjustMode,
+  BackupStatusResponse,
   BarPoint,
   BarsResponse,
   CacheItem,
   CacheResponse,
   Period,
   QuotaResponse,
-  SyncResponse,
   WorkbenchPreset,
 } from "../types/api";
+
+const BACKUP_INTERVAL_OPTIONS: SelectOption<string>[] = [
+  { value: "1", label: "每 1 小时", hint: "高频" },
+  { value: "2", label: "每 2 小时", hint: "高频" },
+  { value: "4", label: "每 4 小时", hint: "盘中/盘后" },
+  { value: "6", label: "每 6 小时", hint: "推荐" },
+  { value: "12", label: "每 12 小时", hint: "早晚各一次" },
+  { value: "24", label: "每 24 小时", hint: "每日一次" },
+];
+
+function formatBytesHuman(bytes: number | null | undefined): string {
+  if (bytes === null || bytes === undefined) return "—";
+  let v = bytes;
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let idx = 0;
+  while (Math.abs(v) >= 1024 && idx < units.length - 1) {
+    v /= 1024;
+    idx += 1;
+  }
+  return idx === 0 ? `${Math.round(v)} B` : `${v.toFixed(2)} ${units[idx]}`;
+}
 
 const EMPTY_BARS: BarPoint[] = [];
 
@@ -72,26 +95,129 @@ export function CacheQuotaView({
   const [syncStartDate, setSyncStartDate] = useState<string>("");
   const [syncEndDate, setSyncEndDate] = useState<string>("");
   const [syncing, setSyncing] = useState(false);
-  const [syncResult, setSyncResult] = useState<SyncResponse | null>(null);
-  const [syncError, setSyncError] = useState<string | null>(null);
   const [catalogSyncing, setCatalogSyncing] = useState(false);
-  const [catalogMsg, setCatalogMsg] = useState<string | null>(null);
+
+  // Google Drive incremental backup state (pure rclone + launchd, 0 AI)
+  const [backupStatus, setBackupStatus] = useState<BackupStatusResponse | null>(null);
+  const [backupLoadingRemote, setBackupLoadingRemote] = useState(false);
+  const [backupTriggering, setBackupTriggering] = useState(false);
+  const [backupSchedSaving, setBackupSchedSaving] = useState(false);
+  const [backupIntervalStr, setBackupIntervalStr] = useState<string>("6");
+  const prevBackupRunningRef = useRef<boolean>(false);
+
+  const loadBackupStatus = async (includeRemote = false) => {
+    if (includeRemote) setBackupLoadingRemote(true);
+    try {
+      const st = await api.getBackupStatus(includeRemote);
+      setBackupStatus((prev) =>
+        includeRemote || !prev
+          ? st
+          : {
+              ...st,
+              quota_total_bytes: st.quota_total_bytes ?? prev.quota_total_bytes,
+              quota_used_bytes: st.quota_used_bytes ?? prev.quota_used_bytes,
+              quota_free_bytes: st.quota_free_bytes ?? prev.quota_free_bytes,
+              backup_bytes: st.backup_bytes ?? prev.backup_bytes,
+              backup_file_count: st.backup_file_count ?? prev.backup_file_count,
+            }
+      );
+      if (st.schedule?.interval_hours) {
+        setBackupIntervalStr(String(st.schedule.interval_hours));
+      }
+      if (prevBackupRunningRef.current && !st.running) {
+        if (st.last_status === "ok") {
+          toast.success(
+            `Google Drive 增量备份已完成（耗时 ${st.last_duration_seconds ?? 0}s）`,
+            { description: `目标：${st.remote}` }
+          );
+        } else if (st.last_status === "error") {
+          toast.error("Google Drive 增量备份失败", {
+            description: st.last_error ?? "请查看 ~/.cairn/logs/gdrive-backup.log",
+          });
+        }
+      }
+      prevBackupRunningRef.current = st.running;
+    } catch {
+      // keep silent on initial load if offline
+    } finally {
+      if (includeRemote) setBackupLoadingRemote(false);
+    }
+  };
+
+  useEffect(() => {
+    void loadBackupStatus(false);
+  }, []);
+
+  useEffect(() => {
+    if (!backupStatus?.running) return;
+    const timer = window.setInterval(() => {
+      void loadBackupStatus(false);
+    }, 3000);
+    return () => window.clearInterval(timer);
+  }, [backupStatus?.running]);
+
+  const handleRunBackup = async () => {
+    setBackupTriggering(true);
+    try {
+      const res = await api.runBackup({ background: true });
+      if (res.status) {
+        setBackupStatus((prev) => ({ ...(prev ?? res.status!), ...res.status! }));
+        prevBackupRunningRef.current = Boolean(res.status.running);
+      }
+      if (res.already_running) {
+        toast.info(res.message ?? "已有备份任务正在后台运行");
+      } else {
+        toast.success(res.message ?? "已启动后台增量备份（SQLite WAL 热快照 + Parquet 增量）");
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBackupTriggering(false);
+    }
+  };
+
+  const handleToggleBackupSchedule = async (nextEnabled: boolean, nextHours?: number) => {
+    const hours = nextHours ?? Number(backupIntervalStr || "6");
+    setBackupSchedSaving(true);
+    try {
+      const res = await api.updateBackupSchedule({
+        enabled: nextEnabled,
+        interval_hours: hours,
+      });
+      setBackupStatus((prev) =>
+        prev
+          ? { ...prev, ...res.status, schedule: res.schedule }
+          : { ...res.status, schedule: res.schedule }
+      );
+      setBackupIntervalStr(String(res.schedule.interval_hours));
+      toast.success(
+        res.schedule.enabled
+          ? `已开启每 ${res.schedule.interval_hours} 小时自动增量备份（macOS launchd · 0 AI）`
+          : "已关闭自动定时备份"
+      );
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBackupSchedSaving(false);
+    }
+  };
 
   const isMultiYearSync = syncRange === "1095" || syncRange === "2920" || syncRange === "custom";
   const isIntradaySyncPeriod = ["1m", "5m", "15m", "30m", "1h"].includes(syncPeriod);
 
   const handleSyncCatalog = async () => {
     setCatalogSyncing(true);
-    setCatalogMsg(null);
     try {
       const res = await api.syncCatalog();
       const parts = Object.entries(res.by_market)
         .map(([k, v]) => `${k} ${v.toLocaleString()}`)
         .join(" · ");
-      setCatalogMsg(`三地证券目录已更新：共 ${res.total_catalog_size.toLocaleString()} 只（${parts}）`);
+      toast.success(`三地证券目录已更新（共 ${res.total_catalog_size.toLocaleString()} 只）`, {
+        description: parts,
+      });
       onDataChanged?.();
     } catch (err) {
-      setCatalogMsg(err instanceof Error ? err.message : String(err));
+      toast.error(err instanceof Error ? err.message : String(err));
     } finally {
       setCatalogSyncing(false);
     }
@@ -99,12 +225,10 @@ export function CacheQuotaView({
 
   const handleSyncNow = async () => {
     if (syncRange === "custom" && !syncStartDate) {
-      setSyncError("自定义区间请先选择起始日期");
+      toast.warning("自定义区间请先选择起始日期");
       return;
     }
     setSyncing(true);
-    setSyncError(null);
-    setSyncResult(null);
     try {
       const res = await api.syncData({
         symbols: syncSymbols.length > 0 ? syncSymbols : null,
@@ -113,10 +237,22 @@ export function CacheQuotaView({
         start: syncRange === "custom" ? syncStartDate : null,
         end: syncRange === "custom" && syncEndDate ? syncEndDate : null,
       });
-      setSyncResult(res);
+      const floors = res.reports
+        .filter((r) => r.history_floor_date)
+        .map((r) => `${r.symbol} (${r.history_floor_date})`)
+        .join(" · ");
+      toast.success(
+        `同步完成：${res.synced_count} 只标的 · 新拉取 ${res.total_fetched_bars.toLocaleString()} 条 K 线`,
+        {
+          description: floors
+            ? `共 ${res.total_api_calls} 次 API 调用 · 已探测历史下限：${floors}`
+            : `共 ${res.total_api_calls} 次 API 调用`,
+          duration: 5000,
+        }
+      );
       onDataChanged?.();
     } catch (err) {
-      setSyncError(err instanceof Error ? err.message : String(err));
+      toast.error(err instanceof Error ? err.message : String(err));
     } finally {
       setSyncing(false);
     }
@@ -254,11 +390,6 @@ export function CacheQuotaView({
             </span>
           </div>
         </div>
-        {catalogMsg && (
-          <div className="rounded-lg border border-cyan-500/25 bg-cyan-500/8 px-3 py-1.5 text-[11px] text-cyan-200">
-            {catalogMsg}
-          </div>
-        )}
         <div className="grid grid-cols-1 md:grid-cols-12 gap-2.5 items-center">
           <SymbolMultiInput
             className="md:col-span-6"
@@ -319,48 +450,156 @@ export function CacheQuotaView({
         )}
 
         {isMultiYearSync && (
-          <div className="flex items-start gap-2 rounded-lg border border-cyan-500/20 bg-cyan-500/5 px-3 py-2 text-[11px] text-slate-300 leading-relaxed">
-            <Info className="w-3.5 h-3.5 text-cyan-400 shrink-0 mt-0.5" />
-            <span>
-              {isIntradaySyncPeriod ? (
-                <>
-                  长桥分钟线深度按账户档位分为 <strong className="text-slate-100">3 年</strong>（开户即可）与{" "}
-                  <strong className="text-slate-100">8 年</strong>（总资产 ≥ 8 万 HKD），触达边界（301600）会自动停靠并记录水位线；大跨度拉取每{" "}
-                  <span className="font-mono-num text-cyan-300">20,000</span> 根自动落盘支持断点续传。
-                  {syncPeriod === "1m" && "（1m 多年数据量较大，建议优先指定单标的或选择 5m / 15m / day）"}
-                </>
-              ) : (
-                <>
-                  日线 / 周线支持跨多年完整回补（港美 A 股历史库存均达 10 年以上），且单次 1,000 根仅需 1~3 次 API 请求。
-                </>
-              )}
-            </span>
-          </div>
+          <Alert tone="info" compact>
+            {isIntradaySyncPeriod ? (
+              <>
+                长桥分钟线深度按账户档位分为 <strong className="text-slate-100">3 年</strong>（开户即可）与{" "}
+                <strong className="text-slate-100">8 年</strong>（总资产 ≥ 8 万 HKD），触达边界（301600）会自动停靠并记录水位线；大跨度拉取每{" "}
+                <span className="font-mono-num text-cyan-300">20,000</span> 根自动落盘支持断点续传。
+                {syncPeriod === "1m" && "（1m 多年数据量较大，建议优先指定单标的或选择 5m / 15m / day）"}
+              </>
+            ) : (
+              <>
+                日线 / 周线支持跨多年完整回补（港美 A 股历史库存均达 10 年以上），且单次 1,000 根仅需 1~3 次 API 请求。
+              </>
+            )}
+          </Alert>
         )}
+      </div>
 
-        {syncError && (
-          <div className="flex items-start gap-2 rounded-lg border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
-            <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
-            <span>{syncError}</span>
-          </div>
-        )}
-        {syncResult && (
-          <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-200 font-mono-num space-y-1">
-            <div>
-              ✓ 同步完成：{syncResult.synced_count} 只标的 · 新拉取 {syncResult.total_fetched_bars.toLocaleString()} 条 K 线 · 共{" "}
-              {syncResult.total_api_calls} 次 API 调用
-            </div>
-            {syncResult.reports.some((r) => r.history_floor_date) && (
-              <div className="text-[11px] text-emerald-300/80 font-sans">
-                已探测账户历史下限：
-                {syncResult.reports
-                  .filter((r) => r.history_floor_date)
-                  .map((r) => `${r.symbol} (${r.history_floor_date})`)
-                  .join(" · ")}
-              </div>
+      {/* Google Drive Cloud Incremental Backup Panel (Pure rclone + launchd, 0 AI) */}
+      <div className="rounded-xl border border-slate-800/80 bg-[#0d1424]/95 p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <CloudUpload className="w-4 h-4 text-emerald-400" />
+            <h3 className="text-sm font-semibold text-slate-100">Google Drive 云端增量备份</h3>
+            <span className="rounded border border-slate-700/80 bg-slate-900/80 px-2 py-0.5 text-[11px] font-mono-num text-slate-300">
+              {backupStatus?.remote ?? "gdrive:cairn-backup"}
+            </span>
+            {backupStatus?.running ? (
+              <span className="inline-flex items-center gap-1 rounded border border-cyan-500/40 bg-cyan-500/10 px-2 py-0.5 text-[11px] text-cyan-300">
+                <Loader2 className="w-3 h-3 animate-spin" />
+                增量同步中...
+              </span>
+            ) : backupStatus?.remote_configured ? (
+              <span className="rounded border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-[11px] text-emerald-300">
+                {backupStatus.last_status === "ok"
+                  ? "已就绪 · 上次成功"
+                  : backupStatus.last_status === "error"
+                  ? "上次失败"
+                  : "已连接"}
+              </span>
+            ) : (
+              <span className="rounded border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 text-[11px] text-amber-300">
+                待配置 rclone
+              </span>
             )}
           </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={backupLoadingRemote || !backupStatus?.remote_configured}
+              onClick={() => void loadBackupStatus(true)}
+              className="inline-flex items-center gap-1.5 rounded-md border border-slate-700/80 bg-slate-900/80 px-2.5 py-1 text-[11px] text-slate-300 hover:border-emerald-500/50 hover:text-emerald-200 disabled:opacity-50 transition cursor-pointer"
+              title="查询 Google Drive 30TB 剩余配额与云端已备份文件数"
+            >
+              <RefreshCw className={`w-3 h-3 text-emerald-400 ${backupLoadingRemote ? "animate-spin" : ""}`} />
+              {backupLoadingRemote ? "查询云端中..." : "查询云端容量"}
+            </button>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-12 gap-2.5 items-center">
+          <div className="md:col-span-6 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-300">
+            <span>
+              本地库：<strong className="font-mono-num text-slate-100">{(backupStatus?.local_data_mb ?? 0).toFixed(1)} MB</strong>
+            </span>
+            <span>
+              上次同步：
+              <strong className="font-mono-num text-slate-100">
+                {formatIsoShort(backupStatus?.last_finished_at ?? backupStatus?.last_run_at)}
+              </strong>
+              {backupStatus?.last_duration_seconds != null && (
+                <span className="text-slate-400 font-mono-num"> ({backupStatus.last_duration_seconds}s)</span>
+              )}
+            </span>
+            {backupStatus?.quota_free_bytes != null && (
+              <span>
+                Drive 剩余：
+                <strong className="font-mono-num text-emerald-300">
+                  {formatBytesHuman(backupStatus.quota_free_bytes)}
+                </strong>
+                <span className="text-slate-500 font-mono-num"> / {formatBytesHuman(backupStatus.quota_total_bytes)}</span>
+              </span>
+            )}
+            {backupStatus?.backup_bytes != null && (
+              <span>
+                云端已备：
+                <strong className="font-mono-num text-cyan-300">{formatBytesHuman(backupStatus.backup_bytes)}</strong>
+                {backupStatus.backup_file_count != null && (
+                  <span className="text-slate-500 font-mono-num"> ({backupStatus.backup_file_count.toLocaleString()} 文件)</span>
+                )}
+              </span>
+            )}
+          </div>
+
+          <Select
+            className="md:col-span-2"
+            buttonClassName="font-mono-num"
+            value={backupIntervalStr}
+            options={BACKUP_INTERVAL_OPTIONS}
+            onChange={(val) => {
+              setBackupIntervalStr(val);
+              if (backupStatus?.schedule?.enabled) {
+                void handleToggleBackupSchedule(true, Number(val));
+              }
+            }}
+            ariaLabel="定时备份周期"
+          />
+
+          <button
+            type="button"
+            disabled={backupSchedSaving || !backupStatus?.schedule?.supported}
+            onClick={() => void handleToggleBackupSchedule(!backupStatus?.schedule?.enabled)}
+            className={`md:col-span-2 inline-flex items-center justify-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-medium transition cursor-pointer disabled:opacity-50 ${
+              backupStatus?.schedule?.enabled
+                ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-200 hover:bg-emerald-500/20"
+                : "border-slate-700/80 bg-slate-900/80 text-slate-300 hover:border-cyan-500/40 hover:text-cyan-200"
+            }`}
+            title="macOS 原生 launchd 守护进程定时同步，100% 纯脚本、0 AI 消耗"
+          >
+            {backupSchedSaving ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Clock className="w-3.5 h-3.5" />}
+            {backupStatus?.schedule?.enabled
+              ? `定时已开 (${backupStatus.schedule.interval_hours}h)`
+              : "开启定时同步"}
+          </button>
+
+          <button
+            type="button"
+            disabled={backupTriggering || Boolean(backupStatus?.running) || !backupStatus?.remote_configured}
+            onClick={() => void handleRunBackup()}
+            className="md:col-span-2 inline-flex items-center justify-center gap-1.5 rounded-lg bg-gradient-to-r from-emerald-500 to-teal-500 px-3.5 py-2 text-xs font-semibold text-slate-950 hover:brightness-110 disabled:opacity-60 transition cursor-pointer"
+          >
+            {backupTriggering || backupStatus?.running ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            ) : (
+              <CloudUpload className="w-3.5 h-3.5" />
+            )}
+            {backupStatus?.running ? "后台同步中..." : "立即增量备份"}
+          </button>
+        </div>
+
+        {backupStatus?.last_error && (
+          <Alert tone="error" compact>
+            最近一次备份错误：{backupStatus.last_error}
+          </Alert>
         )}
+
+        <div className="text-[11px] text-slate-500">
+          采用 SQLite WAL 一致性热快照 + Parquet 不可变分区增量同步（自动排除 <code className="text-slate-400">.env</code> 密钥与锁文件）；定时由 macOS{" "}
+          <code className="text-slate-400">launchd</code> 纯脚本守护（0 AI 消耗），与 CLI <code className="text-slate-400">cairn backup</code> 及飞书{" "}
+          <code className="text-slate-400">/backup</code> 三端共享。
+        </div>
       </div>
 
       {/* Interactive K-line Explorer for Selected Cached Series */}

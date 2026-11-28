@@ -1,10 +1,11 @@
 import { useEffect, useMemo, useState } from "react";
 import {
   Activity,
-  AlertTriangle,
   ArrowUpRight,
   Bell,
   Bot,
+  Check,
+  CheckSquare,
   Loader2,
   Lock,
   Pause,
@@ -18,8 +19,11 @@ import {
   Square,
   Terminal,
   Trash2,
+  X,
 } from "lucide-react";
-import { SymbolInput } from "../components/ui/SymbolInput";
+import { Alert } from "../components/ui/Alert";
+import { SymbolMultiInput } from "../components/ui/SymbolInput";
+import { toast } from "../components/ui/Toast";
 import { api, formatIsoShort, marketBadgeStyle } from "../lib/api";
 import type { MonitorSnapshot, Period, WorkbenchPreset } from "../types/api";
 
@@ -45,11 +49,13 @@ export function LiveMonitorView({
   const [marketFilter, setMarketFilter] = useState<string>("ALL");
   const [sideFilter, setSideFilter] = useState<string>("ALL");
   const [actionBusy, setActionBusy] = useState<string | null>(null);
-  const [actionMsg, setActionMsg] = useState<{ tone: "ok" | "err"; text: string } | null>(null);
-  const [newWatchSymbol, setNewWatchSymbol] = useState<string>("");
-  const [newWatchName, setNewWatchName] = useState<string>("");
+  const [newWatchSymbols, setNewWatchSymbols] = useState<string[]>([]);
+  const [pendingWatchNames, setPendingWatchNames] = useState<Record<string, string>>({});
   const [watchFilter, setWatchFilter] = useState<string>("");
   const [removingSymbol, setRemovingSymbol] = useState<string | null>(null);
+  const [manageMode, setManageMode] = useState<boolean>(false);
+  const [selectedSymbols, setSelectedSymbols] = useState<string[]>([]);
+  const [confirmBatchDelete, setConfirmBatchDelete] = useState<boolean>(false);
 
   const fetchOnce = async () => {
     try {
@@ -62,13 +68,14 @@ export function LiveMonitorView({
 
   const handleStartMonitor = async () => {
     setActionBusy("monitor");
-    setActionMsg(null);
     try {
       await api.startMonitor(true);
-      setActionMsg({ tone: "ok", text: "QuoteHub 实时监控已在安全信号模式 (SIGNAL_ONLY) 下启动。" });
+      toast.success("QuoteHub 实时监控已启动", {
+        description: "安全信号模式 (SIGNAL_ONLY) · A 股硬锁定只读",
+      });
       await fetchOnce();
     } catch (err) {
-      setActionMsg({ tone: "err", text: err instanceof Error ? err.message : String(err) });
+      toast.error(err instanceof Error ? err.message : String(err));
     } finally {
       setActionBusy(null);
     }
@@ -76,13 +83,14 @@ export function LiveMonitorView({
 
   const handleStopMonitor = async () => {
     setActionBusy("monitor");
-    setActionMsg(null);
     try {
       await api.stopMonitor();
-      setActionMsg({ tone: "ok", text: "实时监控已停止并释放行情 WebSocket 连接。" });
+      toast.info("实时监控已停止", {
+        description: "已释放唯一行情 WebSocket 连接",
+      });
       await fetchOnce();
     } catch (err) {
-      setActionMsg({ tone: "err", text: err instanceof Error ? err.message : String(err) });
+      toast.error(err instanceof Error ? err.message : String(err));
     } finally {
       setActionBusy(null);
     }
@@ -91,18 +99,19 @@ export function LiveMonitorView({
   const handleToggleBot = async () => {
     const running = Boolean(snapshot?.runtime?.feishu_ws_running);
     setActionBusy("bot");
-    setActionMsg(null);
     try {
       if (running) {
         await api.stopFeishuBot();
-        setActionMsg({ tone: "ok", text: "飞书 WebSocket 机器人已停止。" });
+        toast.info("飞书 WebSocket 机器人已停止");
       } else {
         await api.startFeishuBot();
-        setActionMsg({ tone: "ok", text: "飞书 WebSocket 机器人已启动，可在飞书发送 /ping 测试。" });
+        toast.success("飞书 WebSocket 机器人已启动", {
+          description: "可在飞书发送 /ping 测试连通性",
+        });
       }
       await fetchOnce();
     } catch (err) {
-      setActionMsg({ tone: "err", text: err instanceof Error ? err.message : String(err) });
+      toast.error(err instanceof Error ? err.message : String(err));
     } finally {
       setActionBusy(null);
     }
@@ -110,47 +119,89 @@ export function LiveMonitorView({
 
   const handleNotifyTest = async () => {
     setActionBusy("notify");
-    setActionMsg(null);
     try {
       const res = await api.sendTestNotification("600519.SH");
       const summary = Object.entries(res.outcomes)
         .map(([k, ok]) => `${k}:${ok ? "✓" : "✗"}`)
         .join(" · ");
-      setActionMsg({
-        tone: res.feishu_error ? "err" : "ok",
-        text: res.feishu_error ? `测试发送完成 (${summary})；飞书错误: ${res.feishu_error}` : `测试信号已送达 (${summary})`,
-      });
+      if (res.feishu_error) {
+        toast.warning(`测试发送完成 (${summary})`, {
+          description: `飞书错误: ${res.feishu_error}`,
+        });
+      } else {
+        toast.success(`测试信号已送达 (${summary})`);
+      }
       await fetchOnce();
     } catch (err) {
-      setActionMsg({ tone: "err", text: err instanceof Error ? err.message : String(err) });
+      toast.error(err instanceof Error ? err.message : String(err));
     } finally {
       setActionBusy(null);
     }
   };
 
-  const handleAddWatchlist = async (explicitSymbol?: string, explicitName?: string) => {
-    const sym = (explicitSymbol ?? newWatchSymbol).trim().toUpperCase();
-    if (!sym) return;
+  const handleBatchAddWatchlist = async () => {
+    const cleanSyms = Array.from(
+      new Set(newWatchSymbols.map((s) => s.trim().toUpperCase()).filter(Boolean))
+    );
+    if (cleanSyms.length === 0) return;
     setActionBusy("watch_add");
-    setActionMsg(null);
     try {
-      const res = await api.addWatchlistSymbol({
+      const items = cleanSyms.map((sym) => ({
         symbol: sym,
-        name: (explicitName ?? newWatchName).trim(),
-      });
-      if (res.name) onResolveSymbolName?.(res.symbol, res.name);
-      setNewWatchSymbol("");
-      setNewWatchName("");
-      setActionMsg({
-        tone: "ok",
-        text: res.added
-          ? `已添加 ${res.symbol}${res.name ? ` ${res.name}` : ""} 至 ${res.market} 观察池（三端同步生效，共 ${res.total_count} 只）`
-          : `${res.symbol}${res.name ? ` ${res.name}` : ""} 已在 ${res.market} 观察池中`,
-      });
+        name: (pendingWatchNames[sym] || symbolNames?.[sym] || "").trim(),
+      }));
+      const res = await api.batchAddWatchlist({ items });
+      for (const entry of [...res.added, ...res.already_exists]) {
+        if (entry.name) onResolveSymbolName?.(entry.symbol, entry.name);
+      }
+      setNewWatchSymbols([]);
+      setPendingWatchNames({});
+
+      if (res.added_count > 0) {
+        if (res.added_count === 1 && res.already_exists_count === 0 && res.invalid_count === 0) {
+          const one = res.added[0];
+          const label = `${one.symbol}${one.name ? ` ${one.name}` : ""}`;
+          toast.success(`已添加 ${label} 至 ${one.market} 观察池`, {
+            description: `三端同步生效，当前共 ${res.total_count} 只标的`,
+          });
+        } else {
+          const extras: string[] = [];
+          if (res.already_exists_count > 0) extras.push(`跳过 ${res.already_exists_count} 只已存在`);
+          if (res.invalid_count > 0) extras.push(`${res.invalid_count} 只无效`);
+          const preview = res.added
+            .slice(0, 4)
+            .map((x) => x.symbol)
+            .join(" · ");
+          toast.success(
+            `已批量添加 ${res.added_count} 只标的${extras.length ? `（${extras.join("，")}）` : ""}`,
+            {
+              description: `${preview}${res.added.length > 4 ? " 等" : ""} · 当前共 ${res.total_count} 只`,
+            }
+          );
+        }
+      } else if (res.already_exists_count > 0) {
+        if (res.already_exists_count === 1 && res.invalid_count === 0) {
+          const one = res.already_exists[0];
+          const label = `${one.symbol}${one.name ? ` ${one.name}` : ""}`;
+          toast.info(`${label} 已在 ${one.market} 观察池中`);
+        } else {
+          toast.info(`所选 ${res.already_exists_count} 只标的均已在观察池中`, {
+            description:
+              res.invalid_count > 0 ? `另有 ${res.invalid_count} 只代码无效已忽略` : undefined,
+          });
+        }
+      }
+
+      if (res.invalid_count > 0 && res.added_count > 0) {
+        toast.warning(`${res.invalid_count} 只代码格式无效未添加`, {
+          description: res.invalid.map((x) => x.symbol).join(" · "),
+        });
+      }
+
       await fetchOnce();
       onDataChanged?.();
     } catch (err) {
-      setActionMsg({ tone: "err", text: err instanceof Error ? err.message : String(err) });
+      toast.error(err instanceof Error ? err.message : String(err));
     } finally {
       setActionBusy(null);
     }
@@ -158,20 +209,62 @@ export function LiveMonitorView({
 
   const handleRemoveWatchlist = async (sym: string) => {
     setRemovingSymbol(sym);
-    setActionMsg(null);
     try {
       const res = await api.removeWatchlistSymbol(sym);
-      setActionMsg({
-        tone: "ok",
-        text: `已从 ${res.market} 观察池移除 ${res.symbol}${res.name ? ` ${res.name}` : ""}（剩余 ${res.total_count} 只）`,
+      const label = `${res.symbol}${res.name ? ` ${res.name}` : ""}`;
+      setSelectedSymbols((prev) => prev.filter((s) => s !== sym));
+      toast.success(`已从 ${res.market} 观察池移除 ${label}`, {
+        description: `剩余 ${res.total_count} 只标的`,
       });
       await fetchOnce();
       onDataChanged?.();
     } catch (err) {
-      setActionMsg({ tone: "err", text: err instanceof Error ? err.message : String(err) });
+      toast.error(err instanceof Error ? err.message : String(err));
     } finally {
       setRemovingSymbol(null);
     }
+  };
+
+  const handleBatchRemoveWatchlist = async () => {
+    if (selectedSymbols.length === 0) return;
+    setActionBusy("watch_batch_remove");
+    try {
+      const res = await api.batchRemoveWatchlist(selectedSymbols);
+      setSelectedSymbols([]);
+      setConfirmBatchDelete(false);
+      if (res.removed_count > 0) {
+        const preview = res.removed
+          .slice(0, 4)
+          .map((x) => x.symbol)
+          .join(" · ");
+        toast.success(`已批量移除 ${res.removed_count} 只观察标的`, {
+          description: `${preview}${res.removed.length > 4 ? " 等" : ""} · 剩余 ${res.total_count} 只`,
+        });
+      } else {
+        toast.info("所选标的已不在观察池中");
+      }
+      await fetchOnce();
+      onDataChanged?.();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err));
+    } finally {
+      setActionBusy(null);
+    }
+  };
+
+  const toggleSelectSymbol = (sym: string) => {
+    setConfirmBatchDelete(false);
+    setSelectedSymbols((prev) =>
+      prev.includes(sym) ? prev.filter((s) => s !== sym) : [...prev, sym]
+    );
+  };
+
+  const toggleManageMode = () => {
+    setConfirmBatchDelete(false);
+    setManageMode((prev) => {
+      if (prev) setSelectedSymbols([]);
+      return !prev;
+    });
   };
 
   useEffect(() => {
@@ -228,6 +321,58 @@ export function LiveMonitorView({
     }
     return groups;
   }, [snapshot]);
+
+  const filteredGroupedWatchlist = useMemo(() => {
+    const q = watchFilter.trim().toLowerCase();
+    const out: Record<"HK" | "US" | "CN", MonitorSnapshot["watchlist"]> = { HK: [], US: [], CN: [] };
+    for (const mkt of ["HK", "US", "CN"] as const) {
+      const allItems = groupedWatchlist[mkt] ?? [];
+      out[mkt] = q
+        ? allItems.filter(
+            (w) =>
+              w.symbol.toLowerCase().includes(q) ||
+              (w.name || "").toLowerCase().includes(q)
+          )
+        : allItems;
+    }
+    return out;
+  }, [groupedWatchlist, watchFilter]);
+
+  const visibleWatchlistItems = useMemo(
+    () => [
+      ...filteredGroupedWatchlist.HK,
+      ...filteredGroupedWatchlist.US,
+      ...filteredGroupedWatchlist.CN,
+    ],
+    [filteredGroupedWatchlist]
+  );
+
+  const selectedSet = useMemo(() => new Set(selectedSymbols), [selectedSymbols]);
+
+  // Keep selectedSymbols pruned if watchlist updates externally (e.g. CLI/Feishu removal)
+  useEffect(() => {
+    if (!snapshot || selectedSymbols.length === 0) return;
+    const activeSyms = new Set(snapshot.watchlist.map((w) => w.symbol));
+    setSelectedSymbols((prev) => {
+      const next = prev.filter((s) => activeSyms.has(s));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [snapshot]);
+
+  const selectedBreakdown = useMemo(() => {
+    const counts = { HK: 0, US: 0, CN: 0 };
+    for (const item of snapshot?.watchlist ?? []) {
+      if (selectedSet.has(item.symbol) && item.market in counts) {
+        counts[item.market as "HK" | "US" | "CN"] += 1;
+      }
+    }
+    return counts;
+  }, [snapshot, selectedSet]);
+
+  const uncachedVisibleSymbols = useMemo(
+    () => visibleWatchlistItems.filter((w) => !w.cached_period).map((w) => w.symbol),
+    [visibleWatchlistItems]
+  );
 
   const modeBadge =
     snapshot?.execution_mode === "live"
@@ -362,76 +507,178 @@ export function LiveMonitorView({
         </div>
 
         {externalMon && (
-          <div className="flex items-center gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
-            <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
-            <span>
-              检测到外部监控进程（来源: {externalMon.source} · PID {externalMon.pid} · 模式 {externalMon.mode}）已占用账号唯一行情 WebSocket，本看板自动切换为只读实时观测模式。
-            </span>
-          </div>
-        )}
-
-        {actionMsg && (
-          <div
-            className={`rounded-lg border px-3 py-2 text-xs ${
-              actionMsg.tone === "ok"
-                ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-200"
-                : "border-rose-500/35 bg-rose-500/10 text-rose-200"
-            }`}
-          >
-            {actionMsg.text}
-          </div>
+          <Alert tone="warning" compact>
+            检测到外部监控进程（来源: {externalMon.source} · PID {externalMon.pid} · 模式 {externalMon.mode}）已占用账号唯一行情 WebSocket，本看板自动切换为只读实时观测模式。
+          </Alert>
         )}
       </div>
 
       {/* Watchlist Management Toolbar (Unified with CLI `cairn watchlist` & Feishu `/watch`) */}
-      <div className="rounded-xl border border-slate-800/80 bg-[#0d1424]/95 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-2.5 flex-1 min-w-[280px]">
-          <span className="text-xs font-semibold text-slate-200 shrink-0">管理三地观察池</span>
-          <SymbolInput
-            className="w-64"
-            inputClassName="py-1.5"
-            value={newWatchSymbol}
-            symbolName={newWatchName || symbolNames?.[newWatchSymbol.trim().toUpperCase()]}
-            onChange={(val) => {
-              setNewWatchSymbol(val);
-              setNewWatchName("");
-            }}
-            onSelectItem={(item) => {
-              setNewWatchSymbol(item.symbol);
-              setNewWatchName(item.name);
-              if (item.name) onResolveSymbolName?.(item.symbol, item.name);
-            }}
-            onCatalogSynced={onDataChanged}
-            placeholder="搜索代码或名称添加，如 工业富联 / NVDA / 腾讯"
-          />
-          <button
-            type="button"
-            disabled={actionBusy === "watch_add" || !newWatchSymbol.trim()}
-            onClick={() => void handleAddWatchlist()}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-cyan-500/20 border border-cyan-500/40 px-3 py-1.5 text-xs font-semibold text-cyan-200 hover:bg-cyan-500/30 disabled:opacity-45 transition cursor-pointer"
-          >
-            {actionBusy === "watch_add" ? (
-              <Loader2 className="w-3.5 h-3.5 animate-spin" />
-            ) : (
-              <Plus className="w-3.5 h-3.5" />
-            )}
-            添加到观察池
-          </button>
-          <span className="text-[11px] text-slate-500 hidden xl:inline">
-            自动按代码后缀归类 HK / US / CN，与 CLI <code className="text-slate-400">cairn watchlist</code> 及飞书 <code className="text-slate-400">/watch</code> 共享
-          </span>
+      <div className="rounded-xl border border-slate-800/80 bg-[#0d1424]/95 px-4 py-3 space-y-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-2.5 flex-1 min-w-[280px]">
+            <span className="text-xs font-semibold text-slate-200 shrink-0">管理三地观察池</span>
+            <SymbolMultiInput
+              className="flex-1 min-w-[260px] max-w-xl"
+              symbols={newWatchSymbols}
+              symbolNames={{ ...symbolNames, ...pendingWatchNames }}
+              onChange={setNewWatchSymbols}
+              onResolveName={(sym, name) => {
+                setPendingWatchNames((prev) => ({ ...prev, [sym]: name }));
+                onResolveSymbolName?.(sym, name);
+              }}
+              onCatalogSynced={onDataChanged}
+              placeholder="搜索并多选添加，如 工业富联 / NVDA / 腾讯（支持逗号粘贴多代码）"
+            />
+            <button
+              type="button"
+              disabled={actionBusy === "watch_add" || newWatchSymbols.length === 0}
+              onClick={() => void handleBatchAddWatchlist()}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-cyan-500/20 border border-cyan-500/40 px-3 py-1.5 text-xs font-semibold text-cyan-200 hover:bg-cyan-500/30 disabled:opacity-45 transition cursor-pointer shrink-0"
+            >
+              {actionBusy === "watch_add" ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Plus className="w-3.5 h-3.5" />
+              )}
+              {newWatchSymbols.length > 1
+                ? `批量添加 (${newWatchSymbols.length})`
+                : "添加到观察池"}
+            </button>
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            <div className="relative w-52">
+              <Search className="w-3.5 h-3.5 text-slate-500 pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                value={watchFilter}
+                onChange={(e) => setWatchFilter(e.target.value)}
+                placeholder="筛选观察池标的或名称..."
+                className="w-full rounded-lg border border-slate-700/80 bg-slate-900/90 pl-8 pr-3 py-1.5 text-xs text-slate-100 placeholder:text-slate-500 focus:border-cyan-500 focus:outline-none"
+              />
+            </div>
+            <button
+              type="button"
+              onClick={toggleManageMode}
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition cursor-pointer ${
+                manageMode
+                  ? "border-cyan-500/45 bg-cyan-500/15 text-cyan-200 hover:bg-cyan-500/25"
+                  : "border-slate-700 bg-slate-900 text-slate-300 hover:text-slate-100 hover:bg-slate-800"
+              }`}
+            >
+              {manageMode ? <X className="w-3.5 h-3.5" /> : <CheckSquare className="w-3.5 h-3.5" />}
+              {manageMode ? "退出管理" : "批量管理"}
+            </button>
+          </div>
         </div>
 
-        <div className="relative w-56">
-          <Search className="w-3.5 h-3.5 text-slate-500 pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2" />
-          <input
-            type="text"
-            value={watchFilter}
-            onChange={(e) => setWatchFilter(e.target.value)}
-            placeholder="筛选观察池标的或名称..."
-            className="w-full rounded-lg border border-slate-700/80 bg-slate-900/90 pl-8 pr-3 py-1.5 text-xs text-slate-100 placeholder:text-slate-500 focus:border-cyan-500 focus:outline-none"
-          />
-        </div>
+        {/* Unified Batch Management Bar */}
+        {manageMode && (
+          <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-lg border border-cyan-500/25 bg-cyan-500/8 px-3 py-2 text-xs">
+            <div className="flex flex-wrap items-center gap-2.5">
+              <span className="font-semibold text-cyan-200 font-mono-num">
+                已选 {selectedSymbols.length} 只
+              </span>
+              {selectedSymbols.length > 0 && (
+                <span className="text-[11px] text-slate-400 font-mono-num">
+                  HK {selectedBreakdown.HK} · US {selectedBreakdown.US} · CN {selectedBreakdown.CN}
+                </span>
+              )}
+              <span className="text-slate-700">|</span>
+              <button
+                type="button"
+                onClick={() => {
+                  setConfirmBatchDelete(false);
+                  const allVisible = visibleWatchlistItems.map((w) => w.symbol);
+                  const allSelected =
+                    allVisible.length > 0 && allVisible.every((s) => selectedSet.has(s));
+                  if (allSelected) {
+                    const visibleSet = new Set(allVisible);
+                    setSelectedSymbols((prev) => prev.filter((s) => !visibleSet.has(s)));
+                  } else {
+                    setSelectedSymbols((prev) => Array.from(new Set([...prev, ...allVisible])));
+                  }
+                }}
+                className="text-[11px] text-cyan-300 hover:text-cyan-200 cursor-pointer"
+              >
+                {visibleWatchlistItems.length > 0 &&
+                visibleWatchlistItems.every((w) => selectedSet.has(w.symbol))
+                  ? `取消全选可见 (${visibleWatchlistItems.length})`
+                  : `全选当前可见 (${visibleWatchlistItems.length})`}
+              </button>
+              {uncachedVisibleSymbols.length > 0 && (
+                <>
+                  <span className="text-slate-700">·</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setConfirmBatchDelete(false);
+                      setSelectedSymbols((prev) =>
+                        Array.from(new Set([...prev, ...uncachedVisibleSymbols]))
+                      );
+                    }}
+                    className="text-[11px] text-amber-300 hover:text-amber-200 cursor-pointer"
+                  >
+                    选无缓存 ({uncachedVisibleSymbols.length})
+                  </button>
+                </>
+              )}
+              {selectedSymbols.length > 0 && (
+                <>
+                  <span className="text-slate-700">·</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setConfirmBatchDelete(false);
+                      setSelectedSymbols([]);
+                    }}
+                    className="text-[11px] text-slate-400 hover:text-slate-200 cursor-pointer"
+                  >
+                    清空已选
+                  </button>
+                </>
+              )}
+            </div>
+
+            <div className="flex items-center gap-2">
+              {confirmBatchDelete && selectedSymbols.length > 0 ? (
+                <>
+                  <button
+                    type="button"
+                    disabled={actionBusy === "watch_batch_remove"}
+                    onClick={() => void handleBatchRemoveWatchlist()}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-rose-500/25 border border-rose-500/50 px-3 py-1 text-xs font-semibold text-rose-100 hover:bg-rose-500/35 disabled:opacity-50 transition cursor-pointer"
+                  >
+                    {actionBusy === "watch_batch_remove" ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Trash2 className="w-3.5 h-3.5" />
+                    )}
+                    确认移除 {selectedSymbols.length} 只
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmBatchDelete(false)}
+                    className="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-xs text-slate-300 hover:bg-slate-800 cursor-pointer"
+                  >
+                    取消
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  disabled={selectedSymbols.length === 0 || actionBusy === "watch_batch_remove"}
+                  onClick={() => setConfirmBatchDelete(true)}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-rose-500/15 border border-rose-500/35 px-3 py-1 text-xs font-semibold text-rose-200 hover:bg-rose-500/25 disabled:opacity-40 transition cursor-pointer"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  批量移除 ({selectedSymbols.length})
+                </button>
+              )}
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Three-Market Watchlist Matrix */}
@@ -439,26 +686,57 @@ export function LiveMonitorView({
         {(["HK", "US", "CN"] as const).map((mkt) => {
           const allItems = groupedWatchlist[mkt] ?? [];
           const q = watchFilter.trim().toLowerCase();
-          const items = q
-            ? allItems.filter(
-                (w) =>
-                  w.symbol.toLowerCase().includes(q) ||
-                  (w.name || "").toLowerCase().includes(q)
-              )
-            : allItems;
+          const items = filteredGroupedWatchlist[mkt];
           const mktTitle = mkt === "HK" ? "港股观察池 (HK)" : mkt === "US" ? "美股观察池 (US)" : "A 股观察池 (CN · 15m 延迟)";
+          const mktSelectedCount = items.filter((w) => selectedSet.has(w.symbol)).length;
+          const allMktSelected = items.length > 0 && mktSelectedCount === items.length;
           return (
             <div key={mkt} className="rounded-xl border border-slate-800/80 bg-[#0d1424] p-4 space-y-3">
-              <div className="flex items-center justify-between border-b border-slate-800/70 pb-2.5">
-                <div className="flex items-center gap-2">
-                  <span className={`px-1.5 py-0.5 rounded border text-[10px] font-semibold ${marketBadgeStyle(mkt)}`}>
+              <div className="flex items-center justify-between gap-2 border-b border-slate-800/70 pb-2.5">
+                <div className="flex items-center gap-2 min-w-0">
+                  <span className={`px-1.5 py-0.5 rounded border text-[10px] font-semibold shrink-0 ${marketBadgeStyle(mkt)}`}>
                     {mkt}
                   </span>
-                  <h3 className="text-xs font-semibold text-slate-100">{mktTitle}</h3>
+                  <h3 className="text-xs font-semibold text-slate-100 truncate">{mktTitle}</h3>
                 </div>
-                <span className="text-[11px] text-slate-500 font-mono-num">
-                  {q ? `${items.length} / ${allItems.length} 只` : `${allItems.length} 只`}
-                </span>
+                <div className="flex items-center gap-2 shrink-0">
+                  {manageMode ? (
+                    <button
+                      type="button"
+                      disabled={items.length === 0}
+                      onClick={() => {
+                        setConfirmBatchDelete(false);
+                        const mktSyms = items.map((w) => w.symbol);
+                        if (allMktSelected) {
+                          const mktSet = new Set(mktSyms);
+                          setSelectedSymbols((prev) => prev.filter((s) => !mktSet.has(s)));
+                        } else {
+                          setSelectedSymbols((prev) => Array.from(new Set([...prev, ...mktSyms])));
+                        }
+                      }}
+                      className="text-[11px] font-medium text-cyan-400 hover:text-cyan-300 disabled:opacity-40 cursor-pointer"
+                    >
+                      {allMktSelected ? "取消全选" : "全选本列"}
+                    </button>
+                  ) : (
+                    allItems.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setManageMode(true)}
+                        className="text-[11px] text-slate-400 hover:text-cyan-300 transition cursor-pointer"
+                      >
+                        管理
+                      </button>
+                    )
+                  )}
+                  <span className="text-[11px] text-slate-500 font-mono-num">
+                    {manageMode && mktSelectedCount > 0
+                      ? `${mktSelectedCount} / ${items.length} 只`
+                      : q
+                      ? `${items.length} / ${allItems.length} 只`
+                      : `${allItems.length} 只`}
+                  </span>
+                </div>
               </div>
 
               <div className="space-y-2 max-h-[460px] overflow-y-auto pr-1">
@@ -469,25 +747,46 @@ export function LiveMonitorView({
                 ) : (
                   items.map((w) => {
                     const isDeleting = removingSymbol === w.symbol;
+                    const isChecked = selectedSet.has(w.symbol);
                     return (
                       <div
                         key={w.symbol}
-                        className="group rounded-lg border border-slate-800/80 bg-slate-900/55 px-3 py-2.5 flex items-center justify-between gap-2 hover:border-slate-700 transition"
+                        onClick={manageMode ? () => toggleSelectSymbol(w.symbol) : undefined}
+                        className={`group rounded-lg border px-3 py-2.5 flex items-center justify-between gap-2 transition ${
+                          manageMode ? "cursor-pointer select-none" : ""
+                        } ${
+                          manageMode && isChecked
+                            ? "border-cyan-500/45 bg-cyan-500/10"
+                            : "border-slate-800/80 bg-slate-900/55 hover:border-slate-700"
+                        }`}
                       >
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-2">
-                            <span className="font-mono-num text-xs font-semibold text-slate-100">{w.symbol}</span>
-                            {w.name && <span className="text-[11px] text-slate-400 truncate">{w.name}</span>}
-                            {w.cn_hard_locked && (
-                              <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/10 text-amber-300 border border-amber-500/25 shrink-0">
-                                只读
-                              </span>
-                            )}
-                          </div>
-                          <div className="text-[11px] text-slate-500 font-mono-num mt-0.5">
-                            {w.cached_period
-                              ? `${w.cached_period} · ${w.bar_count.toLocaleString()} bars · ${formatIsoShort(w.latest_bar_ts)}`
-                              : "尚未同步本地缓存"}
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          {manageMode && (
+                            <span
+                              className={`inline-flex h-4 w-4 shrink-0 items-center justify-center rounded border transition ${
+                                isChecked
+                                  ? "border-cyan-400 bg-cyan-500/25 text-cyan-200"
+                                  : "border-slate-600 bg-slate-950/70"
+                              }`}
+                            >
+                              {isChecked && <Check className="w-3 h-3" />}
+                            </span>
+                          )}
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-2">
+                              <span className="font-mono-num text-xs font-semibold text-slate-100">{w.symbol}</span>
+                              {w.name && <span className="text-[11px] text-slate-400 truncate">{w.name}</span>}
+                              {w.cn_hard_locked && (
+                                <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/10 text-amber-300 border border-amber-500/25 shrink-0">
+                                  只读
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-[11px] text-slate-500 font-mono-num mt-0.5">
+                              {w.cached_period
+                                ? `${w.cached_period} · ${w.bar_count.toLocaleString()} bars · ${formatIsoShort(w.latest_bar_ts)}`
+                                : "尚未同步本地缓存"}
+                            </div>
                           </div>
                         </div>
                         <div className="flex items-center gap-2 shrink-0">
@@ -498,32 +797,35 @@ export function LiveMonitorView({
                             {w.cached_period && (
                               <button
                                 type="button"
-                                onClick={() =>
+                                onClick={(e) => {
+                                  e.stopPropagation();
                                   onInspectSignal({
                                     symbol: w.symbol,
                                     period: w.cached_period as Period,
-                                  })
-                                }
+                                  });
+                                }}
                                 className="text-[11px] text-cyan-400 hover:text-cyan-300 inline-flex items-center gap-0.5 cursor-pointer"
                               >
                                 看图 <ArrowUpRight className="w-3 h-3" />
                               </button>
                             )}
                           </div>
-                          <button
-                            type="button"
-                            disabled={isDeleting}
-                            onClick={() => void handleRemoveWatchlist(w.symbol)}
-                            title={`从观察池移除 ${w.symbol}`}
-                            aria-label={`移除 ${w.symbol}`}
-                            className="p-1.5 rounded-md text-slate-500 hover:text-rose-300 hover:bg-rose-500/15 opacity-70 group-hover:opacity-100 disabled:opacity-40 transition cursor-pointer"
-                          >
-                            {isDeleting ? (
-                              <Loader2 className="w-3.5 h-3.5 animate-spin text-rose-400" />
-                            ) : (
-                              <Trash2 className="w-3.5 h-3.5" />
-                            )}
-                          </button>
+                          {!manageMode && (
+                            <button
+                              type="button"
+                              disabled={isDeleting}
+                              onClick={() => void handleRemoveWatchlist(w.symbol)}
+                              title={`从观察池移除 ${w.symbol}`}
+                              aria-label={`移除 ${w.symbol}`}
+                              className="p-1.5 rounded-md text-slate-500 hover:text-rose-300 hover:bg-rose-500/15 opacity-70 group-hover:opacity-100 disabled:opacity-40 transition cursor-pointer"
+                            >
+                              {isDeleting ? (
+                                <Loader2 className="w-3.5 h-3.5 animate-spin text-rose-400" />
+                              ) : (
+                                <Trash2 className="w-3.5 h-3.5" />
+                              )}
+                            </button>
+                          )}
                         </div>
                       </div>
                     );

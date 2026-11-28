@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import uuid
 from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import asdict
@@ -34,8 +35,10 @@ from cairn.data.catalog import suggest_symbols_online, sync_symbol_catalog
 from cairn.data.quota import QuotaBudgetExceededError, StateDatabase, make_history_kline_limiter
 from cairn.data.storage import MARKET_TIMEZONES, MarketDataStore
 from cairn.data.syncer import HistorySyncer, SyncReport
-from cairn.service.ai_service import AiService
+from cairn.data.tushare import MacroDataStore
+from cairn.service.ai_service import AiService, evaluate_ai_analyses_history
 from cairn.service.auth_service import AuthService
+from cairn.service.backup_service import BackupService
 from cairn.service.news_service import NewsService
 from cairn.service.runtime_manager import RuntimeManager
 from cairn.service.watchlist_service import WatchlistService
@@ -46,6 +49,8 @@ from cairn.web.schemas import (
     BacktestBatchRequest,
     BacktestCompareStrategiesRequest,
     BacktestRunRequest,
+    BackupRunRequest,
+    BackupScheduleRequest,
     CatalogSyncRequest,
     ConnectionPrefsRequest,
     GridSearchRequest,
@@ -56,6 +61,8 @@ from cairn.web.schemas import (
     SyncRequest,
     TokenConfigRequest,
     WatchlistAddRequest,
+    WatchlistBatchAddRequest,
+    WatchlistBatchRemoveRequest,
 )
 
 
@@ -287,6 +294,7 @@ def create_app(
     runtime_manager: RuntimeManager | None = None,
     news_service: NewsService | None = None,
     ai_service: AiService | None = None,
+    backup_service: BackupService | None = None,
     syncer_factory: Callable[[], Awaitable[HistorySyncer]] | None = None,
     auto_start_monitor: bool = False,
     auto_monitor_mode: ExecutionMode = ExecutionMode.SIGNAL_ONLY,
@@ -299,6 +307,7 @@ def create_app(
     eff_env_path = env_path if env_path is not None else cfg.env_file_path
     db = state_db or StateDatabase(cfg.cairn_data_dir / "cairn_state.sqlite")
     data_store = store or MarketDataStore(cfg.cairn_data_dir, db)
+    macro_store = MacroDataStore(cfg.cairn_data_dir)
     static_dist = dist_dir if dist_dir is not None else _default_dist_dir()
 
     # Lazily initialized HTTP-only HistorySyncer (never steals `monitor`'s single WebSocket)
@@ -333,6 +342,7 @@ def create_app(
     news_svc_holder["instance"] = news_svc
     ai_svc = ai_service or AiService.from_auth_service(auth_svc)
     watchlist_svc = WatchlistService(universe_path=eff_universe_path, state_db=db)
+    backup_svc = backup_service or BackupService(cfg)
 
     runtime_mgr = runtime_manager or RuntimeManager(
         auth_service=auth_svc,
@@ -342,11 +352,13 @@ def create_app(
         strategies_path=eff_strategies_path,
         ai_service=ai_svc,
         watchlist_service=watchlist_svc,
+        backup_service=backup_svc,
     )
     if runtime_manager is not None and ai_service is not None:
         runtime_mgr.ai_service = ai_svc
     if runtime_manager is not None:
         runtime_mgr.watchlist_service = watchlist_svc
+        runtime_mgr.backup_service = backup_svc
 
     async def _get_syncer() -> HistorySyncer:
         if cached_syncer["instance"] is not None:
@@ -478,8 +490,19 @@ def create_app(
             )
         return bars, sync_info
 
+    shutdown_event = asyncio.Event()
+    shutdown_loop: dict[str, asyncio.AbstractEventLoop | None] = {"loop": None}
+
+    def _signal_shutdown() -> None:
+        loop = shutdown_loop["loop"]
+        if loop is not None and loop.is_running():
+            loop.call_soon_threadsafe(shutdown_event.set)
+        else:
+            shutdown_event.set()
+
     @asynccontextmanager
     async def _lifespan(_app: FastAPI):
+        shutdown_loop["loop"] = asyncio.get_running_loop()
         if auto_start_monitor:
             try:
                 await runtime_mgr.start_monitor(
@@ -496,6 +519,7 @@ def create_app(
         try:
             yield
         finally:
+            shutdown_event.set()
             await runtime_mgr.shutdown()
             await auth_svc.cancel_oauth_flow()
 
@@ -506,6 +530,8 @@ def create_app(
         redoc_url=None,
         lifespan=_lifespan,
     )
+    app.state.shutdown_event = shutdown_event
+    app.state.signal_shutdown = _signal_shutdown
 
     @app.exception_handler(CairnDomainError)
     async def _domain_error_handler(_request: Request, exc: CairnDomainError) -> JSONResponse:
@@ -1168,7 +1194,7 @@ def create_app(
     async def analyze_with_ai(req: AiAnalyzeRequest) -> dict[str, Any]:
         sym = req.symbol.upper().strip()
         try:
-            Market.from_symbol(sym)
+            market = Market.from_symbol(sym)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -1216,6 +1242,9 @@ def create_app(
                 detail=f"既无 {sym} 的本地 K 线缓存也未能获取到长桥资讯，请先完成 Longbridge 授权或同步数据。",
             )
 
+        st = db.get_static(sym)
+        lot_size = st.lot_size if st else None
+
         try:
             report = await ai_svc.analyze_symbol_intel(
                 symbol=sym,
@@ -1226,13 +1255,78 @@ def create_app(
                 market_temperatures=intel.get("market_temperatures", {}),
                 model=req.model,
                 thinking_level=req.thinking_level,
+                lot_size=lot_size,
+                run_backtest=req.run_backtest,
             )
         except Exception as exc:
             raise HTTPException(status_code=502, detail=f"AI 研判调用失败：{exc}") from exc
 
+        analysis_id = uuid.uuid4().hex[:16]
+        report["analysis_id"] = analysis_id
+        vp_snap = report.get("volume_price_snapshot") or {}
+        key_levels = report.get("key_levels") or {}
+        bt_ver = report.get("backtest_verification") or {}
+        bt_strats = bt_ver.get("strategies") or []
+        best_bt_ret = bt_strats[0].get("total_return_pct") if bt_strats else None
+
+        try:
+            db.log_ai_analysis(
+                {
+                    "analysis_id": analysis_id,
+                    "symbol": sym,
+                    "market": market.value,
+                    "period": req.period.value,
+                    "session": req.session.value,
+                    "provider": report.get("provider", ""),
+                    "model": report.get("model", ""),
+                    "thinking_level": report.get("thinking_level", ""),
+                    "verdict": report.get("verdict", "NEUTRAL"),
+                    "verdict_label": report.get("verdict_label", ""),
+                    "confidence": report.get("confidence", 0.5),
+                    "sentiment_score": report.get("sentiment_score", 0.0),
+                    "headline": report.get("headline", ""),
+                    "base_price": vp_snap.get("latest_close"),
+                    "base_bar_ts": vp_snap.get("latest_timestamp"),
+                    "support_level": key_levels.get("support"),
+                    "resistance_level": key_levels.get("resistance"),
+                    "recommended_strategy": (report.get("recommended_strategy") or {}).get("type", ""),
+                    "backtest_top_strategy": bt_ver.get("best_strategy") or "",
+                    "backtest_best_return_pct": best_bt_ret,
+                    "payload": {
+                        "volume_price_diagnosis": report.get("volume_price_diagnosis", ""),
+                        "recommended_strategy": report.get("recommended_strategy"),
+                        "risks": report.get("risks", []),
+                    },
+                    "created_at": report.get("generated_at"),
+                }
+            )
+        except Exception:
+            pass
+
         if sync_info is not None:
             report["sync_info"] = sync_info
         return report
+
+    @app.get("/api/ai/history")
+    async def get_ai_history(
+        symbol: str | None = None,
+        period: str | None = None,
+        limit: int = Query(default=50, ge=1, le=200),
+    ) -> dict[str, Any]:
+        sym = symbol.upper().strip() if symbol and symbol.strip() else None
+        rows = db.list_ai_analyses(symbol=sym, period=period, limit=limit)
+        return await asyncio.to_thread(evaluate_ai_analyses_history, rows, data_store)
+
+    @app.get("/api/macro/csi300-etf-ratio")
+    async def get_csi300_etf_ratio(
+        start: str | None = None,
+        end: str | None = None,
+    ) -> dict[str, Any]:
+        return await asyncio.to_thread(
+            macro_store.build_csi300_etf_ratio_report,
+            start_date=start,
+            end_date=end,
+        )
 
     @app.post("/api/backtest/run")
     async def run_backtest(req: BacktestRunRequest) -> dict[str, Any]:
@@ -1655,6 +1749,28 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    @app.post("/api/watchlist/batch")
+    async def batch_add_watchlist_symbols(req: WatchlistBatchAddRequest) -> dict[str, Any]:
+        try:
+            res = await asyncio.to_thread(
+                watchlist_svc.add_symbols,
+                [{"symbol": it.symbol, "name": it.name} for it in req.items],
+                session=req.session,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if res["added_count"] == 0 and res["already_exists_count"] == 0 and res["invalid_count"] > 0:
+            reasons = "；".join(item["reason"] for item in res["invalid"][:3])
+            raise HTTPException(status_code=400, detail=reasons)
+        return res
+
+    @app.post("/api/watchlist/batch-remove")
+    async def batch_remove_watchlist_symbols(req: WatchlistBatchRemoveRequest) -> dict[str, Any]:
+        try:
+            return await asyncio.to_thread(watchlist_svc.remove_symbols, req.symbols)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @app.delete("/api/watchlist/{symbol}")
     async def delete_watchlist_symbol(symbol: str) -> dict[str, Any]:
         try:
@@ -1706,16 +1822,73 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    # --- Google Drive Cloud Incremental Backup (rclone + macOS launchd, 0 AI) ---
+
+    @app.get("/api/backup/status")
+    async def backup_status(
+        include_remote: bool = Query(default=False, description="是否向 Google Drive 实时查询剩余空间与云端体积"),
+    ) -> dict[str, Any]:
+        return await asyncio.to_thread(backup_svc.get_status, include_remote=include_remote)
+
+    @app.post("/api/backup/run")
+    async def backup_run(req: BackupRunRequest) -> dict[str, Any]:
+        try:
+            if req.background:
+                return await asyncio.to_thread(
+                    backup_svc.start_backup_background,
+                    source="web",
+                    remote=req.remote,
+                    data_only=req.data_only,
+                    mirror=req.mirror,
+                    dry_run=req.dry_run,
+                )
+            return await asyncio.to_thread(
+                backup_svc.run_backup,
+                source="web",
+                remote=req.remote,
+                data_only=req.data_only,
+                mirror=req.mirror,
+                dry_run=req.dry_run,
+            )
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/backup/schedule")
+    async def backup_schedule(req: BackupScheduleRequest) -> dict[str, Any]:
+        try:
+            sched = await asyncio.to_thread(
+                backup_svc.configure_schedule,
+                enabled=req.enabled,
+                interval_hours=req.interval_hours,
+                remote=req.remote,
+                data_only=req.data_only,
+            )
+            return {
+                "schedule": sched,
+                "status": await asyncio.to_thread(backup_svc.get_status, include_remote=False),
+            }
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @app.get("/api/monitor/stream")
     async def monitor_stream(request: Request, interval: float = Query(default=3.0, ge=1.0, le=30.0)) -> StreamingResponse:
         async def _event_gen():
-            while True:
-                if await request.is_disconnected():
-                    break
-                snap = await asyncio.to_thread(_build_monitor_snapshot, 100, 100)
-                payload = json.dumps(snap, ensure_ascii=False)
-                yield f"event: snapshot\ndata: {payload}\n\n"
-                await asyncio.sleep(interval)
+            try:
+                while not shutdown_event.is_set():
+                    if await request.is_disconnected():
+                        break
+                    snap = await asyncio.to_thread(_build_monitor_snapshot, 100, 100)
+                    if shutdown_event.is_set():
+                        break
+                    payload = json.dumps(snap, ensure_ascii=False)
+                    yield f"event: snapshot\ndata: {payload}\n\n"
+                    try:
+                        await asyncio.wait_for(shutdown_event.wait(), timeout=interval)
+                        break
+                    except asyncio.TimeoutError:
+                        pass
+            except asyncio.CancelledError:
+                return
 
         return StreamingResponse(
             _event_gen(),

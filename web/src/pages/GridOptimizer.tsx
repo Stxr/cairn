@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useState } from "react";
-import { AlertTriangle, ArrowUpRight, CloudDownload, Flame, Grid3X3, Loader2, Sparkles } from "lucide-react";
+import { ArrowUpRight, Flame, Grid3X3, Loader2, Sparkles } from "lucide-react";
 import { GridHeatmapChart } from "../components/charts/GridHeatmapChart";
 import { Select, type SelectOption } from "../components/ui/Select";
 import { SymbolInput } from "../components/ui/SymbolInput";
+import { toast } from "../components/ui/Toast";
 import { api, formatSignedPct } from "../lib/api";
 import type {
   AdjustMode,
@@ -11,7 +12,6 @@ import type {
   GridSearchResponse,
   Period,
   StrategyMeta,
-  SyncInfo,
   TradeSessionFilter,
   UniverseSymbolItem,
   WorkbenchPreset,
@@ -153,15 +153,11 @@ export function GridOptimizer({
   const [baseParams, setBaseParams] = useState<Record<string, number>>({});
 
   const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [syncNotice, setSyncNotice] = useState<SyncInfo | null>(null);
   const [result, setResult] = useState<GridSearchResponse | null>(null);
 
   const handleRunGrid = async () => {
     if (!symbol || !xParam || xVals.length === 0) return;
     setLoading(true);
-    setError(null);
-    setSyncNotice(null);
     try {
       const daysVal = daysPreset === "all" ? null : Number(daysPreset);
       const res = await api.runGridSearch({
@@ -183,11 +179,17 @@ export function GridOptimizer({
       });
       setResult(res);
       if (res.sync_info?.synced) {
-        setSyncNotice(res.sync_info);
+        toast.success(
+          `已自动同步 ${res.sync_info.fetched_bars.toLocaleString()} 根 K 线并完成网格寻优`,
+          {
+            description: `${res.sync_info.api_calls} 次 API · 已写入本地缓存`,
+            duration: 5000,
+          }
+        );
         onDataChanged?.();
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      toast.error(err instanceof Error ? err.message : String(err));
     } finally {
       setLoading(false);
     }
@@ -426,22 +428,6 @@ export function GridOptimizer({
 
       {/* Right Visualization & Ranking Area */}
       <div className="xl:col-span-8 space-y-5 min-w-0">
-        {syncNotice && (
-          <div className="flex items-start gap-2.5 rounded-xl border border-emerald-500/35 bg-emerald-500/10 px-4 py-3 text-xs text-emerald-200">
-            <CloudDownload className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
-            <span>
-              已自动同步 <strong className="font-mono-num">{syncNotice.fetched_bars.toLocaleString()}</strong> 根 K 线并完成网格寻优。
-            </span>
-          </div>
-        )}
-
-        {error && (
-          <div className="flex items-start gap-2.5 rounded-xl border border-rose-500/35 bg-rose-500/10 px-4 py-3 text-xs text-rose-200">
-            <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
-            <span>{error}</span>
-          </div>
-        )}
-
         {result ? (
           <>
             {/* Best Parameter Highlight Card */}

@@ -11,6 +11,7 @@ import {
   Stethoscope,
 } from "lucide-react";
 import { AuthConnectModal } from "./components/AuthConnectModal";
+import { ToastViewport, toast } from "./components/ui/Toast";
 import { api, setAuthRequiredHandler } from "./lib/api";
 import { BacktestWorkbench } from "./pages/BacktestWorkbench";
 import { CacheQuotaView } from "./pages/CacheQuotaView";
@@ -59,7 +60,7 @@ export default function App() {
     setResolvedNames((prev) => (prev[sym] === cleanName ? prev : { ...prev, [sym]: cleanName }));
   }, []);
 
-  const loadBootstrap = useCallback(async () => {
+  const loadBootstrap = useCallback(async (notify = false) => {
     setRefreshing(true);
     try {
       const [ov, ca, qo, st, au] = await Promise.all([
@@ -74,8 +75,13 @@ export default function App() {
       setQuotaData(qo);
       setStrategiesData(st);
       setAuthStatus(au);
-    } catch {
-      // keep existing state on transient error
+      if (notify) {
+        toast.success("已刷新缓存与运行状态", { id: "cairn-bootstrap-refresh" });
+      }
+    } catch (err) {
+      if (notify) {
+        toast.error(err instanceof Error ? err.message : "刷新缓存与元数据失败");
+      }
     } finally {
       setRefreshing(false);
     }
@@ -112,6 +118,11 @@ export default function App() {
       setAuthStatus(nextStatus);
       setAuthModalOpen(false);
       setAuthModalReason(null);
+      toast.success("Longbridge 已连接并热生效", {
+        description: nextStatus.client_id_hint
+          ? `${nextStatus.auth_mode.toUpperCase()} · ${nextStatus.client_id_hint}`
+          : undefined,
+      });
       void loadBootstrap();
     },
     [loadBootstrap]
@@ -223,7 +234,7 @@ export default function App() {
             )}
             <button
               type="button"
-              onClick={() => void loadBootstrap()}
+              onClick={() => void loadBootstrap(true)}
               title="刷新缓存与元数据"
               className="p-2 rounded-lg border border-slate-800 bg-slate-900/90 text-slate-400 hover:text-slate-100 hover:border-slate-700 transition cursor-pointer"
             >
@@ -328,6 +339,9 @@ export default function App() {
         }}
         onAuthenticated={handleAuthenticated}
       />
+
+      {/* Global Unified Toast Notification Viewport */}
+      <ToastViewport />
     </div>
   );
 }

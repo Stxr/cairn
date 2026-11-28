@@ -353,7 +353,40 @@ export interface AiBacktestStats {
   news_loaded: number;
 }
 
+export interface AiBacktestStrategyRow {
+  rank: number;
+  strategy_type: string;
+  display_name: string;
+  category?: StrategyCategory | string;
+  total_return_pct: number;
+  buy_hold_return_pct: number;
+  alpha_pct: number;
+  sharpe_ratio: number;
+  max_drawdown_pct: number;
+  win_rate_pct: number;
+  profit_factor: number;
+  total_trades: number;
+  closed_round_trips: number;
+  last_signal_side: "BUY" | "SELL" | null;
+  last_signal_ts: string | null;
+  last_signal_price: number | null;
+}
+
+export interface AiBacktestVerification {
+  symbol: string;
+  period: string;
+  bars_count: number;
+  start_ts: string | null;
+  end_ts: string | null;
+  buy_hold_return_pct: number | null;
+  best_strategy: string | null;
+  skipped_reason: string | null;
+  strategies: AiBacktestStrategyRow[];
+  recommended_strategy_metrics?: AiBacktestStrategyRow | null;
+}
+
 export interface AiAnalysisResponse {
+  analysis_id?: string;
   symbol: string;
   period: string;
   provider: string;
@@ -372,9 +405,79 @@ export interface AiAnalysisResponse {
   risks: string[];
   recommended_strategy: { type: string; reason: string };
   volume_price_snapshot: Record<string, number | string | null>;
+  backtest_verification?: AiBacktestVerification | null;
   news_used: number;
   topics_used: number;
   sync_info?: SyncInfo;
+}
+
+export interface AiHistoryEvaluation {
+  status: "HIT" | "MISS" | "NEUTRAL" | "PENDING";
+  hit: boolean | null;
+  bars_elapsed: number;
+  latest_price: number | null;
+  latest_bar_ts: string | null;
+  latest_return_pct: number | null;
+  directional_return_pct: number | null;
+  t1d_return_pct: number | null;
+  t5d_return_pct: number | null;
+  max_up_pct: number | null;
+  max_down_pct: number | null;
+  support_touched: boolean | null;
+  resistance_touched: boolean | null;
+}
+
+export interface AiHistoryItem {
+  analysis_id: string;
+  symbol: string;
+  market: Market;
+  period: string;
+  provider: string;
+  model: string;
+  thinking_level: string;
+  verdict: string;
+  verdict_label: string;
+  confidence: number;
+  sentiment_score: number;
+  headline: string;
+  base_price: number | null;
+  base_bar_ts: string | null;
+  support_level: number | null;
+  resistance_level: number | null;
+  recommended_strategy: string;
+  backtest_top_strategy: string;
+  backtest_best_return_pct: number | null;
+  created_at: string;
+  evaluation: AiHistoryEvaluation;
+}
+
+export interface AiHistoryModelStat {
+  model: string;
+  thinking_level: string;
+  total: number;
+  directional_evaluated: number;
+  hit_count: number;
+  hit_rate_pct: number | null;
+  avg_directional_return_pct: number | null;
+}
+
+export interface AiHistoryResponse {
+  summary: {
+    total_count: number;
+    evaluated_count: number;
+    pending_count: number;
+    directional_evaluated_count: number;
+    neutral_evaluated_count: number;
+    hit_count: number;
+    miss_count: number;
+    hit_rate_pct: number | null;
+    high_conf_evaluated_count: number;
+    high_conf_hit_count: number;
+    high_conf_hit_rate_pct: number | null;
+    avg_directional_return_pct: number | null;
+    by_model: AiHistoryModelStat[];
+  };
+  items: AiHistoryItem[];
 }
 
 export type CompareMetric =
@@ -591,6 +694,36 @@ export interface WatchlistMutationResponse {
   removed?: boolean;
 }
 
+export interface WatchlistBatchEntry {
+  symbol: string;
+  name: string;
+  market: Market;
+}
+
+export interface WatchlistBatchAddResponse {
+  universe_path: string;
+  total_count: number;
+  by_market: Record<string, number>;
+  action: "batch_add";
+  added_count: number;
+  already_exists_count: number;
+  invalid_count: number;
+  added: WatchlistBatchEntry[];
+  already_exists: WatchlistBatchEntry[];
+  invalid: { symbol: string; reason: string }[];
+}
+
+export interface WatchlistBatchRemoveResponse {
+  universe_path: string;
+  total_count: number;
+  by_market: Record<string, number>;
+  action: "batch_remove";
+  removed_count: number;
+  not_found_count: number;
+  removed: WatchlistBatchEntry[];
+  not_found: string[];
+}
+
 export interface WatchlistItem {
   symbol: string;
   name: string;
@@ -634,6 +767,118 @@ export interface MonitorSnapshot {
   };
   signals: SignalLogRecord[];
   orders: OrderLogRecord[];
+}
+
+export interface Csi300EtfMeta {
+  ts_code: string;
+  name: string;
+  short_name: string;
+  count?: number;
+  earliest_date?: string | null;
+  latest_date?: string | null;
+  latest_mv_yi?: number | null;
+  latest_share_yi?: number | null;
+}
+
+export interface Csi300EtfRatioPoint {
+  date: string;
+  etf_total_mv_yi: number;
+  csi300_float_mv_yi: number;
+  csi300_total_mv_yi: number | null;
+  ratio_pct: number;
+  total_mv_ratio_pct: number | null;
+  csi300_close: number | null;
+  csi300_pe_ttm: number | null;
+  breakdown: Record<string, number>;
+}
+
+export interface Csi300EtfRatioResponse {
+  ready: boolean;
+  message: string | null;
+  etfs: Csi300EtfMeta[];
+  summary: {
+    latest_date: string;
+    earliest_date: string;
+    points_count: number;
+    latest_ratio_pct: number;
+    latest_total_mv_ratio_pct: number | null;
+    latest_etf_total_mv_yi: number;
+    latest_csi300_float_mv_yi: number;
+    latest_csi300_close: number | null;
+    latest_csi300_pe_ttm: number | null;
+    percentile_pct: number;
+    max_ratio_pct: number;
+    max_ratio_date: string;
+    min_ratio_pct: number;
+    min_ratio_date: string;
+    delta_20d_pct: number | null;
+    delta_60d_pct: number | null;
+  } | null;
+  series: Csi300EtfRatioPoint[];
+  sync_state?: {
+    current_phase?: string | null;
+    updated_at?: string | null;
+    stats?: {
+      requests?: number;
+      rate_limit_hits?: number;
+      bars_saved?: number;
+    };
+  };
+}
+
+export interface BackupScheduleStatus {
+  supported: boolean;
+  engine: string;
+  label: string;
+  enabled: boolean;
+  plist_exists: boolean;
+  loaded: boolean;
+  interval_hours: number;
+  remote: string;
+  data_only: boolean;
+  plist_path: string;
+  log_path: string;
+  valid_intervals: number[];
+}
+
+export interface BackupStatusResponse {
+  rclone_installed: boolean;
+  rclone_bin: string | null;
+  remote: string;
+  remote_configured: boolean;
+  running: boolean;
+  active_lock: { pid: number; source: string; remote: string; started_at: string } | null;
+  local_data_bytes: number;
+  local_data_mb: number;
+  last_run_at: string | null;
+  last_finished_at: string | null;
+  last_duration_seconds: number | null;
+  last_source: string | null;
+  last_status: "ok" | "error" | "running" | "never" | string;
+  last_error: string | null;
+  sqlite_snapshot_bytes: number | null;
+  log_file: string;
+  schedule: BackupScheduleStatus;
+  quota_total_bytes: number | null;
+  quota_used_bytes: number | null;
+  quota_free_bytes: number | null;
+  backup_bytes: number | null;
+  backup_file_count: number | null;
+  remote_error: string | null;
+}
+
+export interface BackupRunResponse {
+  started?: boolean;
+  already_running?: boolean;
+  message?: string;
+  ok?: boolean;
+  duration_seconds?: number;
+  status?: BackupStatusResponse;
+}
+
+export interface BackupScheduleResponse {
+  schedule: BackupScheduleStatus;
+  status: BackupStatusResponse;
 }
 
 export interface WorkbenchPreset {
