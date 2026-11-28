@@ -32,6 +32,7 @@
 
 - **所有技术设计、协议调研、部署与运维文档统一归档在 [`docs/`](docs/) 目录下**：
   - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)：系统架构、存储模型、三地交易规则与安全边界
+  - [`docs/AGENT_DEPLOY_GUIDE.md`](docs/AGENT_DEPLOY_GUIDE.md)：AI Agent 与新环境从零部署、CLI/凭证必需与可选矩阵及验收 SOP
   - [`docs/WEB_UI.md`](docs/WEB_UI.md)：Web 量化可视化工作台架构、开发流与 API 文档
   - [`docs/LONGBRIDGE_RESEARCH.md`](docs/LONGBRIDGE_RESEARCH.md)：Longbridge OpenAPI / CLI / SDK 5.5.0 限频、配额与实测踩坑参考
   - [`docs/FEISHU_BOT_SETUP.md`](docs/FEISHU_BOT_SETUP.md)：飞书自建应用 OpenAPI + WebSocket 长连接接入指南

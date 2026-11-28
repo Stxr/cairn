@@ -347,3 +347,77 @@ class HistorySyncer:
             history_floor_date=floor_date,
             note=note,
         )
+
+    async def sync_range(
+        self,
+        *,
+        symbol: str,
+        period: Period,
+        start_dt: datetime,
+        end_dt: datetime,
+        session: TradeSessionFilter = TradeSessionFilter.INTRADAY,
+    ) -> SyncReport:
+        """Fetch an exact historical window `[start_dt, end_dt]` to heal interior cache gaps.
+
+        Unlike `sync_symbol()`, this bypasses head/tail `sync_coverage` shortcuts so missing bars
+        sandwiched between `earliest_ts` and `latest_ts` (e.g. after a power outage) are repaired
+        with minimal API calls (usually 1 call per trading day).
+        """
+        sym = symbol.upper()
+        s_utc = start_dt.replace(tzinfo=timezone.utc) if start_dt.tzinfo is None else start_dt.astimezone(timezone.utc)
+        e_utc = end_dt.replace(tzinfo=timezone.utc) if end_dt.tzinfo is None else end_dt.astimezone(timezone.utc)
+        if e_utc < s_utc:
+            s_utc, e_utc = e_utc, s_utc
+
+        new_slot = self.state_db.record_symbol_query(sym, budget=self.quota_budget)
+
+        # Pad cursor slightly past `e_utc` so inclusive end bar is captured in backward offset pagination
+        cursor: datetime | None = e_utc + timedelta(minutes=2)
+        collected: list[Bar] = []
+        api_calls = 0
+        floor_date: str | None = None
+        prev_earliest: datetime | None = None
+        span_minutes = max(int((e_utc - s_utc).total_seconds() // 60) + 10, 60)
+        batch_size = min(max(span_minutes, 120), 1000)
+
+        while True:
+            batch, hit_floor = await self._fetch_offset_batch(
+                sym, period, session, end_cursor=cursor, count=batch_size
+            )
+            api_calls += 1
+            if hit_floor:
+                floor_date = hit_floor
+                break
+            if not batch:
+                break
+
+            in_range = [b for b in batch if s_utc <= b.timestamp <= e_utc]
+            collected.extend(in_range)
+
+            earliest_in_batch = batch[0].timestamp
+            if earliest_in_batch <= s_utc:
+                break
+            if prev_earliest is not None and earliest_in_batch >= prev_earliest:
+                break
+            prev_earliest = earliest_in_batch
+            cursor = earliest_in_batch - timedelta(seconds=1)
+            if len(batch) < batch_size:
+                break
+
+        total_cached = (
+            self.store.save_bars(collected, session=session, history_floor_date=floor_date)
+            if collected
+            else int((self.state_db.get_sync_coverage(sym, period.value, session.value) or {}).get("bar_count", 0))
+        )
+        return SyncReport(
+            symbol=sym,
+            period=period,
+            session=session,
+            fetched_bars=len(collected),
+            total_cached_bars=total_cached,
+            api_calls=api_calls,
+            cache_hit_only=False,
+            new_quota_consumed=new_slot,
+            history_floor_date=floor_date,
+            note=f"区间补洞完成 ({len(collected)} bars)",
+        )

@@ -21,21 +21,49 @@
 ### 设计原则
 
 - **常驻服务 vs. 批处理管道分离**：
-  - 常驻 Web 工作台 + 唯一行情 WebSocket + 飞书机器人：由 `cairn daemon`（`~/.cairn/data/daemon.json`）管理。
-  - 长耗时批处理数据同步与云端备份：统一由 `~/.cairn/scripts/jobs.sh` 托管到 macOS `launchd` + `/usr/bin/caffeinate -i`（`KeepAlive=false`），彻底避免因关闭终端、AI Agent 重启或系统休眠导致任务中途被杀。
+  - 常驻 Web 工作台 + 唯一行情 WebSocket + 飞书机器人：由 `cairn daemon` 管理，支持 `cairn daemon install-launchd` 托管到 macOS `launchd`（`com.cairn.daemon`，`RunAtLoad=true` + `KeepAlive=true` + `/usr/bin/caffeinate -i`），实现开机自启、防空闲休眠与崩溃自动拉起。
+  - 常态化每日盘后增量同步与缺口自愈（Longbridge 优先，统一收口于 `DataSyncService`，不依赖可能到期的 Tushare）：由 `cairn ops schedule --install` 托管到 macOS `launchd`（`com.cairn.daily-sync-apac` 每天 `16:45`、`com.cairn.daily-sync-us` 每天 `06:45`、`com.cairn.daily-gap-check` 每天 `07:30` 巡检近 14 天 1m 盘中少根/断电空洞/整日缺失并精确补洞、`com.cairn.catalog-sync` 每周日 `03:30`）。单标的失败自动指数退避**最多重试 15 次**，重试耗尽或遇不可重试错误（认证/配额）时自动写入 `~/.cairn/data/cairn_ops.sqlite` 并推送**飞书 Card 2.0 告警 + macOS 系统通知**；源头确无成交的分钟自动记入 `verified_gaps` 避免重复白拉。
+  - 一次性长耗时历史全量补录与云端备份：由 `~/.cairn/scripts/jobs.sh` / `cairn backup schedule` 托管到 macOS `launchd` + `/usr/bin/caffeinate -i`（`KeepAlive=false`），彻底避免因关闭终端、AI Agent 重启或系统休眠导致任务中途被杀。
 - **动态解释器解析**：`jobs.sh` 自动从 `cairn` 可执行文件解析全局 `uv tool` 解释器与当前链接仓库，不硬编码 worktree 路径。
 - **防重复启动与断点续传**：所有拉取任务均支持断点续传；任务运行期间再次执行 `start` 会自动跳过并输出当前进度。
 
 ---
 
-## 2. 统一纳管的四类数据同步任务
+## 2. 统一纳管的常态化服务与数据同步任务
 
-| 任务名（别名） | 方向 | LaunchAgent Label | 统一底层命令 | 日志文件 |
-| :--- | :--- | :--- | :--- | :--- |
-| `longbridge` (`lb`, `sync380`) | 远端 → 本地 | `com.cairn.sync380` | `cairn sync --source longbridge` | `~/.cairn/logs/sync-380-3y-1m.log` |
-| `tushare` (`ts`) | 远端 → 本地 | `com.cairn.tushare-sync` | `cairn sync --source tushare` | `~/.cairn/logs/tushare-sync.log` |
-| `catalog` (`cat`) | 远端 → 本地 | `com.cairn.catalog-sync` | `cairn catalog sync` | `~/.cairn/logs/catalog-sync.log` |
-| `gdrive` (`gd`) | 本地 → 远端 | `com.cairn.gdrive-backup` | `cairn backup run --source launchd` | `~/.cairn/logs/gdrive-backup.log` |
+| 任务名（别名） | 方向 / 类型 | LaunchAgent Label | 定时 / 保活 | 统一底层命令 | 日志文件 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `daemon` | 常驻核心 | `com.cairn.daemon` | `RunAtLoad + KeepAlive` | `cairn web --auto-monitor` | `~/.cairn/logs/cairn-daemon.log` |
+| `daily-apac` | 每日盘后增量 | `com.cairn.daily-sync-apac` | 每天 `16:45` | `cairn ops sync-daily --markets CN,HK --max-retries 15` | `~/.cairn/logs/daily-sync-apac.log` |
+| `daily-us` | 每日盘后增量 | `com.cairn.daily-sync-us` | 每天 `06:45` | `cairn ops sync-daily --markets US --max-retries 15` | `~/.cairn/logs/daily-sync-us.log` |
+| `daily-gap-check` | 每日缺口补全 | `com.cairn.daily-gap-check` | 每天 `07:30` | `cairn ops repair-gaps --lookback-days 14 --max-retries 15` | `~/.cairn/logs/daily-gap-check.log` |
+| `catalog` (`cat`) | 每周目录刷新 | `com.cairn.catalog-sync` | 每周日 `03:30` | `cairn ops sync-catalog --max-retries 15` | `~/.cairn/logs/catalog-sync.log` |
+| `gdrive` (`gd`) | 本地 → 云端备份 | `com.cairn.gdrive-backup` | 每 6 小时 | `cairn backup run --source launchd` | `~/.cairn/logs/gdrive-backup.log` |
+| `longbridge` (`lb`, `sync380`) | 一次性历史补录 | `com.cairn.sync380` | 手动按需 | `cairn sync --source longbridge` | `~/.cairn/logs/sync-380-3y-1m.log` |
+| `tushare` (`ts`) | 一次性历史归档 | `com.cairn.tushare-sync` | 手动按需 | `cairn sync --source tushare` | `~/.cairn/logs/tushare-sync.log` |
+
+### 故障日志与运维诊断（`~/.cairn/data/cairn_ops.sqlite`）
+
+所有定时同步失败（重试 15 次耗尽或认证/配额错误）、目录同步告警、备份失败、Web 5xx 以及上游行情拉取异常均记录到独立 SQLite WAL 库 `~/.cairn/data/cairn_ops.sqlite`（`api_error_logs` + `job_runs` 两张表，默认滚动保留 30 天，与核心 `cairn_state.sqlite` 彻底隔离）：
+
+```bash
+# 查看最近 24 小时运维健康报告（错误热点、定时任务执行状态、Daemon 与备份健康度）
+cairn ops report --hours 24
+cairn ops report --hours 24 --json      # 供 Orca 每日自动巡检解析
+
+# 巡检与精确补齐本地 1m 分钟线缺口（盘中少根 / 断电空洞 / 整日缺失）
+cairn ops check-gaps --lookback-days 14
+cairn ops repair-gaps --lookback-days 14 --max-retries 15
+
+# 查看近期失败明细
+cairn ops errors --limit 30
+
+# 开启/查看/卸载常驻 daemon 与每日盘后增量定时任务
+cairn daemon install-launchd
+cairn ops schedule --install
+cairn ops schedule
+cairn ops alert-test                    # 测试飞书 Card 2.0 + macOS 告警通道
+```
 
 ---
 

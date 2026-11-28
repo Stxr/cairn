@@ -11,7 +11,7 @@ from __future__ import annotations
 import asyncio
 import time
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -24,8 +24,17 @@ from cairn.strategy.indicators import compute_common_indicators
 EASTMONEY_QUOTE_URL = "https://push2.eastmoney.com/api/qt/ulist.np/get"
 EASTMONEY_KLINE_URL = "https://push2his.eastmoney.com/api/qt/stock/kline/get"
 CNN_FNG_URL = "https://production.dataviz.cnn.io/index/fearandgreed/graphdata"
-CRYPTO_FNG_URL = "https://api.alternative.me/fng/?limit=2"
-DEFAULT_UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36"
+CRYPTO_FNG_URL = "https://api.alternative.me/fng/?limit=1095"
+EASTMONEY_US_MACRO_URL = "https://datacenter-web.eastmoney.com/api/data/v1/get"
+US_CPI_INDICATOR_ID = "EMG00000733"
+US_CORE_CPI_INDICATOR_ID = "EMG00000746"
+US_CORE_PPI_YOY_ID = "EMG00177799"
+US_PPI_MOM_ID = "EMG00177897"
+US_FED_UPPER_ID = "EMG00342250"
+US_FED_LOWER_ID = "EMG00358536"
+US_ISM_MFG_PMI_ID = "EMG00002790"
+US_ISM_SVC_PMI_ID = "EMG00002791"
+DEFAULT_UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 
 
@@ -111,7 +120,7 @@ ASSETS_BY_ID: dict[str, GlobalAssetSpec] = {a.id: a for a in GLOBAL_MARKET_ASSET
 
 KLINE_PERIOD_MAP: dict[str, tuple[int, Period, int]] = {
     # period_key -> (eastmoney klt, cairn Period, default bar limit)
-    "day": (101, Period("day"), 360),
+    "day": (101, Period("day"), 800),
     "1h": (60, Period("1h"), 500),
     "5m": (5, Period("5m"), 360),
     "1m": (1, Period("1m"), 480),
@@ -195,34 +204,349 @@ class GlobalMarketService:
 
         self._quote_cache: tuple[float, dict[str, dict[str, Any]]] | None = None
         self._daily_cache: tuple[float, dict[str, list[dict[str, Any]]]] | None = None
-        self._sentiment_cache: tuple[float, list[dict[str, Any]]] | None = None
+        self._sentiment_cache: tuple[float, list[dict[str, Any]], dict[str, list[dict[str, Any]]]] | None = None
+        self._macro_econ_cache: tuple[float, dict[str, list[dict[str, Any]]]] | None = None
+        self._macro_econ_lock = asyncio.Lock()
         self._kline_cache: dict[tuple[str, str], tuple[float, list[Bar]]] = {}
         self._daily_lock = asyncio.Lock()
 
-    async def _fetch_sentiment_gauges(self, force_refresh: bool = False) -> list[dict[str, Any]]:
-        """Best-effort fetch of CNN US Fear & Greed and Crypto Fear & Greed (5-min TTL)."""
+    async def _fetch_macro_economy_bundle(
+        self, force_refresh: bool = False
+    ) -> dict[str, list[dict[str, Any]]]:
+        """Fetch 3+ years of 8 core CN & US macro economy monthly series (15-min TTL, zero LB quota)."""
+        now = time.monotonic()
+        if not force_refresh and self._macro_econ_cache and (now - self._macro_econ_cache[0]) < 900.0:
+            return self._macro_econ_cache[1]
+
+        async with self._macro_econ_lock:
+            now = time.monotonic()
+            if not force_refresh and self._macro_econ_cache and (now - self._macro_econ_cache[0]) < 900.0:
+                return self._macro_econ_cache[1]
+
+            client = self._external_client
+            own_client = client is None
+            if client is None:
+                client = httpx.AsyncClient(headers={"User-Agent": DEFAULT_UA}, timeout=10.0)
+
+            async def _fetch_us_series(indicator_id: str) -> dict[str, float]:
+                try:
+                    resp = await client.get(
+                        EASTMONEY_US_MACRO_URL,
+                        params={
+                            "reportName": "RPT_ECONOMICVALUE_USA",
+                            "columns": "REPORT_DATE,INDICATOR_ID,VALUE",
+                            "filter": f'(INDICATOR_ID="{indicator_id}")',
+                            "pageNumber": 1,
+                            "pageSize": 48,
+                            "sortColumns": "REPORT_DATE",
+                            "sortTypes": -1,
+                        },
+                    )
+                    resp.raise_for_status()
+                    rows = ((resp.json() or {}).get("result") or {}).get("data") or []
+                    out: dict[str, float] = {}
+                    for row in rows:
+                        val = _safe_float(row.get("VALUE"))
+                        d = str(row.get("REPORT_DATE") or "").strip()[:10]
+                        if val is not None and len(d) == 10:
+                            out[d] = round(val, 2)
+                    return out
+                except Exception as exc:
+                    if self._ops_log is not None:
+                        self._ops_log.safe_record_api_error(
+                            source="eastmoney_macro",
+                            endpoint=EASTMONEY_US_MACRO_URL,
+                            method="GET",
+                            status_code=getattr(getattr(exc, "response", None), "status_code", None),
+                            error_type=type(exc).__name__,
+                            message=f"{indicator_id}: {exc}",
+                        )
+                    return {}
+
+            async def _fetch_cn_table(report_name: str, columns: str) -> list[dict[str, Any]]:
+                try:
+                    resp = await client.get(
+                        EASTMONEY_US_MACRO_URL,
+                        params={
+                            "reportName": report_name,
+                            "columns": columns,
+                            "pageNumber": 1,
+                            "pageSize": 48,
+                            "sortColumns": "REPORT_DATE",
+                            "sortTypes": -1,
+                        },
+                    )
+                    resp.raise_for_status()
+                    return ((resp.json() or {}).get("result") or {}).get("data") or []
+                except Exception as exc:
+                    if self._ops_log is not None:
+                        self._ops_log.safe_record_api_error(
+                            source="eastmoney_macro",
+                            endpoint=EASTMONEY_US_MACRO_URL,
+                            method="GET",
+                            status_code=getattr(getattr(exc, "response", None), "status_code", None),
+                            error_type=type(exc).__name__,
+                            message=f"{report_name}: {exc}",
+                        )
+                    return []
+
+            try:
+                (
+                    us_cpi_map,
+                    us_core_cpi_map,
+                    us_core_ppi_map,
+                    us_ppi_mom_map,
+                    us_fed_upper_map,
+                    us_fed_lower_map,
+                    us_ism_mfg_map,
+                    us_ism_svc_map,
+                    cn_cpi_rows,
+                    cn_ppi_rows,
+                    cn_m_rows,
+                    cn_pmi_rows,
+                ) = await asyncio.gather(
+                    _fetch_us_series(US_CPI_INDICATOR_ID),
+                    _fetch_us_series(US_CORE_CPI_INDICATOR_ID),
+                    _fetch_us_series(US_CORE_PPI_YOY_ID),
+                    _fetch_us_series(US_PPI_MOM_ID),
+                    _fetch_us_series(US_FED_UPPER_ID),
+                    _fetch_us_series(US_FED_LOWER_ID),
+                    _fetch_us_series(US_ISM_MFG_PMI_ID),
+                    _fetch_us_series(US_ISM_SVC_PMI_ID),
+                    _fetch_cn_table("RPT_ECONOMY_CPI", "REPORT_DATE,NATIONAL_SAME,NATIONAL_SEQUENTIAL"),
+                    _fetch_cn_table("RPT_ECONOMY_PPI", "REPORT_DATE,BASE_SAME"),
+                    _fetch_cn_table(
+                        "RPT_ECONOMY_CURRENCY_SUPPLY",
+                        "REPORT_DATE,BASIC_CURRENCY_SAME,CURRENCY_SAME",
+                    ),
+                    _fetch_cn_table("RPT_ECONOMY_PMI", "REPORT_DATE,MAKE_INDEX,NMAKE_INDEX"),
+                )
+            finally:
+                if own_client:
+                    await client.aclose()
+
+            bundle: dict[str, list[dict[str, Any]]] = {}
+
+            # 1. US_CPI (Headline YoY + Core YoY)
+            us_cpi_pts: list[dict[str, Any]] = []
+            for d in sorted(us_cpi_map.keys() | us_core_cpi_map.keys()):
+                cpi_v = us_cpi_map.get(d)
+                core_v = us_core_cpi_map.get(d)
+                if cpi_v is None and core_v is None:
+                    continue
+                parts = [d[:7]]
+                if core_v is not None:
+                    parts.append(f"核心 CPI {core_v:.1f}%")
+                parts.append("美联储目标 2.0%")
+                us_cpi_pts.append({"date": d, "month": d[:7], "cpi": cpi_v, "core_cpi": core_v, "note": " · ".join(parts)})
+            bundle["US_CPI"] = us_cpi_pts
+
+            # 2. US_PPI (Core PPI YoY + Headline PPI MoM + Core PPI - Core CPI scissors)
+            us_ppi_pts: list[dict[str, Any]] = []
+            for d in sorted(us_core_ppi_map.keys() | us_ppi_mom_map.keys()):
+                yoy_v = us_core_ppi_map.get(d)
+                mom_v = us_ppi_mom_map.get(d)
+                if yoy_v is None:
+                    continue
+                core_cpi_v = us_core_cpi_map.get(d)
+                scissors = round(yoy_v - core_cpi_v, 2) if core_cpi_v is not None else None
+                parts = [d[:7]]
+                if mom_v is not None:
+                    parts.append(f"环比 {mom_v:+.1f}%")
+                if scissors is not None:
+                    parts.append(f"核心PPI−CPI {scissors:+.1f}%")
+                us_ppi_pts.append(
+                    {
+                        "date": d,
+                        "month": d[:7],
+                        "ppi_yoy": yoy_v,
+                        "ppi_mom": mom_v,
+                        "scissors": scissors,
+                        "note": " · ".join(parts),
+                    }
+                )
+            bundle["US_PPI"] = us_ppi_pts
+
+            # 3. CN_CPI (National CPI YoY + MoM)
+            cn_cpi_by_date: dict[str, dict[str, Any]] = {}
+            for row in cn_cpi_rows:
+                d = str(row.get("REPORT_DATE") or "").strip()[:10]
+                yoy_v = _safe_float(row.get("NATIONAL_SAME"))
+                mom_v = _safe_float(row.get("NATIONAL_SEQUENTIAL"))
+                if len(d) == 10 and yoy_v is not None:
+                    note = f"{d[:7]} · 环比 {mom_v:+.1f}%" if mom_v is not None else d[:7]
+                    cn_cpi_by_date[d] = {
+                        "date": d,
+                        "month": d[:7],
+                        "cpi": round(yoy_v, 2),
+                        "mom": round(mom_v, 2) if mom_v is not None else None,
+                        "note": note,
+                    }
+            bundle["CN_CPI"] = [cn_cpi_by_date[k] for k in sorted(cn_cpi_by_date.keys())]
+
+            # 4. CN_PPI (National PPI YoY + PPI-CPI scissors)
+            cn_ppi_by_date: dict[str, dict[str, Any]] = {}
+            for row in cn_ppi_rows:
+                d = str(row.get("REPORT_DATE") or "").strip()[:10]
+                yoy_v = _safe_float(row.get("BASE_SAME"))
+                if len(d) == 10 and yoy_v is not None:
+                    cpi_entry = cn_cpi_by_date.get(d)
+                    cpi_v = cpi_entry["cpi"] if cpi_entry else None
+                    scissors = round(yoy_v - cpi_v, 2) if cpi_v is not None else None
+                    note = (
+                        f"{d[:7]} · PPI−CPI 剪刀差 {scissors:+.1f}%"
+                        if scissors is not None
+                        else d[:7]
+                    )
+                    cn_ppi_by_date[d] = {
+                        "date": d,
+                        "month": d[:7],
+                        "ppi": round(yoy_v, 2),
+                        "scissors": scissors,
+                        "note": note,
+                    }
+            bundle["CN_PPI"] = [cn_ppi_by_date[k] for k in sorted(cn_ppi_by_date.keys())]
+
+            # 5. US_FED_RATE (Fed Funds Target Upper & Lower)
+            fed_pts: list[dict[str, Any]] = []
+            for d in sorted(us_fed_upper_map.keys() | us_fed_lower_map.keys()):
+                up = us_fed_upper_map.get(d)
+                lo = us_fed_lower_map.get(d)
+                if up is None and lo is None:
+                    continue
+                if lo is None and up is not None:
+                    lo = round(max(0.0, up - 0.25), 2)
+                if up is None and lo is not None:
+                    up = round(lo + 0.25, 2)
+                fed_pts.append(
+                    {
+                        "date": d,
+                        "month": d[:7],
+                        "upper": up,
+                        "lower": lo,
+                        "note": f"{d[:7]} · 目标区间 {lo:.2f}% ~ {up:.2f}%",
+                    }
+                )
+            bundle["US_FED_RATE"] = fed_pts
+
+            # 6. CN_M2 (M2 YoY + M1 YoY + M1-M2 scissors)
+            cn_m_by_date: dict[str, dict[str, Any]] = {}
+            for row in cn_m_rows:
+                d = str(row.get("REPORT_DATE") or "").strip()[:10]
+                m2_v = _safe_float(row.get("BASIC_CURRENCY_SAME"))
+                m1_v = _safe_float(row.get("CURRENCY_SAME"))
+                if len(d) == 10 and m2_v is not None:
+                    scissors = round(m1_v - m2_v, 2) if m1_v is not None else None
+                    note = (
+                        f"{d[:7]} · M1−M2 剪刀差 {scissors:+.1f}%"
+                        if scissors is not None
+                        else d[:7]
+                    )
+                    cn_m_by_date[d] = {
+                        "date": d,
+                        "month": d[:7],
+                        "m2": round(m2_v, 2),
+                        "m1": round(m1_v, 2) if m1_v is not None else None,
+                        "scissors": scissors,
+                        "note": note,
+                    }
+            bundle["CN_M2"] = [cn_m_by_date[k] for k in sorted(cn_m_by_date.keys())]
+
+            # 7. CN_PMI (Manufacturing + Non-Manufacturing PMI)
+            cn_pmi_by_date: dict[str, dict[str, Any]] = {}
+            for row in cn_pmi_rows:
+                d = str(row.get("REPORT_DATE") or "").strip()[:10]
+                mfg = _safe_float(row.get("MAKE_INDEX"))
+                svc = _safe_float(row.get("NMAKE_INDEX"))
+                if len(d) == 10 and mfg is not None:
+                    note = (
+                        f"{d[:7]} · 非制造业 {svc:.1f} · 荣枯线 50.0"
+                        if svc is not None
+                        else f"{d[:7]} · 荣枯线 50.0"
+                    )
+                    cn_pmi_by_date[d] = {
+                        "date": d,
+                        "month": d[:7],
+                        "mfg": round(mfg, 1),
+                        "svc": round(svc, 1) if svc is not None else None,
+                        "note": note,
+                    }
+            bundle["CN_PMI"] = [cn_pmi_by_date[k] for k in sorted(cn_pmi_by_date.keys())]
+
+            # 8. US_PMI (ISM Manufacturing + Services PMI)
+            us_pmi_pts: list[dict[str, Any]] = []
+            for d in sorted(us_ism_mfg_map.keys() | us_ism_svc_map.keys()):
+                mfg = us_ism_mfg_map.get(d)
+                svc = us_ism_svc_map.get(d)
+                if mfg is None and svc is None:
+                    continue
+                parts = [d[:7]]
+                if svc is not None:
+                    parts.append(f"服务业 {svc:.1f}")
+                parts.append("荣枯线 50.0")
+                us_pmi_pts.append(
+                    {
+                        "date": d,
+                        "month": d[:7],
+                        "mfg": round(mfg, 1) if mfg is not None else None,
+                        "svc": round(svc, 1) if svc is not None else None,
+                        "note": " · ".join(parts),
+                    }
+                )
+            bundle["US_PMI"] = us_pmi_pts
+
+            self._macro_econ_cache = (time.monotonic(), bundle)
+            return bundle
+
+    async def _fetch_sentiment_bundle(
+        self, force_refresh: bool = False
+    ) -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]]]:
+        """Best-effort fetch of CNN US Fear & Greed and Crypto Fear & Greed (live + 1-year daily history)."""
         now = time.monotonic()
         if not force_refresh and self._sentiment_cache and (now - self._sentiment_cache[0]) < 300.0:
-            return self._sentiment_cache[1]
+            return self._sentiment_cache[1], self._sentiment_cache[2]
 
         client = self._external_client
         own_client = client is None
         if client is None:
-            client = httpx.AsyncClient(headers={"User-Agent": DEFAULT_UA}, timeout=5.0)
+            client = httpx.AsyncClient(headers={"User-Agent": DEFAULT_UA}, timeout=6.0)
 
         gauges: list[dict[str, Any]] = []
+        history_map: dict[str, list[dict[str, Any]]] = {}
 
-        async def _get_cnn() -> dict[str, Any] | None:
+        async def _get_cnn() -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+            start_3y = (datetime.now(timezone.utc).date() - timedelta(days=1095)).isoformat()
+            cnn_headers = {
+                "User-Agent": DEFAULT_UA,
+                "Referer": "https://edition.cnn.com/",
+                "Accept": "application/json",
+            }
             try:
-                resp = await client.get(
-                    CNN_FNG_URL,
-                    headers={"User-Agent": DEFAULT_UA, "Referer": "https://edition.cnn.com/"},
-                )
+                resp = await client.get(f"{CNN_FNG_URL}/{start_3y}", headers=cnn_headers)
+                if resp.status_code != 200:
+                    resp = await client.get(CNN_FNG_URL, headers=cnn_headers)
                 resp.raise_for_status()
-                fg = (resp.json() or {}).get("fear_and_greed") or {}
+                payload = resp.json() or {}
+                fg = payload.get("fear_and_greed") or {}
                 score = _safe_float(fg.get("score"))
+                raw_hist = (payload.get("fear_and_greed_historical") or {}).get("data") or []
+                by_day: dict[str, dict[str, Any]] = {}
+                for pt in raw_hist:
+                    ts_ms = _safe_float(pt.get("x"))
+                    val = _safe_float(pt.get("y"))
+                    if ts_ms is None or val is None:
+                        continue
+                    day_str = datetime.fromtimestamp(ts_ms / 1000.0, tz=timezone.utc).strftime("%Y-%m-%d")
+                    rating_str = str(pt.get("rating") or "")
+                    by_day[day_str] = {
+                        "date": day_str,
+                        "score": round(val, 1),
+                        "status": _translate_fng_rating(rating_str),
+                    }
+                hist_points = [by_day[k] for k in sorted(by_day.keys())]
+
                 if score is None:
-                    return None
+                    return None, hist_points
                 prev_close = _safe_float(fg.get("previous_close"))
                 prev_week = _safe_float(fg.get("previous_1_week"))
                 rating = str(fg.get("rating") or "")
@@ -231,15 +555,18 @@ class GlobalMarketService:
                     sub_parts.append(f"昨收 {round(prev_close)}")
                 if prev_week is not None:
                     sub_parts.append(f"1周前 {round(prev_week)}")
-                return {
-                    "id": "CNN_FNG",
-                    "badge": "US",
-                    "title": "CNN 美股恐慌与贪婪",
-                    "score": round(score, 1),
-                    "max_score": 100,
-                    "status": _translate_fng_rating(rating),
-                    "detail": " · ".join(sub_parts) if sub_parts else rating,
-                }
+                return (
+                    {
+                        "id": "CNN_FNG",
+                        "badge": "US",
+                        "title": "CNN 美股恐慌与贪婪",
+                        "score": round(score, 1),
+                        "max_score": 100,
+                        "status": _translate_fng_rating(rating),
+                        "detail": " · ".join(sub_parts) if sub_parts else rating,
+                    },
+                    hist_points,
+                )
             except Exception as exc:
                 if self._ops_log is not None:
                     self._ops_log.safe_record_api_error(
@@ -250,31 +577,50 @@ class GlobalMarketService:
                         error_type=type(exc).__name__,
                         message=str(exc),
                     )
-                return None
+                return None, []
 
-        async def _get_crypto() -> dict[str, Any] | None:
+        async def _get_crypto() -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
             try:
                 resp = await client.get(CRYPTO_FNG_URL)
                 resp.raise_for_status()
                 rows = (resp.json() or {}).get("data") or []
                 if not rows:
-                    return None
+                    return None, []
+
+                by_day: dict[str, dict[str, Any]] = {}
+                for row in rows:
+                    ts_sec = _safe_float(row.get("timestamp"))
+                    val = _safe_float(row.get("value"))
+                    if ts_sec is None or val is None:
+                        continue
+                    day_str = datetime.fromtimestamp(ts_sec, tz=timezone.utc).strftime("%Y-%m-%d")
+                    cls_str = str(row.get("value_classification") or "")
+                    by_day[day_str] = {
+                        "date": day_str,
+                        "score": round(val, 1),
+                        "status": _translate_fng_rating(cls_str),
+                    }
+                hist_points = [by_day[k] for k in sorted(by_day.keys())]
+
                 cur = rows[0]
                 score = _safe_float(cur.get("value"))
                 if score is None:
-                    return None
+                    return None, hist_points
                 rating = str(cur.get("value_classification") or "")
                 prev_val = _safe_float(rows[1].get("value")) if len(rows) > 1 else None
                 detail = f"昨日 {int(prev_val)} · 7×24h 风险偏好" if prev_val is not None else "7×24h 全球风险偏好"
-                return {
-                    "id": "CRYPTO_FNG",
-                    "badge": "BTC",
-                    "title": "加密市场恐慌与贪婪",
-                    "score": round(score, 1),
-                    "max_score": 100,
-                    "status": _translate_fng_rating(rating),
-                    "detail": detail,
-                }
+                return (
+                    {
+                        "id": "CRYPTO_FNG",
+                        "badge": "BTC",
+                        "title": "加密市场恐慌与贪婪",
+                        "score": round(score, 1),
+                        "max_score": 100,
+                        "status": _translate_fng_rating(rating),
+                        "detail": detail,
+                    },
+                    hist_points,
+                )
             except Exception as exc:
                 if self._ops_log is not None:
                     self._ops_log.safe_record_api_error(
@@ -285,20 +631,24 @@ class GlobalMarketService:
                         error_type=type(exc).__name__,
                         message=str(exc),
                     )
-                return None
+                return None, []
 
         try:
-            cnn, crypto = await asyncio.gather(_get_cnn(), _get_crypto())
+            (cnn, cnn_hist), (crypto, crypto_hist) = await asyncio.gather(_get_cnn(), _get_crypto())
             if cnn:
                 gauges.append(cnn)
+            if cnn_hist:
+                history_map["CNN_FNG"] = cnn_hist
             if crypto:
                 gauges.append(crypto)
+            if crypto_hist:
+                history_map["CRYPTO_FNG"] = crypto_hist
         finally:
             if own_client:
                 await client.aclose()
 
-        self._sentiment_cache = (time.monotonic(), gauges)
-        return gauges
+        self._sentiment_cache = (time.monotonic(), gauges, history_map)
+        return gauges, history_map
 
     async def _fetch_live_quotes(self, force_refresh: bool = False) -> dict[str, dict[str, Any]]:
         now = time.monotonic()
@@ -393,7 +743,7 @@ class GlobalMarketService:
             async def _fetch_one(spec: GlobalAssetSpec) -> None:
                 async with sem:
                     try:
-                        raw_rows = await self._fetch_raw_kline(client, spec, klt=101, limit=260)
+                        raw_rows = await self._fetch_raw_kline(client, spec, klt=101, limit=800)
                         parsed: list[dict[str, Any]] = []
                         prev_c: float | None = None
                         for raw in raw_rows:
@@ -446,14 +796,37 @@ class GlobalMarketService:
         target_date = as_of.strip()[:10] if as_of and as_of.strip() else None
 
         if target_date:
-            daily_map = await self._ensure_daily_history(force_refresh=force_refresh)
+            daily_map, (_, sent_hist), macro_bundle = await asyncio.gather(
+                self._ensure_daily_history(force_refresh=force_refresh),
+                self._fetch_sentiment_bundle(force_refresh=False),
+                self._fetch_macro_economy_bundle(force_refresh=False),
+            )
             live_map: dict[str, dict[str, Any]] = {}
             sentiment_gauges: list[dict[str, Any]] = []
+            for gid, badge, title in (
+                ("CNN_FNG", "US", "CNN 美股恐慌与贪婪"),
+                ("CRYPTO_FNG", "BTC", "加密市场恐慌与贪婪"),
+            ):
+                pts = [p for p in (sent_hist.get(gid) or []) if p["date"] <= target_date]
+                if pts:
+                    last_pt = pts[-1]
+                    sentiment_gauges.append(
+                        {
+                            "id": gid,
+                            "badge": badge,
+                            "title": title,
+                            "score": last_pt["score"],
+                            "max_score": 100,
+                            "status": last_pt["status"],
+                            "detail": f"截至 {last_pt['date']} 历史读数",
+                        }
+                    )
         else:
-            live_map, daily_map, sentiment_gauges = await asyncio.gather(
+            live_map, daily_map, (sentiment_gauges, _), macro_bundle = await asyncio.gather(
                 self._fetch_live_quotes(force_refresh=force_refresh),
                 self._ensure_daily_history(force_refresh=False),
-                self._fetch_sentiment_gauges(force_refresh=force_refresh),
+                self._fetch_sentiment_bundle(force_refresh=force_refresh),
+                self._fetch_macro_economy_bundle(force_refresh=force_refresh),
             )
 
         # Collect sorted timeline dates across all assets (for the interactive history scrubber)
@@ -586,6 +959,101 @@ class GlobalMarketService:
                 }
             )
 
+        # Build the 8 core CN & US Macro Economy cards (all replay historically with `as_of`!)
+        def _latest_pt(key: str, required_field: str | None = None) -> dict[str, Any] | None:
+            pts = macro_bundle.get(key) or []
+            matched = [
+                p
+                for p in pts
+                if (not target_date or p["date"] <= target_date)
+                and (required_field is None or p.get(required_field) is not None)
+            ]
+            return matched[-1] if matched else None
+
+        macro_economy: list[dict[str, Any]] = []
+
+        # 1. US CPI YoY
+        p_uscpi = _latest_pt("US_CPI", "cpi")
+        if p_uscpi:
+            v = float(p_uscpi["cpi"])
+            core = p_uscpi.get("core_cpi")
+            st = "通胀偏高 (>3%)" if v >= 3.0 else ("温和高于目标" if v > 2.2 else "接近 2% 目标")
+            detail = f"核心 {float(core):.1f}% · {p_uscpi['month']} · 目标 2.0%" if core is not None else f"{p_uscpi['month']} · 目标 2.0%"
+            macro_economy.append({"id": "US_CPI", "badge": "US CPI", "title": "美国 CPI 同比 (美元通胀)", "value": f"{v:.1f}%", "status": st, "detail": detail})
+
+        # 2. US PPI (Core YoY + MoM + Core PPI - Core CPI scissors)
+        p_usppi = _latest_pt("US_PPI", "ppi_yoy")
+        if p_usppi:
+            v = float(p_usppi["ppi_yoy"])
+            mom = p_usppi.get("ppi_mom")
+            sc = p_usppi.get("scissors")
+            if sc is None:
+                p_usppi_sc = _latest_pt("US_PPI", "scissors")
+                if p_usppi_sc is not None:
+                    sc = p_usppi_sc.get("scissors")
+            st = "上游通胀高企" if v >= 3.0 else ("温和上行" if v > 0 else "生产端通缩")
+            detail_parts: list[str] = []
+            if sc is not None:
+                detail_parts.append(f"PPI−CPI {float(sc):+.1f}%")
+            if mom is not None:
+                detail_parts.append(f"环比 {float(mom):+.1f}%")
+            detail_parts.append(str(p_usppi["month"]))
+            macro_economy.append({"id": "US_PPI", "badge": "US PPI", "title": "美国核心 PPI 同比", "value": f"{v:.1f}%", "status": st, "detail": " · ".join(detail_parts)})
+
+        # 3. CN CPI YoY
+        p_cncpi = _latest_pt("CN_CPI", "cpi")
+        if p_cncpi:
+            v = float(p_cncpi["cpi"])
+            mom = p_cncpi.get("mom")
+            st = "通胀偏热" if v >= 3.0 else ("温和通胀" if v >= 1.0 else ("低通胀区间" if v >= 0 else "通缩压力"))
+            detail = f"环比 {float(mom):+.1f}% · {p_cncpi['month']}" if mom is not None else str(p_cncpi["month"])
+            macro_economy.append({"id": "CN_CPI", "badge": "CN CPI", "title": "中国 CPI 同比", "value": f"{v:.1f}%", "status": st, "detail": detail})
+
+        # 4. CN PPI YoY
+        p_cnppi = _latest_pt("CN_PPI", "ppi")
+        if p_cnppi:
+            v = float(p_cnppi["ppi"])
+            sc = p_cnppi.get("scissors")
+            st = "上游涨价景气" if v >= 3.0 else ("温和扩张" if v > 0 else "工业品通缩")
+            detail = f"PPI−CPI {float(sc):+.1f}% · {p_cnppi['month']}" if sc is not None else str(p_cnppi["month"])
+            macro_economy.append({"id": "CN_PPI", "badge": "CN PPI", "title": "中国 PPI 同比", "value": f"{v:.1f}%", "status": st, "detail": detail})
+
+        # 5. US Fed Funds Target Rate
+        p_fed = _latest_pt("US_FED_RATE", "upper")
+        if p_fed:
+            up = float(p_fed["upper"])
+            lo = float(p_fed["lower"])
+            st = "高利率紧缩区" if up >= 4.5 else ("中性偏紧区" if up >= 3.0 else "宽松低利率区")
+            macro_economy.append({"id": "US_FED_RATE", "badge": "FED", "title": "美联储联邦基金目标利率", "value": f"{lo:.2f}~{up:.2f}%", "status": st, "detail": f"上限 {up:.2f}% · {p_fed['month']}"})
+
+        # 6. CN M2 / M1 Money Supply
+        p_m2 = _latest_pt("CN_M2", "m2")
+        if p_m2:
+            m2_v = float(p_m2["m2"])
+            m1_v = p_m2.get("m1")
+            sc = p_m2.get("scissors")
+            st = "资金活化走强" if (sc is not None and float(sc) >= 0) else ("剪刀差收敛" if (sc is not None and float(sc) >= -3.0) else "资金偏定期化")
+            detail = f"M1 {float(m1_v):.1f}% · M1−M2 {float(sc):+.1f}% · {p_m2['month']}" if (m1_v is not None and sc is not None) else str(p_m2["month"])
+            macro_economy.append({"id": "CN_M2", "badge": "CN M2", "title": "中国 M2 / M1 货币增速", "value": f"{m2_v:.1f}%", "status": st, "detail": detail})
+
+        # 7. CN PMI (Mfg + Non-Mfg)
+        p_cnpmi = _latest_pt("CN_PMI", "mfg")
+        if p_cnpmi:
+            mfg = float(p_cnpmi["mfg"])
+            svc = p_cnpmi.get("svc")
+            st = "扩张区间 (>50)" if mfg >= 50.0 else "收缩区间 (<50)"
+            detail = f"非制造业 {float(svc):.1f} · {p_cnpmi['month']} · 荣枯线 50" if svc is not None else f"{p_cnpmi['month']} · 荣枯线 50"
+            macro_economy.append({"id": "CN_PMI", "badge": "CN PMI", "title": "中国制造业 PMI", "value": f"{mfg:.1f}", "status": st, "detail": detail})
+
+        # 8. US ISM PMI (Mfg + Services)
+        p_uspmi = _latest_pt("US_PMI", "mfg")
+        if p_uspmi:
+            mfg = float(p_uspmi["mfg"])
+            svc = p_uspmi.get("svc")
+            st = "强劲扩张 (>52)" if mfg >= 52.0 else ("温和扩张 (≥50)" if mfg >= 50.0 else "收缩区间 (<50)")
+            detail = f"服务业 {float(svc):.1f} · {p_uspmi['month']} · 荣枯线 50" if svc is not None else f"{p_uspmi['month']} · 荣枯线 50"
+            macro_economy.append({"id": "US_PMI", "badge": "US PMI", "title": "美国 ISM 制造业 PMI", "value": f"{mfg:.1f}", "status": st, "detail": detail})
+
         return {
             "as_of": target_date,
             "is_historical": target_date is not None,
@@ -596,6 +1064,7 @@ class GlobalMarketService:
             "market_temperatures": market_temperatures or {},
             "sentiment_gauges": sentiment_gauges,
             "macro_ratios": macro_ratios,
+            "macro_economy": macro_economy,
         }
 
     async def get_asset_kline(
@@ -689,3 +1158,340 @@ class GlobalMarketService:
             ],
             "indicators": computed_indicators,
         }
+
+    async def get_macro_indicator_history(
+        self,
+        indicator_id: str,
+        *,
+        as_of: str | None = None,
+        days: int = 1095,
+        force_refresh: bool = False,
+        news_service: Any | None = None,
+    ) -> dict[str, Any]:
+        """Return up to 3-year historical daily time series for any of the 7 macro/sentiment dashboard cards."""
+        key = indicator_id.upper().strip()
+        target_date = as_of.strip()[:10] if as_of and as_of.strip() else None
+
+        def _summarize(values: list[float]) -> dict[str, Any]:
+            if not values:
+                return {"latest": None, "min": None, "max": None, "avg": None, "count": 0}
+            return {
+                "latest": round(values[-1], 2),
+                "min": round(min(values), 2),
+                "max": round(max(values), 2),
+                "avg": round(sum(values) / len(values), 2),
+                "count": len(values),
+            }
+
+        if key in ("TEMP_HK", "TEMP_US", "TEMP_CN"):
+            mkt_code = key.split("_", 1)[1]
+            mkt_enum = Market(mkt_code)
+            title_map = {"HK": "港股市场温度", "US": "美股市场温度", "CN": "A 股市场温度"}
+            if news_service is None:
+                raise ValueError("未配置 Longbridge 市场温度服务")
+            raw_pts = await news_service.get_market_temperature_history(
+                mkt_enum, days=days, force_refresh=force_refresh
+            )
+            points = [p for p in raw_pts if not target_date or p["date"] <= target_date]
+            return {
+                "id": key,
+                "badge": mkt_code,
+                "title": f"{title_map[mkt_code]} · 历史走势",
+                "unit": "",
+                "y_min": 0,
+                "y_max": 100,
+                "as_of": target_date,
+                "series": [
+                    {"key": "temperature", "name": "综合温度", "color": "#38bdf8", "style": "solid", "area": True},
+                    {"key": "valuation", "name": "估值分位", "color": "#f59e0b", "style": "dashed", "area": False},
+                    {"key": "sentiment", "name": "市场情绪", "color": "#a78bfa", "style": "dashed", "area": False},
+                ],
+                "thresholds": [
+                    {"value": 75, "label": "偏热 75", "color": "#f43f5e"},
+                    {"value": 50, "label": "中性 50", "color": "#64748b"},
+                    {"value": 35, "label": "偏冷 35", "color": "#10b981"},
+                ],
+                "points": points,
+                "summary": _summarize([float(p["temperature"]) for p in points]),
+            }
+
+        if key in ("CNN_FNG", "CRYPTO_FNG"):
+            _, sent_hist = await self._fetch_sentiment_bundle(force_refresh=force_refresh)
+            raw_pts = sent_hist.get(key) or []
+            points = [p for p in raw_pts if not target_date or p["date"] <= target_date]
+            is_cnn = key == "CNN_FNG"
+            return {
+                "id": key,
+                "badge": "US" if is_cnn else "BTC",
+                "title": "CNN 美股恐慌与贪婪 · 历史走势" if is_cnn else "加密市场恐慌与贪婪 · 历史走势",
+                "unit": "",
+                "y_min": 0,
+                "y_max": 100,
+                "as_of": target_date,
+                "series": [
+                    {
+                        "key": "score",
+                        "name": "恐慌与贪婪指数",
+                        "color": "#a78bfa" if is_cnn else "#f59e0b",
+                        "style": "solid",
+                        "area": True,
+                    }
+                ],
+                "thresholds": [
+                    {"value": 75, "label": "极度贪婪 75", "color": "#f43f5e"},
+                    {"value": 50, "label": "中性 50", "color": "#64748b"},
+                    {"value": 25, "label": "极度恐慌 25", "color": "#10b981"},
+                ],
+                "points": points,
+                "summary": _summarize([float(p["score"]) for p in points]),
+            }
+
+        if key == "GOLD_SILVER_RATIO":
+            daily_map = await self._ensure_daily_history(force_refresh=force_refresh)
+            xau_map = {r["date"]: r["close"] for r in (daily_map.get("XAU") or []) if r.get("close")}
+            xag_map = {r["date"]: r["close"] for r in (daily_map.get("XAG") or []) if r.get("close")}
+            common_dates = sorted(d for d in xau_map.keys() & xag_map.keys() if not target_date or d <= target_date)
+            points = []
+            for d in common_dates:
+                g = xau_map[d]
+                s = xag_map[d]
+                if s > 0:
+                    ratio = round(g / s, 2)
+                    points.append(
+                        {
+                            "date": d,
+                            "ratio": ratio,
+                            "gold": round(g, 2),
+                            "silver": round(s, 3),
+                            "note": f"金 {g:.0f} / 银 {s:.2f}",
+                        }
+                    )
+            return {
+                "id": key,
+                "badge": "AU/AG",
+                "title": "金银比 (伦敦金 ÷ 伦敦银) · 历史走势",
+                "unit": "",
+                "y_min": None,
+                "y_max": None,
+                "as_of": target_date,
+                "series": [
+                    {"key": "ratio", "name": "金银比 (XAU/XAG)", "color": "#eab308", "style": "solid", "area": True}
+                ],
+                "thresholds": [
+                    {"value": 80, "label": "历史偏高 80", "color": "#f59e0b"},
+                    {"value": 65, "label": "历史偏低 65", "color": "#10b981"},
+                ],
+                "points": points,
+                "summary": _summarize([float(p["ratio"]) for p in points]),
+            }
+
+        if key == "US_CN_SPREAD":
+            daily_map = await self._ensure_daily_history(force_refresh=force_refresh)
+            us_map = {r["date"]: r["close"] for r in (daily_map.get("US10Y") or []) if r.get("close") is not None}
+            cn_map = {r["date"]: r["close"] for r in (daily_map.get("CN10Y") or []) if r.get("close") is not None}
+            all_dates = sorted(d for d in (us_map.keys() | cn_map.keys()) if not target_date or d <= target_date)
+            points = []
+            last_us: float | None = None
+            last_cn: float | None = None
+            for d in all_dates:
+                if d in us_map:
+                    last_us = us_map[d]
+                if d in cn_map:
+                    last_cn = cn_map[d]
+                if last_us is not None and last_cn is not None:
+                    spread = round(last_us - last_cn, 3)
+                    points.append(
+                        {
+                            "date": d,
+                            "spread": spread,
+                            "us10y": round(last_us, 3),
+                            "cn10y": round(last_cn, 3),
+                            "note": f"美债 {last_us:.2f}% − 中债 {last_cn:.2f}%",
+                        }
+                    )
+            return {
+                "id": key,
+                "badge": "10Y",
+                "title": "中美 10 年期国债利差 · 历史走势",
+                "unit": "%",
+                "y_min": None,
+                "y_max": None,
+                "as_of": target_date,
+                "series": [
+                    {"key": "spread", "name": "中美利差 (US10Y−CN10Y)", "color": "#38bdf8", "style": "solid", "area": True},
+                    {"key": "us10y", "name": "美债 10Y", "color": "#f43f5e", "style": "dashed", "area": False},
+                    {"key": "cn10y", "name": "中债 10Y", "color": "#10b981", "style": "dashed", "area": False},
+                ],
+                "thresholds": [
+                    {"value": 0, "label": "零轴 0%", "color": "#64748b"},
+                ],
+                "points": points,
+                "summary": _summarize([float(p["spread"]) for p in points]),
+            }
+
+        if key in ("US_CPI", "US_PPI", "CN_CPI", "CN_PPI", "US_FED_RATE", "CN_M2", "CN_PMI", "US_PMI"):
+            bundle = await self._fetch_macro_economy_bundle(force_refresh=force_refresh)
+            raw_pts = bundle.get(key) or []
+            points = [p for p in raw_pts if not target_date or p["date"] <= target_date]
+
+            if key == "US_CPI":
+                return {
+                    "id": key,
+                    "badge": "US CPI",
+                    "title": "美国 CPI 同比 (美元通胀) · 月度历史走势",
+                    "unit": "%",
+                    "y_min": 0,
+                    "y_max": None,
+                    "as_of": target_date,
+                    "series": [
+                        {"key": "cpi", "name": "美国 CPI 同比 (名义)", "color": "#f43f5e", "style": "solid", "area": True},
+                        {"key": "core_cpi", "name": "核心 CPI 同比 (剔除食品能源)", "color": "#f59e0b", "style": "dashed", "area": False},
+                    ],
+                    "thresholds": [
+                        {"value": 3.0, "label": "偏高警戒 3.0%", "color": "#f43f5e"},
+                        {"value": 2.0, "label": "美联储目标 2.0%", "color": "#10b981"},
+                    ],
+                    "points": points,
+                    "summary": _summarize([float(p["cpi"]) for p in points if p.get("cpi") is not None]),
+                }
+
+            if key == "US_PPI":
+                return {
+                    "id": key,
+                    "badge": "US PPI",
+                    "title": "美国核心 PPI 同比与核心 PPI−CPI 剪刀差 · 月度历史走势",
+                    "unit": "%",
+                    "y_min": None,
+                    "y_max": None,
+                    "as_of": target_date,
+                    "series": [
+                        {"key": "ppi_yoy", "name": "美国核心 PPI 同比", "color": "#fb923c", "style": "solid", "area": True},
+                        {"key": "scissors", "name": "核心 PPI − 核心 CPI 剪刀差", "color": "#a78bfa", "style": "dashed", "area": False},
+                    ],
+                    "thresholds": [
+                        {"value": 2.0, "label": "温和参考 2.0%", "color": "#f59e0b"},
+                        {"value": 0.0, "label": "荣枯零轴 0%", "color": "#64748b"},
+                    ],
+                    "points": points,
+                    "summary": _summarize([float(p["ppi_yoy"]) for p in points if p.get("ppi_yoy") is not None]),
+                }
+
+            if key == "CN_CPI":
+                return {
+                    "id": key,
+                    "badge": "CN CPI",
+                    "title": "中国 CPI 同比 · 月度历史走势",
+                    "unit": "%",
+                    "y_min": None,
+                    "y_max": None,
+                    "as_of": target_date,
+                    "series": [
+                        {"key": "cpi", "name": "中国 CPI 同比", "color": "#38bdf8", "style": "solid", "area": True},
+                    ],
+                    "thresholds": [
+                        {"value": 3.0, "label": "偏热警戒 3.0%", "color": "#f43f5e"},
+                        {"value": 0.0, "label": "通缩分界 0%", "color": "#10b981"},
+                    ],
+                    "points": points,
+                    "summary": _summarize([float(p["cpi"]) for p in points if p.get("cpi") is not None]),
+                }
+
+            if key == "CN_PPI":
+                return {
+                    "id": key,
+                    "badge": "CN PPI",
+                    "title": "中国 PPI 同比与 PPI−CPI 剪刀差 · 月度历史走势",
+                    "unit": "%",
+                    "y_min": None,
+                    "y_max": None,
+                    "as_of": target_date,
+                    "series": [
+                        {"key": "ppi", "name": "中国 PPI 同比", "color": "#f59e0b", "style": "solid", "area": True},
+                        {"key": "scissors", "name": "PPI − CPI 剪刀差", "color": "#a78bfa", "style": "dashed", "area": False},
+                    ],
+                    "thresholds": [
+                        {"value": 0.0, "label": "荣枯零轴 0%", "color": "#64748b"},
+                    ],
+                    "points": points,
+                    "summary": _summarize([float(p["ppi"]) for p in points if p.get("ppi") is not None]),
+                }
+
+            if key == "US_FED_RATE":
+                return {
+                    "id": key,
+                    "badge": "FED",
+                    "title": "美联储联邦基金目标利率 · 历史周期",
+                    "unit": "%",
+                    "y_min": 0,
+                    "y_max": None,
+                    "as_of": target_date,
+                    "series": [
+                        {"key": "upper", "name": "目标利率上限", "color": "#f43f5e", "style": "solid", "area": True},
+                        {"key": "lower", "name": "目标利率下限", "color": "#38bdf8", "style": "dashed", "area": False},
+                    ],
+                    "thresholds": [],
+                    "points": points,
+                    "summary": _summarize([float(p["upper"]) for p in points if p.get("upper") is not None]),
+                }
+
+            if key == "CN_M2":
+                return {
+                    "id": key,
+                    "badge": "CN M2",
+                    "title": "中国 M2 / M1 货币增速与剪刀差 · 月度历史走势",
+                    "unit": "%",
+                    "y_min": None,
+                    "y_max": None,
+                    "as_of": target_date,
+                    "series": [
+                        {"key": "m2", "name": "M2 同比增速", "color": "#38bdf8", "style": "solid", "area": True},
+                        {"key": "m1", "name": "M1 同比增速", "color": "#10b981", "style": "dashed", "area": False},
+                    ],
+                    "thresholds": [
+                        {"value": 0.0, "label": "零轴 0%", "color": "#64748b"},
+                    ],
+                    "points": points,
+                    "summary": _summarize([float(p["m2"]) for p in points if p.get("m2") is not None]),
+                }
+
+            if key == "CN_PMI":
+                return {
+                    "id": key,
+                    "badge": "CN PMI",
+                    "title": "中国 PMI (制造业 / 非制造业) · 月度历史走势",
+                    "unit": "",
+                    "y_min": None,
+                    "y_max": None,
+                    "as_of": target_date,
+                    "series": [
+                        {"key": "mfg", "name": "制造业 PMI", "color": "#38bdf8", "style": "solid", "area": True},
+                        {"key": "svc", "name": "非制造业 PMI", "color": "#a78bfa", "style": "dashed", "area": False},
+                    ],
+                    "thresholds": [
+                        {"value": 50.0, "label": "荣枯线 50.0", "color": "#f59e0b"},
+                    ],
+                    "points": points,
+                    "summary": _summarize([float(p["mfg"]) for p in points if p.get("mfg") is not None]),
+                }
+
+            if key == "US_PMI":
+                return {
+                    "id": key,
+                    "badge": "US PMI",
+                    "title": "美国 ISM PMI (制造业 / 服务业) · 月度历史走势",
+                    "unit": "",
+                    "y_min": None,
+                    "y_max": None,
+                    "as_of": target_date,
+                    "series": [
+                        {"key": "mfg", "name": "ISM 制造业 PMI", "color": "#10b981", "style": "solid", "area": True},
+                        {"key": "svc", "name": "ISM 服务业 PMI", "color": "#f59e0b", "style": "dashed", "area": False},
+                    ],
+                    "thresholds": [
+                        {"value": 50.0, "label": "荣枯线 50.0", "color": "#f43f5e"},
+                    ],
+                    "points": points,
+                    "summary": _summarize([float(p["mfg"]) for p in points if p.get("mfg") is not None]),
+                }
+
+        raise ValueError(f"不支持的宏观情绪指标: {indicator_id}")

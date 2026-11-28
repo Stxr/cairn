@@ -1,0 +1,704 @@
+"""Offline unit tests for OpsLogDatabase job_runs/hotspots, OpsService 15-retry + Feishu alerting, and launchd KeepAlive."""
+
+from __future__ import annotations
+
+import asyncio
+import plistlib
+import subprocess
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from cairn.core.config import CairnSettings, MarketGroupConfig, SymbolEntry, UniverseConfig, save_universe
+from cairn.core.errors import AuthRequiredError
+from cairn.core.models import Bar, Market, Period, TradeSessionFilter
+from cairn.data.integrity import (
+    CN_FULL_MINUTES,
+    US_HALF_MINUTES,
+    detect_symbol_intraday_gaps,
+)
+from cairn.data.ops_log import OpsLogDatabase
+from cairn.data.quota import QuotaBudgetExceededError, StateDatabase
+from cairn.data.storage import MARKET_TIMEZONES, MarketDataStore
+from cairn.data.syncer import SyncReport
+from cairn.live.daemon import DAEMON_LAUNCHD_LABEL, DaemonManager, DaemonTarget
+from cairn.notify.cards import build_ops_alert_card
+from cairn.service.auth_service import AuthService
+from cairn.service.data_sync_service import DataSource, DataSyncService
+from cairn.service.ops_service import (
+    CATALOG_SYNC_LABEL,
+    DAILY_APAC_LABEL,
+    DAILY_GAP_CHECK_LABEL,
+    DAILY_US_LABEL,
+    OpsService,
+    RetryExhaustedError,
+    is_non_retryable_error,
+    retry_async,
+)
+
+
+async def _noop_sleep(_seconds: float) -> None:
+    return None
+
+
+class _FakeLarkNotifier:
+    def __init__(self, *, should_succeed: bool = True) -> None:
+        self.should_succeed = should_succeed
+        self.sent_cards: list[dict[str, Any]] = []
+        self.last_error: str = ""
+
+    async def send_card(self, card: dict[str, Any]) -> bool:
+        self.sent_cards.append(card)
+        if not self.should_succeed:
+            self.last_error = "mock feishu send failed"
+        return self.should_succeed
+
+
+class _FakeDataSyncService:
+    def __init__(self, behavior: dict[tuple[str, str], Any]) -> None:
+        self.behavior = behavior
+        self.calls: dict[tuple[str, str], int] = {}
+
+    async def get_longbridge_syncer(self, *, allow_interactive_oauth: bool = False):
+        class _LB:
+            async def sync_static_info(self, symbols: list[str]):
+                return []
+
+        return _LB()
+
+    async def sync_symbol(
+        self,
+        *,
+        symbol: str,
+        period: Period,
+        session: TradeSessionFilter = TradeSessionFilter.INTRADAY,
+        start_dt: datetime | None = None,
+        end_dt: datetime | None = None,
+        force_refresh: bool = False,
+        source: DataSource = DataSource.AUTO,
+        allow_interactive_oauth: bool = False,
+        sync_metadata: bool = True,
+    ) -> SyncReport:
+        key = (symbol.upper(), period.value)
+        count = self.calls.get(key, 0) + 1
+        self.calls[key] = count
+        action = self.behavior.get(key)
+        if callable(action):
+            return action(count, source)
+        if isinstance(action, Exception):
+            raise action
+        return SyncReport(
+            symbol=symbol.upper(),
+            period=period,
+            session=session,
+            fetched_bars=12,
+            total_cached_bars=500,
+            api_calls=1,
+            cache_hit_only=False,
+            new_quota_consumed=False,
+            note="ok",
+            source=source.value,
+        )
+
+
+def _make_ops_env(tmp_path: Path):
+    settings = CairnSettings(
+        CAIRN_HOME=tmp_path,
+        CAIRN_NOTIFY_MACOS=False,
+        CAIRN_FEISHU_APP_ID="",
+        CAIRN_FEISHU_APP_SECRET="",
+        CAIRN_FEISHU_RECEIVE_ID="",
+    )
+    settings.ensure_dirs()
+    state_db = StateDatabase(settings.cairn_data_dir / "cairn_state.sqlite")
+    store = MarketDataStore(settings.cairn_data_dir, state_db)
+    ops_db = OpsLogDatabase(settings.cairn_data_dir / "cairn_ops.sqlite")
+    auth_svc = AuthService(settings=settings, state_db=state_db, store=store)
+
+    uni = UniverseConfig(
+        markets={
+            Market.HK: MarketGroupConfig(
+                execution="auto",
+                session=TradeSessionFilter.INTRADAY,
+                symbols=[SymbolEntry(symbol="700.HK", name="腾讯控股")],
+            ),
+            Market.US: MarketGroupConfig(
+                execution="auto",
+                session=TradeSessionFilter.INTRADAY,
+                symbols=[SymbolEntry(symbol="AAPL.US", name="Apple")],
+            ),
+            Market.CN: MarketGroupConfig(
+                execution="signal_only",
+                session=TradeSessionFilter.INTRADAY,
+                symbols=[SymbolEntry(symbol="600519.SH", name="贵州茅台")],
+            ),
+        }
+    )
+    save_universe(uni, settings.universe_file)
+    return settings, state_db, store, ops_db, auth_svc
+
+
+def test_ops_log_job_runs_hotspots_and_report(tmp_path: Path) -> None:
+    ops_db = OpsLogDatabase(tmp_path / "cairn_ops.sqlite", default_retention_days=30)
+
+    # Record repeated + single errors + stale error
+    for _ in range(4):
+        ops_db.record_api_error(
+            source="ops_sync",
+            endpoint="700.HK:1m",
+            error_type="TimeoutError",
+            message="upstream timeout",
+        )
+    ops_db.record_api_error(
+        source="ops_backup",
+        endpoint="gdrive:cairn-backup",
+        error_type="RuntimeError",
+        message="network unreachable",
+    )
+    old_ts = (datetime.now(timezone.utc) - timedelta(days=45)).isoformat()
+    ops_db.record_api_error(
+        source="ops_sync",
+        endpoint="OLD:1m",
+        error_type="TimeoutError",
+        message="stale",
+        created_at=old_ts,
+    )
+
+    run_id = ops_db.start_job_run(job_name="daily_sync:cn,hk", trigger_source="launchd", total_items=4)
+    ops_db.finish_job_run(
+        run_id,
+        status="partial_failed",
+        succeeded_items=3,
+        failed_items=1,
+        retries_total=15,
+        alert_sent=True,
+        summary="3/4 ok, 1 failed",
+        error_message="upstream timeout",
+        duration_seconds=12.4,
+    )
+    old_run_id = ops_db.start_job_run(
+        job_name="daily_sync:us",
+        trigger_source="launchd",
+        total_items=2,
+        started_at=old_ts,
+    )
+    ops_db.finish_job_run(old_run_id, status="ok", succeeded_items=2, failed_items=0)
+
+    pruned = ops_db.prune_old_errors(retention_days=30)
+    assert pruned == 1
+    assert len(ops_db.list_job_runs()) == 1
+
+    report = ops_db.get_ops_report(hours=24)
+    assert report["window_error_count"] == 5
+    assert report["hotspots"][0]["endpoint"] == "700.HK:1m"
+    assert report["hotspots"][0]["count"] == 4
+    assert len(report["latest_by_job"]) == 1
+    assert report["latest_by_job"][0]["alert_sent"] is True
+
+
+def test_retry_async_recovers_within_15_and_exhausts_at_15() -> None:
+    # 1) Recovers on 4th attempt (3 retries)
+    attempts = {"n": 0}
+
+    async def _flaky():
+        attempts["n"] += 1
+        if attempts["n"] < 4:
+            raise TimeoutError("transient timeout")
+        return "recovered"
+
+    val, retries_used = asyncio.run(retry_async(_flaky, max_retries=15, sleep_fn=_noop_sleep))
+    assert val == "recovered"
+    assert retries_used == 3
+
+    # 2) Exhausts all 15 retries -> 16 total attempts
+    always_calls = {"n": 0}
+
+    async def _always_fail():
+        always_calls["n"] += 1
+        raise ConnectionError("network down")
+
+    with pytest.raises(RetryExhaustedError) as exc_info:
+        asyncio.run(retry_async(_always_fail, max_retries=15, sleep_fn=_noop_sleep))
+    assert always_calls["n"] == 16
+    assert exc_info.value.retries_used == 15
+    assert exc_info.value.non_retryable is False
+
+    # 3) Non-retryable error fast-fails on attempt 1 without burning 15 retries
+    auth_calls = {"n": 0}
+
+    async def _auth_fail():
+        auth_calls["n"] += 1
+        raise AuthRequiredError("token expired")
+
+    with pytest.raises(RetryExhaustedError) as auth_exc:
+        asyncio.run(retry_async(_auth_fail, max_retries=15, sleep_fn=_noop_sleep))
+    assert auth_calls["n"] == 1
+    assert auth_exc.value.non_retryable is True
+    assert is_non_retryable_error(QuotaBudgetExceededError("301607")) is True
+
+
+def test_ops_daily_sync_retries_15_logs_to_ops_sqlite_and_alerts_feishu(tmp_path: Path) -> None:
+    settings, state_db, store, ops_db, auth_svc = _make_ops_env(tmp_path)
+    fake_lark = _FakeLarkNotifier(should_succeed=True)
+
+    # 600519.SH 1m recovers after 2 retries (no alert), 700.HK 1m fails all 15 retries -> logs + alerts!
+    def _cn_flaky(attempt: int, source: DataSource) -> SyncReport:
+        assert source == DataSource.LONGBRIDGE
+        if attempt <= 2:
+            raise TimeoutError("temporary timeout")
+        return SyncReport(
+            symbol="600519.SH",
+            period=Period.MIN_1,
+            session=TradeSessionFilter.INTRADAY,
+            fetched_bars=240,
+            total_cached_bars=240,
+            api_calls=1,
+            cache_hit_only=False,
+            new_quota_consumed=False,
+            source="longbridge",
+        )
+
+    fake_sync = _FakeDataSyncService(
+        {
+            ("600519.SH", "1m"): _cn_flaky,
+            ("700.HK", "1m"): RuntimeError("upstream 502 bad gateway"),
+        }
+    )
+
+    ops_svc = OpsService(
+        settings=settings,
+        auth_service=auth_svc,
+        state_db=state_db,
+        store=store,
+        ops_db=ops_db,
+        data_sync_service=fake_sync,  # type: ignore[arg-type]
+        lark_notifier=fake_lark,  # type: ignore[arg-type]
+        sleep_fn=_noop_sleep,
+    )
+
+    res = asyncio.run(
+        ops_svc.run_daily_sync(
+            markets={Market.CN, Market.HK},
+            periods=(Period.MIN_1, Period.DAY),
+            source=DataSource.LONGBRIDGE,
+            max_retries=15,
+            trigger_source="launchd",
+            alert_on_failure=True,
+        )
+    )
+
+    assert res["status"] == "partial_failed"
+    assert res["ok"] is False
+    assert res["total_items"] == 4
+    assert res["succeeded_items"] == 3
+    assert res["failed_count"] == 1
+    # 2 retries recovered on 600519.SH + 15 retries exhausted on 700.HK
+    assert res["retries_total"] == 17
+    assert fake_sync.calls[("700.HK", "1m")] == 16
+    assert fake_sync.calls[("600519.SH", "1m")] == 3
+    assert res["alert_sent"] is True
+
+    # Verify Feishu Card 2.0 alert dispatched
+    assert len(fake_lark.sent_cards) == 1
+    card = fake_lark.sent_cards[0]
+    assert card["schema"] == "2.0"
+    assert card["header"]["template"] == "red"
+
+    # Verify failure persisted in isolated cairn_ops.sqlite
+    errors = ops_db.list_api_errors(source="ops_sync")
+    assert len(errors) == 1
+    assert errors[0]["endpoint"] == "700.HK:1m"
+    assert errors[0]["context"]["retries_used"] == 15
+    assert errors[0]["context"]["attempts"] == 16
+
+    runs = ops_db.list_job_runs()
+    assert len(runs) == 1
+    assert runs[0]["status"] == "partial_failed"
+    assert runs[0]["alert_sent"] is True
+
+
+def test_ops_alert_card_builder_and_launchd_schedule_installer(tmp_path: Path) -> None:
+    card = build_ops_alert_card(
+        title="Cairn 数据同步告警",
+        job_name="daily_sync:cn,hk",
+        summary="1/378 失败",
+        failed_items=[{"target": "700.HK (1m)", "attempts": 16, "error": "timeout"}],
+        total_items=378,
+        failed_count=1,
+        max_retries=15,
+        retries_total=15,
+    )
+    assert card["schema"] == "2.0"
+    assert card["header"]["template"] == "red"
+
+    settings, state_db, store, ops_db, auth_svc = _make_ops_env(tmp_path)
+    commands: list[list[str]] = []
+
+    def _fake_runner(cmd: list[str], _timeout: float) -> subprocess.CompletedProcess[str]:
+        commands.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, stdout="pid = 12345\n", stderr="")
+
+    la_dir = tmp_path / "LaunchAgents"
+    ops_svc = OpsService(
+        settings=settings,
+        auth_service=auth_svc,
+        state_db=state_db,
+        store=store,
+        ops_db=ops_db,
+        command_runner=_fake_runner,
+        launchagents_dir=la_dir,
+        platform_name="darwin",
+    )
+
+    installed = ops_svc.install_schedules(apac_hm=(16, 45), us_hm=(6, 45), gap_check_hm=(7, 30), max_retries=15)
+    assert len(installed) == 4
+    for lbl in (DAILY_APAC_LABEL, DAILY_US_LABEL, DAILY_GAP_CHECK_LABEL, CATALOG_SYNC_LABEL):
+        plist_file = la_dir / f"{lbl}.plist"
+        assert plist_file.is_file()
+        with open(plist_file, "rb") as fp:
+            pdata = plistlib.load(fp)
+        assert pdata["Label"] == lbl
+        assert pdata["RunAtLoad"] is False
+        assert pdata["KeepAlive"] is False
+        assert "StartCalendarInterval" in pdata
+
+    statuses = ops_svc.get_schedules_status()
+    assert all(s["installed"] and s["loaded"] for s in statuses)
+
+    removed = ops_svc.uninstall_schedules()
+    assert set(removed) == {DAILY_APAC_LABEL, DAILY_US_LABEL, DAILY_GAP_CHECK_LABEL, CATALOG_SYNC_LABEL}
+    assert not any((la_dir / f"{lbl}.plist").exists() for lbl in removed)
+
+
+def test_daemon_launchd_keepalive_install_and_uninstall(tmp_path: Path) -> None:
+    mgr = DaemonManager(
+        state_file=tmp_path / "data" / "daemon.json",
+        log_file=tmp_path / "logs" / "cairn-daemon.log",
+        work_dir=tmp_path,
+    )
+    la_dir = tmp_path / "LaunchAgents"
+    calls: list[list[str]] = []
+
+    def _fake_runner(cmd: list[str], _timeout: float) -> subprocess.CompletedProcess[str]:
+        calls.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, stdout="state = running\n\tpid = 43210\n", stderr="")
+
+    st = mgr.install_launchd_agent(
+        target=DaemonTarget.ALL,
+        mode="signal_only",
+        host="127.0.0.1",
+        port=8787,
+        cairn_home=tmp_path,
+        launchagents_dir=la_dir,
+        runner=_fake_runner,
+        platform_name="darwin",
+    )
+    assert st["installed"] is True
+    assert st["loaded"] is True
+    assert st["pid"] == 43210
+
+    plist_path = la_dir / f"{DAEMON_LAUNCHD_LABEL}.plist"
+    with open(plist_path, "rb") as fp:
+        pdata = plistlib.load(fp)
+    assert pdata["Label"] == DAEMON_LAUNCHD_LABEL
+    assert pdata["RunAtLoad"] is True
+    assert pdata["KeepAlive"] is True
+    assert pdata["ThrottleInterval"] == 15
+    assert "--auto-monitor" in pdata["ProgramArguments"]
+
+    restarted = mgr.restart_launchd_agent(
+        launchagents_dir=la_dir,
+        runner=_fake_runner,
+        platform_name="darwin",
+    )
+    assert restarted["loaded"] is True
+    assert any("kickstart" in c for c in calls)
+
+    uninstalled = mgr.uninstall_launchd_agent(
+        launchagents_dir=la_dir,
+        runner=_fake_runner,
+        platform_name="darwin",
+    )
+    assert uninstalled["installed"] is False
+    assert not plist_path.exists()
+
+
+def _make_cn_day_bars(symbol: str, year: int, month: int, day: int, skip_hm: set[tuple[int, int]]) -> list[Bar]:
+    tz = MARKET_TIMEZONES[Market.CN]
+    bars: list[Bar] = []
+    for h, m in CN_FULL_MINUTES:
+        if (h, m) in skip_hm:
+            continue
+        ts_utc = datetime(year, month, day, h, m, 0, tzinfo=tz).astimezone(timezone.utc)
+        bars.append(
+            Bar(
+                symbol=symbol,
+                market=Market.CN,
+                period=Period.MIN_1,
+                timestamp=ts_utc,
+                open=100.0,
+                high=101.0,
+                low=99.5,
+                close=100.5,
+                volume=1000,
+                raw_volume=10,
+                turnover=100_500.0,
+            )
+        )
+    return bars
+
+
+def test_integrity_gap_detection_handles_outages_half_days_and_missing_days() -> None:
+    cn_tz = MARKET_TIMEZONES[Market.CN]
+    us_tz = MARKET_TIMEZONES[Market.US]
+    ref_now = datetime(2026, 11, 28, 10, 0, 0, tzinfo=timezone.utc)
+
+    # 1) CN stock missing 2 scattered bars + a 10-minute power outage window on 2026-11-25,
+    #    and completely missing trading day 2026-11-26 while peers traded on 11-25/26/27.
+    skip = {(11, 0), (14, 30), *{(10, m) for m in range(10, 20)}}
+    ts_25 = [datetime(2026, 11, 25, h, m, 0, tzinfo=cn_tz).astimezone(timezone.utc) for h, m in CN_FULL_MINUTES if (h, m) not in skip]
+    ts_27 = [datetime(2026, 11, 27, h, m, 0, tzinfo=cn_tz).astimezone(timezone.utc) for h, m in CN_FULL_MINUTES]
+    peer_cal = {
+        datetime(2026, 11, 25).date(): (15, 0),
+        datetime(2026, 11, 26).date(): (15, 0),
+        datetime(2026, 11, 27).date(): (15, 0),
+    }
+    gaps = detect_symbol_intraday_gaps(
+        symbol="600519.SH",
+        market=Market.CN,
+        timestamps_utc=ts_25 + ts_27,
+        lookback_days=14,
+        now_utc=ref_now,
+        peer_trading_days=peer_cal,
+    )
+    assert len(gaps) == 4
+    kinds_and_spans = [(g.trade_date, g.kind, g.start_local, g.end_local, g.missing_minutes) for g in gaps]
+    assert ("2026-11-25", "intraday_gap", "10:10", "10:19", 10) in kinds_and_spans
+    assert ("2026-11-25", "intraday_gap", "11:00", "11:00", 1) in kinds_and_spans
+    assert ("2026-11-25", "intraday_gap", "14:30", "14:30", 1) in kinds_and_spans
+    assert ("2026-11-26", "missing_day", "09:30", "15:00", 241) in kinds_and_spans
+
+    # 2) US Black Friday half-day (2026-11-27, 09:30..12:59, 210 bars) must NOT be flagged as missing afternoon!
+    us_ts = [datetime(2026, 11, 27, h, m, 0, tzinfo=us_tz).astimezone(timezone.utc) for h, m in US_HALF_MINUTES]
+    us_gaps = detect_symbol_intraday_gaps(
+        symbol="AAPL.US",
+        market=Market.US,
+        timestamps_utc=us_ts,
+        lookback_days=14,
+        now_utc=ref_now,
+        peer_trading_days={datetime(2026, 11, 27).date(): (12, 59)},
+    )
+    assert us_gaps == []
+
+
+def test_data_sync_service_and_ops_service_repair_gaps_and_mark_verified_empty(tmp_path: Path) -> None:
+    settings, state_db, store, ops_db, auth_svc = _make_ops_env(tmp_path)
+
+    # Seed 600519.SH with two gaps on 2026-11-25:
+    # - 10:15..10:17 (3 bars): genuine power outage -> fake upstream returns these 3 bars (healed!)
+    # - 14:30 (1 bar): genuinely zero-trade upstream -> fake upstream returns empty -> marked verified_gap!
+    yesterday = (datetime.now(timezone.utc) - timedelta(days=2)).astimezone(MARKET_TIMEZONES[Market.CN]).date()
+    outage_hms = {(10, 15), (10, 16), (10, 17)}
+    zero_vol_hms = {(14, 30)}
+    initial_bars = _make_cn_day_bars(
+        "600519.SH",
+        yesterday.year,
+        yesterday.month,
+        yesterday.day,
+        skip_hm=outage_hms | zero_vol_hms,
+    )
+    store.save_bars(initial_bars, session=TradeSessionFilter.INTRADAY)
+
+    # Build a fake HistorySyncer with sync_range that returns the 3 outage bars but NOT 14:30
+    range_calls: list[tuple[str, datetime, datetime]] = []
+
+    class _FakeRepairSyncer:
+        async def sync_range(
+            self,
+            *,
+            symbol: str,
+            period: Period,
+            start_dt: datetime,
+            end_dt: datetime,
+            session: TradeSessionFilter = TradeSessionFilter.INTRADAY,
+        ) -> SyncReport:
+            range_calls.append((symbol, start_dt, end_dt))
+            tz = MARKET_TIMEZONES[Market.CN]
+            healed = [
+                Bar(
+                    symbol=symbol,
+                    market=Market.CN,
+                    period=Period.MIN_1,
+                    timestamp=datetime(yesterday.year, yesterday.month, yesterday.day, h, m, 0, tzinfo=tz).astimezone(
+                        timezone.utc
+                    ),
+                    open=100.0,
+                    high=101.0,
+                    low=99.5,
+                    close=100.5,
+                    volume=1000,
+                    raw_volume=10,
+                    turnover=100_500.0,
+                )
+                for h, m in sorted(outage_hms)
+            ]
+            total = store.save_bars(healed, session=session)
+            return SyncReport(
+                symbol=symbol,
+                period=period,
+                session=session,
+                fetched_bars=len(healed),
+                total_cached_bars=total,
+                api_calls=1,
+                cache_hit_only=False,
+                new_quota_consumed=False,
+                note="repaired",
+            )
+
+    async def _syncer_factory():
+        return _FakeRepairSyncer()
+
+    data_sync_svc = DataSyncService(
+        auth_service=auth_svc,
+        state_db=state_db,
+        store=store,
+        ops_db=ops_db,
+        universe_path=settings.universe_file,
+        syncer_factory=_syncer_factory,  # type: ignore[arg-type]
+    )
+    ops_svc = OpsService(
+        settings=settings,
+        auth_service=auth_svc,
+        state_db=state_db,
+        store=store,
+        ops_db=ops_db,
+        data_sync_service=data_sync_svc,
+        sleep_fn=_noop_sleep,
+    )
+
+    # First run: detects 2 gaps, repairs in ONE merged API call (3 bars added, 1 gap verified_empty)
+    res1 = asyncio.run(
+        ops_svc.run_gap_repair(
+            symbols=["600519.SH"],
+            lookback_days=7,
+            max_retries=15,
+            trigger_source="launchd",
+        )
+    )
+    assert res1["ok"] is True
+    assert res1["gaps_detected"] == 2
+    assert res1["clusters_total"] == 1
+    assert len(range_calls) == 1  # merged same-day gaps into 1 API call!
+    assert res1["bars_added"] == 3
+    assert res1["repaired_gaps"] == 1
+    assert res1["verified_empty_gaps"] == 1
+    assert ops_db.count_verified_gaps() == 1
+
+    # Second run: 0 gaps detected, 0 API calls (healed outage + remembered verified_empty!)
+    res2 = asyncio.run(
+        ops_svc.run_gap_repair(
+            symbols=["600519.SH"],
+            lookback_days=7,
+            max_retries=15,
+            trigger_source="launchd",
+        )
+    )
+    assert res2["ok"] is True
+    assert res2["gaps_detected"] == 0
+    assert len(range_calls) == 1
+    assert data_sync_svc.get_status()["integrity"]["verified_gaps_count"] == 1
+
+
+def test_web_api_ops_report_and_gaps_endpoints(tmp_path: Path) -> None:
+    from fastapi.testclient import TestClient
+
+    from cairn.web.app import create_app
+
+    settings, state_db, store, ops_db, auth_svc = _make_ops_env(tmp_path)
+    yesterday = (datetime.now(timezone.utc) - timedelta(days=2)).astimezone(MARKET_TIMEZONES[Market.CN]).date()
+    store.save_bars(
+        _make_cn_day_bars("600519.SH", yesterday.year, yesterday.month, yesterday.day, skip_hm={(11, 0)}),
+        session=TradeSessionFilter.INTRADAY,
+    )
+    ops_db.record_api_error(
+        source="ops_sync",
+        endpoint="600519.SH:1m",
+        error_type="TimeoutError",
+        message="mock timeout",
+    )
+
+    app = create_app(
+        settings=settings,
+        state_db=state_db,
+        store=store,
+        ops_log_db=ops_db,
+        universe_path=settings.universe_file,
+        strategies_path=settings.strategies_file,
+        auth_service=auth_svc,
+    )
+    with TestClient(app) as client:
+        rep = client.get("/api/ops/report?hours=24")
+        assert rep.status_code == 200
+        body = rep.json()
+        assert body["window_error_count"] == 1
+        assert "daemon" in body and "schedules" in body and "backup" in body
+
+        gaps = client.get("/api/ops/gaps?lookback_days=7&market=CN")
+        assert gaps.status_code == 200
+        gbody = gaps.json()
+        assert gbody["total_gaps"] == 1
+        assert gbody["gaps"][0]["symbol"] == "600519.SH"
+        assert gbody["gaps"][0]["start_local"] == "11:00"
+
+
+def test_ops_precheck_skips_isolated_timeout_and_triggers_on_frequent_error(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from typer.testing import CliRunner
+
+    from cairn.cli.main import app as cli_app
+
+    monkeypatch.setenv("CAIRN_HOME", str(tmp_path))
+    ops_db = OpsLogDatabase(tmp_path / "data" / "cairn_ops.sqlite")
+
+    # Mock healthy daemon + healthy local web probe
+    class _HealthyMgr:
+        def get_launchd_status(self):
+            return {"loaded": True, "pid": 1234}
+
+        def status(self, *, clean_stale: bool = False):
+            return type("St", (), {"running": True, "state": None})()
+
+    monkeypatch.setattr("cairn.cli.main._build_daemon_manager", lambda settings=None: (settings, _HealthyMgr()))
+    monkeypatch.setattr(
+        "cairn.cli.main.probe_local_cairn_web",
+        lambda host="127.0.0.1", port=8787: {"url": "http://127.0.0.1:8787"},
+    )
+
+    runner = CliRunner()
+
+    # 1) Single isolated transient timeout -> exit 1 (skip waking Orca agent)
+    ops_db.record_api_error(
+        source="global_markets",
+        endpoint="eastmoney:quote",
+        error_type="ReadTimeout",
+        message="request timed out",
+    )
+    res_skip = runner.invoke(cli_app, ["ops", "precheck", "--hours", "24", "--min-repeat", "3"])
+    assert res_skip.exit_code == 1, res_skip.output
+
+    # 2) Same timeout happens 3 times (frequent!) -> exit 0 (trigger Orca agent!)
+    for _ in range(2):
+        ops_db.record_api_error(
+            source="global_markets",
+            endpoint="eastmoney:quote",
+            error_type="ReadTimeout",
+            message="request timed out",
+        )
+    res_trigger = runner.invoke(cli_app, ["ops", "precheck", "--hours", "24", "--min-repeat", "3"])
+    assert res_trigger.exit_code == 0, res_trigger.output
+    assert "ANOMALY_DETECTED" in res_trigger.output
+
+

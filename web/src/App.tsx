@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
+  Activity,
   CandlestickChart,
   ChevronLeft,
   ChevronRight,
@@ -27,6 +28,7 @@ import { GridOptimizer } from "./pages/GridOptimizer";
 import { LiveMonitorView } from "./pages/LiveMonitorView";
 import { MarketResearchView } from "./pages/MarketResearchView";
 import { NewsAiView } from "./pages/NewsAiView";
+import { OpsCenterView } from "./pages/OpsCenterView";
 import { StrategyCompareView } from "./pages/StrategyCompareView";
 import { SystemConnectView } from "./pages/SystemConnectView";
 import type {
@@ -118,6 +120,12 @@ const NAV_GROUPS: NavGroup[] = [
         label: "缓存与配额",
         desc: "Parquet 原始缓存水位线、在线增量回补与月度免费配额账本",
         icon: Database,
+      },
+      {
+        id: "ops",
+        label: "运维中心",
+        desc: "常驻守护、launchd 定时任务、1m 缺口巡检补洞与 cairn_ops.sqlite 错误热点",
+        icon: Activity,
       },
       {
         id: "system",
@@ -583,6 +591,15 @@ export default function App() {
                 onJumpBacktest={handleOpenInWorkbench}
                 onJumpResearch={handleOpenInResearch}
                 onResolveSymbolName={rememberSymbolName}
+                onDataChanged={() => void loadBootstrap()}
+              />
+            </div>
+          )}
+
+          {mountedTabs.includes("ops") && (
+            <div className={activeTab === "ops" ? "" : "hidden"}>
+              <OpsCenterView
+                active={activeTab === "ops"}
                 onDataChanged={() => void loadBootstrap()}
               />
             </div>

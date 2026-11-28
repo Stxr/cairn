@@ -37,7 +37,7 @@ done
 SCRIPT_DIR="$(cd -P "$(dirname "$SCRIPT_SOURCE")" && pwd)"
 FALLBACK_REPO_ROOT="$(cd -P "$SCRIPT_DIR/.." && pwd)"
 
-ALL_JOBS=(longbridge tushare gdrive catalog)
+ALL_JOBS=(daemon daily-apac daily-us daily-gap-check longbridge tushare gdrive catalog)
 
 usage() {
   cat <<'EOF'
@@ -117,13 +117,17 @@ resolve_repo_root() {
 
 normalize_job() {
   case "${1:-}" in
+    daemon|web) echo "daemon" ;;
+    daily-apac|apac) echo "daily-apac" ;;
+    daily-us|us) echo "daily-us" ;;
+    daily-gap-check|gap-check|gaps) echo "daily-gap-check" ;;
     tushare|ts) echo "tushare" ;;
     longbridge|lb|sync380) echo "longbridge" ;;
     gdrive|gd) echo "gdrive" ;;
     catalog|cat) echo "catalog" ;;
     all) echo "all" ;;
     *)
-      echo "ERROR: 未知任务名称 '${1:-}'（支持: longbridge | tushare | gdrive | catalog | all）" >&2
+      echo "ERROR: 未知任务名称 '${1:-}'（支持: daemon | daily-apac | daily-us | longbridge | tushare | gdrive | catalog | all）" >&2
       exit 1
       ;;
   esac
@@ -134,6 +138,34 @@ load_job_meta() {
   local job="$1"
   JOB_LOCK_PID_FILE=""
   case "$job" in
+    daemon)
+      JOB_LABEL="com.cairn.daemon"
+      JOB_DIR_TAG="常驻核心"
+      JOB_PLIST="$LAUNCH_AGENTS_DIR/com.cairn.daemon.plist"
+      JOB_LOG="$LOGS_DIR/cairn-daemon.log"
+      JOB_PID_FILE="$DATA_DIR/daemon.pid"
+      ;;
+    daily-apac)
+      JOB_LABEL="com.cairn.daily-sync-apac"
+      JOB_DIR_TAG="每日盘后"
+      JOB_PLIST="$LAUNCH_AGENTS_DIR/com.cairn.daily-sync-apac.plist"
+      JOB_LOG="$LOGS_DIR/daily-sync-apac.log"
+      JOB_PID_FILE="$DATA_DIR/daily-sync-apac.pid"
+      ;;
+    daily-us)
+      JOB_LABEL="com.cairn.daily-sync-us"
+      JOB_DIR_TAG="每日盘后"
+      JOB_PLIST="$LAUNCH_AGENTS_DIR/com.cairn.daily-sync-us.plist"
+      JOB_LOG="$LOGS_DIR/daily-sync-us.log"
+      JOB_PID_FILE="$DATA_DIR/daily-sync-us.pid"
+      ;;
+    daily-gap-check)
+      JOB_LABEL="com.cairn.daily-gap-check"
+      JOB_DIR_TAG="每日补洞"
+      JOB_PLIST="$LAUNCH_AGENTS_DIR/com.cairn.daily-gap-check.plist"
+      JOB_LOG="$LOGS_DIR/daily-gap-check.log"
+      JOB_PID_FILE="$DATA_DIR/daily-gap-check.pid"
+      ;;
     tushare)
       JOB_LABEL="com.cairn.tushare-sync"
       JOB_DIR_TAG="远端→本地"
@@ -440,6 +472,22 @@ cmd_start() {
 
   local prog_args=()
   case "$job" in
+    daemon)
+      echo "ℹ 常驻核心服务请使用: cairn daemon install-launchd" >&2
+      exit 0
+      ;;
+    daily-apac)
+      [[ ${#extra_args[@]} -eq 0 ]] && extra_args=(--markets CN,HK --max-retries 15 --trigger launchd)
+      prog_args=(/usr/bin/caffeinate -i "$cairn_bin" ops sync-daily "${extra_args[@]}")
+      ;;
+    daily-us)
+      [[ ${#extra_args[@]} -eq 0 ]] && extra_args=(--markets US --max-retries 15 --trigger launchd)
+      prog_args=(/usr/bin/caffeinate -i "$cairn_bin" ops sync-daily "${extra_args[@]}")
+      ;;
+    daily-gap-check)
+      [[ ${#extra_args[@]} -eq 0 ]] && extra_args=(--lookback-days 14 --max-retries 15 --trigger launchd)
+      prog_args=(/usr/bin/caffeinate -i "$cairn_bin" ops repair-gaps "${extra_args[@]}")
+      ;;
     tushare)
       [[ ${#extra_args[@]} -eq 0 ]] && extra_args=(--phases 1,2,3,4,5,6 --interval 1.7 --backoff 65)
       prog_args=(/usr/bin/caffeinate -i "$cairn_bin" sync --source tushare "${extra_args[@]}")

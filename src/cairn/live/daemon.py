@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import json
 import os
+import plistlib
+import shutil
 import signal
 import socket
 import subprocess
@@ -20,11 +22,30 @@ import sys
 import time
 import urllib.request
 from collections import deque
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
 from typing import Any
+
+DAEMON_LAUNCHD_LABEL = "com.cairn.daemon"
+_DAEMON_LAUNCHD_PATH = "{home}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+CommandRunner = Callable[[list[str], float], subprocess.CompletedProcess[str]]
+
+
+def _default_launchd_runner(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+
+
+def _resolve_cairn_cli_bin() -> list[str]:
+    cairn_bin = shutil.which("cairn")
+    if cairn_bin and Path(cairn_bin).is_file():
+        return [str(Path(cairn_bin).resolve())]
+    home_local = Path.home() / ".local" / "bin" / "cairn"
+    if home_local.is_file():
+        return [str(home_local.resolve())]
+    return [sys.executable, "-m", "cairn.cli.main"]
 
 
 class DaemonTarget(str, Enum):
@@ -541,3 +562,238 @@ class DaemonManager:
             startup_wait=startup_wait,
         )
         return stopped, started
+
+    # --- macOS launchd KeepAlive Auto-Start Management (`com.cairn.daemon`) ---
+
+    def build_launchd_plist(
+        self,
+        *,
+        target: DaemonTarget = DaemonTarget.ALL,
+        mode: str = "signal_only",
+        universe_file: Path | None = None,
+        strategies_file: Path | None = None,
+        host: str = "127.0.0.1",
+        port: int = 8787,
+        prevent_idle_sleep: bool = True,
+        cairn_home: Path | None = None,
+    ) -> dict[str, Any]:
+        eff_home = (cairn_home or self.work_dir).expanduser().resolve()
+        eff_uni = (universe_file or (eff_home / "config" / "universe.yaml")).expanduser().resolve()
+        eff_strat = (strategies_file or (eff_home / "config" / "strategies.yaml")).expanduser().resolve()
+
+        cli_base = _resolve_cairn_cli_bin()
+        if target == DaemonTarget.BOT:
+            sub_argv = [*cli_base, "bot"]
+        elif target == DaemonTarget.WEB:
+            sub_argv = [
+                *cli_base,
+                "web",
+                "--host",
+                host,
+                "--port",
+                str(port),
+                "--no-open",
+                "--universe-file",
+                str(eff_uni),
+                "--strategies-file",
+                str(eff_strat),
+            ]
+        elif target == DaemonTarget.MONITOR:
+            sub_argv = [
+                *cli_base,
+                "monitor",
+                "--mode",
+                mode,
+                "--universe-file",
+                str(eff_uni),
+                "--strategies-file",
+                str(eff_strat),
+            ]
+        else:
+            sub_argv = [
+                *cli_base,
+                "web",
+                "--host",
+                host,
+                "--port",
+                str(port),
+                "--no-open",
+                "--auto-monitor",
+                "--mode",
+                mode,
+                "--universe-file",
+                str(eff_uni),
+                "--strategies-file",
+                str(eff_strat),
+            ]
+
+        prog_args = (
+            ["/usr/bin/caffeinate", "-i", *sub_argv]
+            if prevent_idle_sleep and Path("/usr/bin/caffeinate").is_file()
+            else sub_argv
+        )
+        home_str = str(Path.home())
+        return {
+            "Label": DAEMON_LAUNCHD_LABEL,
+            "ProgramArguments": prog_args,
+            "WorkingDirectory": str(eff_home),
+            "RunAtLoad": True,
+            "KeepAlive": True,
+            "ThrottleInterval": 15,
+            "StandardOutPath": str(self.log_file),
+            "StandardErrorPath": str(self.log_file),
+            "EnvironmentVariables": {
+                "CAIRN_HOME": str(eff_home),
+                "HOME": home_str,
+                "PATH": _DAEMON_LAUNCHD_PATH.format(home=home_str),
+                "PYTHONUNBUFFERED": "1",
+                "COLUMNS": "140",
+            },
+        }
+
+    def get_launchd_status(
+        self,
+        *,
+        launchagents_dir: Path | None = None,
+        runner: CommandRunner | None = None,
+        platform_name: str | None = None,
+    ) -> dict[str, Any]:
+        plat = platform_name or sys.platform
+        supported = plat == "darwin"
+        la_dir = launchagents_dir if launchagents_dir is not None else (Path.home() / "Library" / "LaunchAgents")
+        plist_path = la_dir / f"{DAEMON_LAUNCHD_LABEL}.plist"
+        installed = plist_path.is_file()
+        loaded = False
+        pid: int | None = None
+        cmd_runner = runner or _default_launchd_runner
+
+        if supported and installed:
+            uid = os.getuid()
+            res = cmd_runner(["launchctl", "print", f"gui/{uid}/{DAEMON_LAUNCHD_LABEL}"], 10.0)
+            loaded = res.returncode == 0
+            if loaded:
+                for line in res.stdout.splitlines():
+                    stripped = line.strip()
+                    if stripped.startswith("pid = "):
+                        val = stripped.split("=", 1)[1].strip()
+                        if val.isdigit():
+                            pid = int(val)
+                            break
+
+        return {
+            "supported": supported,
+            "label": DAEMON_LAUNCHD_LABEL,
+            "installed": installed,
+            "loaded": loaded,
+            "pid": pid,
+            "plist_path": str(plist_path),
+            "log_path": str(self.log_file),
+        }
+
+    def install_launchd_agent(
+        self,
+        *,
+        target: DaemonTarget = DaemonTarget.ALL,
+        mode: str = "signal_only",
+        universe_file: Path | None = None,
+        strategies_file: Path | None = None,
+        host: str = "127.0.0.1",
+        port: int = 8787,
+        prevent_idle_sleep: bool = True,
+        cairn_home: Path | None = None,
+        launchagents_dir: Path | None = None,
+        runner: CommandRunner | None = None,
+        platform_name: str | None = None,
+    ) -> dict[str, Any]:
+        plat = platform_name or sys.platform
+        if plat != "darwin":
+            raise DaemonError("`install-launchd` 仅支持 macOS；Linux 请使用 systemd。")
+
+        cmd_runner = runner or _default_launchd_runner
+        la_dir = launchagents_dir if launchagents_dir is not None else (Path.home() / "Library" / "LaunchAgents")
+        la_dir.mkdir(parents=True, exist_ok=True)
+        self.log_file.parent.mkdir(parents=True, exist_ok=True)
+        plist_path = la_dir / f"{DAEMON_LAUNCHD_LABEL}.plist"
+
+        # Gracefully stop any unmanaged Popen daemon first so ports / single WS don't collide
+        st = self.status(clean_stale=True)
+        if st.running and st.state is not None:
+            self.stop(timeout=10.0, force=True)
+
+        payload = self.build_launchd_plist(
+            target=target,
+            mode=mode,
+            universe_file=universe_file,
+            strategies_file=strategies_file,
+            host=host,
+            port=port,
+            prevent_idle_sleep=prevent_idle_sleep,
+            cairn_home=cairn_home,
+        )
+        tmp = plist_path.with_suffix(".plist.tmp")
+        with open(tmp, "wb") as fp:
+            plistlib.dump(payload, fp, fmt=plistlib.FMT_XML, sort_keys=True)
+        os.replace(tmp, plist_path)
+
+        uid = os.getuid()
+        domain = f"gui/{uid}"
+        cmd_runner(["launchctl", "bootout", f"{domain}/{DAEMON_LAUNCHD_LABEL}"], 10.0)
+        boot = cmd_runner(["launchctl", "bootstrap", domain, str(plist_path)], 15.0)
+        if boot.returncode != 0:
+            legacy = cmd_runner(["launchctl", "load", "-w", str(plist_path)], 15.0)
+            if legacy.returncode != 0:
+                err = (boot.stderr or legacy.stderr or "launchctl bootstrap failed").strip()
+                raise DaemonError(f"启用 {DAEMON_LAUNCHD_LABEL} 失败: {err}")
+
+        return self.get_launchd_status(
+            launchagents_dir=la_dir,
+            runner=cmd_runner,
+            platform_name=plat,
+        )
+
+    def uninstall_launchd_agent(
+        self,
+        *,
+        launchagents_dir: Path | None = None,
+        runner: CommandRunner | None = None,
+        platform_name: str | None = None,
+    ) -> dict[str, Any]:
+        plat = platform_name or sys.platform
+        la_dir = launchagents_dir if launchagents_dir is not None else (Path.home() / "Library" / "LaunchAgents")
+        plist_path = la_dir / f"{DAEMON_LAUNCHD_LABEL}.plist"
+        cmd_runner = runner or _default_launchd_runner
+        if plat == "darwin":
+            uid = os.getuid()
+            cmd_runner(["launchctl", "bootout", f"gui/{uid}/{DAEMON_LAUNCHD_LABEL}"], 10.0)
+        if plist_path.exists():
+            try:
+                plist_path.unlink()
+            except OSError:
+                pass
+        return self.get_launchd_status(
+            launchagents_dir=la_dir,
+            runner=cmd_runner,
+            platform_name=plat,
+        )
+
+    def restart_launchd_agent(
+        self,
+        *,
+        launchagents_dir: Path | None = None,
+        runner: CommandRunner | None = None,
+        platform_name: str | None = None,
+    ) -> dict[str, Any]:
+        plat = platform_name or sys.platform
+        if plat != "darwin":
+            raise DaemonError("launchd 仅支持 macOS。")
+        cmd_runner = runner or _default_launchd_runner
+        uid = os.getuid()
+        res = cmd_runner(["launchctl", "kickstart", "-k", f"gui/{uid}/{DAEMON_LAUNCHD_LABEL}"], 15.0)
+        if res.returncode != 0:
+            err = (res.stderr or res.stdout or "launchctl kickstart failed").strip()
+            raise DaemonError(f"重启 launchd 守护进程失败: {err}")
+        return self.get_launchd_status(
+            launchagents_dir=launchagents_dir,
+            runner=cmd_runner,
+            platform_name=plat,
+        )

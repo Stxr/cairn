@@ -826,3 +826,82 @@ def build_notice_card(
         width_mode="compact",
         summary=title,
     )
+
+
+def build_ops_alert_card(
+    *,
+    title: str,
+    job_name: str,
+    summary: str,
+    failed_items: list[dict[str, Any]] | None = None,
+    total_items: int = 0,
+    failed_count: int = 0,
+    max_retries: int = 15,
+    retries_total: int = 0,
+    duration_seconds: float = 0.0,
+    trigger_source: str = "launchd",
+    ops_db_path: str = "~/.cairn/data/cairn_ops.sqlite",
+    severity: str = "error",
+) -> dict[str, Any]:
+    """Card 2.0 operational alert card for sync/backup/daemon retry exhaustion & failures."""
+    is_warn = severity == "warning"
+    template = "orange" if is_warn else "red"
+    accent = "orange" if is_warn else "red"
+    tag_label = "运维告警" if not is_warn else "运维提醒"
+
+    eff_failed = failed_count if failed_count > 0 else len(failed_items or [])
+    fail_ratio = f"{eff_failed}/{total_items}" if total_items > 0 else str(eff_failed)
+
+    elements: list[dict[str, Any]] = [
+        _kpi_row(
+            [
+                ("任务名称", job_name, accent),
+                ("失败项数", fail_ratio, accent),
+                ("重试策略", f"最多 {max_retries} 次 (累计 {retries_total})", "orange" if retries_total else None),
+            ]
+        ),
+        _fields_div(
+            [
+                ("触发来源", f"`{trigger_source}`"),
+                ("运行耗时", f"{duration_seconds:.1f}s"),
+                ("摘要说明", summary or "任务执行出现失败"),
+                ("故障日志库", f"`{ops_db_path}`"),
+            ]
+        ),
+    ]
+
+    items = list(failed_items or [])
+    if items:
+        lines: list[str] = []
+        for it in items[:8]:
+            target = str(it.get("target") or it.get("symbol") or it.get("endpoint") or "-")
+            attempts = it.get("attempts")
+            err = str(it.get("error") or it.get("message") or "未知错误").replace("\n", " ")[:140]
+            att_tag = f" (尝试 {attempts} 次)" if attempts else ""
+            lines.append(f"- **`{target}`**{att_tag}：{err}")
+        if len(items) > 8:
+            lines.append(f"- *…其余 {len(items) - 8} 项失败已全部写入 `cairn_ops.sqlite`*")
+        elements.append(
+            {
+                "tag": "markdown",
+                "content": "**失败明细（已耗尽重试）**\n" + "\n".join(lines),
+            }
+        )
+
+    elements.append(
+        {
+            "tag": "markdown",
+            "content": "<font color='grey'>可在终端运行 `cairn ops report` 或查询 `~/.cairn/data/cairn_ops.sqlite` 查看完整失败堆栈与历史趋势。</font>",
+            "text_size": "notation",
+        }
+    )
+
+    return _card_shell(
+        title=title,
+        subtitle=f"Cairn 运维守护告警 · {job_name}",
+        template=template,
+        tags=[(tag_label, accent), (f"失败 {fail_ratio}", accent)],
+        elements=elements,
+        width_mode="fill",
+        summary=f"[Cairn 告警] {job_name}: {summary[:80]}",
+    )

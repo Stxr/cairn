@@ -572,9 +572,9 @@ export function KlineChart({
       chart.timeScale().setVisibleLogicalRange(savedRangeRef.current);
     } else {
       savedRangeRef.current = null;
-      if (bars.length > 260) {
+      if (bars.length > 265) {
         chart.timeScale().setVisibleLogicalRange({
-          from: bars.length - 240,
+          from: bars.length - 252,
           to: bars.length + 6,
         });
       } else {

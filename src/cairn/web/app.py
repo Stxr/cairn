@@ -38,12 +38,14 @@ from cairn.data.quota import QuotaBudgetExceededError, StateDatabase, make_histo
 from cairn.data.storage import MARKET_TIMEZONES, MarketDataStore
 from cairn.data.syncer import HistorySyncer, SyncReport
 from cairn.data.tushare import MacroDataStore
+from cairn.live.daemon import DaemonManager, read_web_runtime
 from cairn.service.ai_service import AiService, evaluate_ai_analyses_history
 from cairn.service.auth_service import AuthService
 from cairn.service.backup_service import BackupService
 from cairn.service.data_sync_service import DataSource, DataSyncService
 from cairn.service.global_market_service import GlobalMarketService
 from cairn.service.news_service import NewsService
+from cairn.service.ops_service import OpsService
 from cairn.service.runtime_manager import RuntimeManager
 from cairn.service.watchlist_service import WatchlistService
 from cairn.strategy import STRATEGY_REGISTRY, create_strategy, list_strategy_metadata
@@ -63,6 +65,9 @@ from cairn.web.schemas import (
     MonitorStartRequest,
     NotifyTestRequest,
     OAuthStartRequest,
+    OpsRepairGapsRequest,
+    OpsScheduleRequest,
+    OpsSyncDailyRequest,
     QuotaSeedRequest,
     SyncRequest,
     TokenConfigRequest,
@@ -359,10 +364,25 @@ def create_app(
         state_db=db,
         store=data_store,
         macro_store=macro_store,
+        ops_db=ops_db,
         universe_path=eff_universe_path,
         syncer_factory=syncer_factory,
     )
     data_sync_holder["instance"] = data_sync_svc
+    ops_svc = OpsService(
+        settings=cfg,
+        auth_service=auth_svc,
+        state_db=db,
+        store=data_store,
+        ops_db=ops_db,
+        data_sync_service=data_sync_svc,
+    )
+    daemon_mgr = DaemonManager(
+        state_file=cfg.cairn_data_dir / "daemon.json",
+        log_file=cfg.cairn_logs_dir / "cairn-daemon.log",
+        work_dir=cfg.cairn_home,
+    )
+    ops_bg_tasks: dict[str, asyncio.Task[Any]] = {}
 
     runtime_mgr = runtime_manager or RuntimeManager(
         auth_service=auth_svc,
@@ -863,8 +883,7 @@ def create_app(
     async def post_catalog_sync(req: CatalogSyncRequest | None = None) -> dict[str, Any]:
         markets = tuple(req.markets) if req and req.markets else ("CN", "HK", "US")
         async with catalog_sync_lock:
-            res = await sync_symbol_catalog(
-                db,
+            res = await data_sync_svc.sync_catalog(
                 markets=markets,
                 universe_path=eff_universe_path,
             )
@@ -1294,6 +1313,28 @@ def create_app(
         except Exception as exc:
             raise HTTPException(status_code=503, detail=f"拉取全球标的 K 线失败：{exc}") from exc
 
+    @app.get("/api/markets/global/macro-history")
+    async def get_global_macro_history(
+        indicator_id: str = Query(..., min_length=1, description="TEMP_HK | TEMP_US | TEMP_CN | CNN_FNG | CRYPTO_FNG | GOLD_SILVER_RATIO | US_CN_SPREAD"),
+        as_of: str | None = Query(default=None),
+        days: int = Query(default=1095, ge=30, le=1200),
+        force_refresh: bool = Query(default=False),
+    ) -> dict[str, Any]:
+        try:
+            return await global_mkt_svc.get_macro_indicator_history(
+                indicator_id,
+                as_of=as_of,
+                days=days,
+                force_refresh=force_refresh,
+                news_service=news_svc,
+            )
+        except CairnDomainError:
+            raise
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail=f"拉取宏观情绪历史走势失败：{exc}") from exc
+
     @app.get("/api/markets/global/favorites")
     async def get_global_market_favorites() -> dict[str, Any]:
         return {
@@ -1318,6 +1359,188 @@ def create_app(
             "summary": ops_db.get_summary(),
             "items": ops_db.list_api_errors(source=source, limit=limit),
         }
+
+    def _parse_hhmm_web(raw: str) -> tuple[int, int]:
+        parts = raw.strip().split(":")
+        if len(parts) != 2 or not parts[0].isdigit() or not parts[1].isdigit():
+            raise HTTPException(status_code=400, detail=f"时间格式必须为 HH:MM，收到: {raw}")
+        h, m = int(parts[0]), int(parts[1])
+        if not (0 <= h <= 23 and 0 <= m <= 59):
+            raise HTTPException(status_code=400, detail=f"时间超出范围: {raw}")
+        return h, m
+
+    @app.get("/api/ops/report")
+    async def get_ops_report(
+        hours: int = Query(default=24, ge=1, le=720),
+    ) -> dict[str, Any]:
+        report = ops_db.get_ops_report(hours=hours)
+        ld_status = await asyncio.to_thread(daemon_mgr.get_launchd_status)
+        schedules = await asyncio.to_thread(ops_svc.get_schedules_status)
+        backup_st = await asyncio.to_thread(backup_svc.get_status, include_remote=False)
+        active_tasks = {
+            name: (not task.done())
+            for name, task in list(ops_bg_tasks.items())
+        }
+        return {
+            **report,
+            "daemon": {
+                "running": daemon_mgr.status(clean_stale=False).running or bool(ld_status.get("loaded")),
+                "launchd": ld_status,
+                "web": read_web_runtime(cfg.cairn_data_dir, clean_stale=False, probe_default_port=False),
+            },
+            "schedules": schedules,
+            "backup": backup_st,
+            "active_tasks": active_tasks,
+        }
+
+    @app.get("/api/ops/gaps")
+    async def get_ops_gaps(
+        lookback_days: int = Query(default=14, ge=1, le=90),
+        market: str | None = Query(default=None),
+        include_verified: bool = Query(default=False),
+    ) -> dict[str, Any]:
+        mkt_set: set[Market] | None = None
+        if market and market.strip():
+            try:
+                mkt_set = {Market(market.strip().upper())}
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=f"无效市场 '{market}'") from exc
+        audit = await asyncio.to_thread(
+            data_sync_svc.audit_gaps,
+            markets=mkt_set,
+            lookback_days=lookback_days,
+            include_verified=include_verified,
+        )
+        return {
+            **{k: v for k, v in audit.items() if k != "gaps"},
+            "gaps": [g.to_dict() for g in audit["gaps"][:200]],
+        }
+
+    @app.post("/api/ops/repair-gaps")
+    async def post_ops_repair_gaps(req: OpsRepairGapsRequest | None = None) -> dict[str, Any]:
+        eff = req or OpsRepairGapsRequest()
+        mkt_set: set[Market] | None = None
+        if eff.market and eff.market.strip():
+            try:
+                mkt_set = {Market(eff.market.strip().upper())}
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=f"无效市场 '{eff.market}'") from exc
+
+        existing = ops_bg_tasks.get("repair_gaps")
+        if existing is not None and not existing.done():
+            return {
+                "started": False,
+                "already_running": True,
+                "message": "已有 1m 缺口补全任务正在后台运行，请稍后刷新查看进度。",
+            }
+
+        async def _runner() -> dict[str, Any]:
+            return await ops_svc.run_gap_repair(
+                markets=mkt_set,
+                lookback_days=eff.lookback_days,
+                max_retries=eff.max_retries,
+                trigger_source="web",
+                alert_on_failure=True,
+                universe_path=eff_universe_path,
+            )
+
+        if not eff.background:
+            return await _runner()
+
+        ops_bg_tasks["repair_gaps"] = asyncio.create_task(_runner(), name="cairn-web-ops-repair-gaps")
+        return {
+            "started": True,
+            "already_running": False,
+            "message": f"已启动后台 1m 缺口精确补全（近 {eff.lookback_days} 天，最多重试 {eff.max_retries} 次）",
+        }
+
+    @app.post("/api/ops/sync-daily")
+    async def post_ops_sync_daily(req: OpsSyncDailyRequest | None = None) -> dict[str, Any]:
+        eff = req or OpsSyncDailyRequest()
+        mkt_set: set[Market] | None = None
+        if eff.markets:
+            try:
+                mkt_set = {Market(m.strip().upper()) for m in eff.markets if m.strip()}
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=f"无效市场列表: {eff.markets}") from exc
+
+        existing = ops_bg_tasks.get("sync_daily")
+        if existing is not None and not existing.done():
+            return {
+                "started": False,
+                "already_running": True,
+                "message": "已有每日增量同步任务正在后台运行，请稍后刷新。",
+            }
+
+        async def _runner() -> dict[str, Any]:
+            return await ops_svc.run_daily_sync(
+                markets=mkt_set,
+                source=DataSource.LONGBRIDGE,
+                max_retries=eff.max_retries,
+                trigger_source="web",
+                alert_on_failure=True,
+                universe_path=eff_universe_path,
+            )
+
+        if not eff.background:
+            return await _runner()
+
+        mkt_label = ",".join(sorted(m.value for m in mkt_set)) if mkt_set else "全三地"
+        ops_bg_tasks["sync_daily"] = asyncio.create_task(_runner(), name="cairn-web-ops-sync-daily")
+        return {
+            "started": True,
+            "already_running": False,
+            "message": f"已启动后台 Longbridge 增量同步（{mkt_label}，最多重试 {eff.max_retries} 次）",
+        }
+
+    @app.post("/api/ops/alert-test")
+    async def post_ops_alert_test() -> dict[str, Any]:
+        outcomes = await ops_svc.send_ops_alert(
+            title="Cairn Web 运维告警通道测试",
+            job_name="ops_alert_web_test",
+            summary="来自 Web 运维中心的测试告警卡片（验证飞书 Card 2.0 与 macOS 系统通知）。",
+            failed_items=[
+                {"target": "700.HK (1m)", "attempts": 16, "error": "模拟测试：重试 15 次后告警联调"}
+            ],
+            total_items=1,
+            failed_count=1,
+            max_retries=15,
+            retries_total=15,
+            duration_seconds=0.1,
+            trigger_source="web",
+            severity="warning",
+        )
+        return {"ok": any(outcomes.values()), "outcomes": outcomes}
+
+    @app.post("/api/ops/schedule")
+    async def post_ops_schedule(req: OpsScheduleRequest) -> dict[str, Any]:
+        try:
+            if req.enabled:
+                apac_hm = _parse_hhmm_web(req.apac)
+                us_hm = _parse_hhmm_web(req.us)
+                gap_hm = _parse_hhmm_web(req.gap_check)
+                installed = await asyncio.to_thread(
+                    ops_svc.install_schedules,
+                    apac_hm=apac_hm,
+                    us_hm=us_hm,
+                    gap_check_hm=gap_hm,
+                    max_retries=req.max_retries,
+                )
+                return {
+                    "ok": True,
+                    "enabled": True,
+                    "schedules": await asyncio.to_thread(ops_svc.get_schedules_status),
+                    "installed_count": len(installed),
+                }
+            removed = await asyncio.to_thread(ops_svc.uninstall_schedules)
+            return {
+                "ok": True,
+                "enabled": False,
+                "schedules": await asyncio.to_thread(ops_svc.get_schedules_status),
+                "removed": removed,
+            }
+        except RuntimeError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     # --- Longbridge News / Market Temperature & Pluggable AI Routes ---
 

@@ -11,6 +11,7 @@ export type TabId =
   | "grid"
   | "monitor"
   | "cache"
+  | "ops"
   | "system";
 
 export interface OAuthFlowStatus {
@@ -952,6 +953,40 @@ export interface MacroRatioItem {
   detail: string;
 }
 
+export interface MacroHistorySeriesMeta {
+  key: string;
+  name: string;
+  color: string;
+  style: "solid" | "dashed";
+  area: boolean;
+}
+
+export interface MacroHistoryThreshold {
+  value: number;
+  label: string;
+  color: string;
+}
+
+export interface MacroHistoryResponse {
+  id: string;
+  badge: string;
+  title: string;
+  unit: string;
+  y_min: number | null;
+  y_max: number | null;
+  as_of: string | null;
+  series: MacroHistorySeriesMeta[];
+  thresholds: MacroHistoryThreshold[];
+  points: Record<string, string | number | null>[];
+  summary: {
+    latest: number | null;
+    min: number | null;
+    max: number | null;
+    avg: number | null;
+    count: number;
+  };
+}
+
 export interface GlobalMarketSnapshotResponse {
   as_of: string | null;
   is_historical: boolean;
@@ -962,6 +997,7 @@ export interface GlobalMarketSnapshotResponse {
   market_temperatures: Record<string, MarketTemperatureItem>;
   sentiment_gauges?: SentimentGaugeItem[];
   macro_ratios?: MacroRatioItem[];
+  macro_economy?: MacroRatioItem[];
 }
 
 export type GlobalKlinePeriod = "day" | "1h" | "5m" | "1m";
@@ -982,4 +1018,141 @@ export interface GlobalMarketKlineResponse {
   count: number;
   bars: BarPoint[];
   indicators: Record<string, IndicatorSeriesData>;
+}
+
+export interface OpsErrorHotspot {
+  source: string;
+  endpoint: string;
+  error_type: string;
+  count: number;
+  first_at: string | null;
+  last_at: string | null;
+  sample_message: string;
+}
+
+export interface OpsErrorLogItem {
+  id: number;
+  source: string;
+  endpoint: string;
+  method: string;
+  status_code: number | null;
+  error_type: string;
+  message: string;
+  context: Record<string, unknown>;
+  duration_ms: number | null;
+  created_at: string;
+}
+
+export interface OpsJobRunItem {
+  id: number;
+  job_name: string;
+  trigger_source: string;
+  status: string;
+  started_at: string;
+  finished_at: string | null;
+  duration_seconds: number | null;
+  total_items: number;
+  succeeded_items: number;
+  failed_items: number;
+  retries_total: number;
+  alert_sent: boolean;
+  summary: string;
+  error_message: string;
+  meta: Record<string, unknown>;
+}
+
+export interface OpsScheduleItem {
+  name: string;
+  label: string;
+  installed: boolean;
+  loaded: boolean;
+  schedule: string;
+  plist_path: string;
+  log_path: string;
+}
+
+export interface OpsDaemonLaunchdInfo {
+  supported: boolean;
+  label: string;
+  installed: boolean;
+  loaded: boolean;
+  pid: number | null;
+  plist_path: string;
+  log_path: string;
+}
+
+export interface OpsReportResponse {
+  generated_at: string;
+  window_hours: number;
+  db_path: string;
+  summary: {
+    db_path: string;
+    retention_days: number;
+    total: number;
+    by_source: { source: string; count: number; last_at: string | null }[];
+  };
+  window_error_count: number;
+  window_by_source: { source: string; count: number; last_at: string | null }[];
+  hotspots: OpsErrorHotspot[];
+  recent_errors: OpsErrorLogItem[];
+  recent_job_runs: OpsJobRunItem[];
+  latest_by_job: OpsJobRunItem[];
+  verified_gaps_count: number;
+  daemon: {
+    running: boolean;
+    launchd: OpsDaemonLaunchdInfo;
+    web: { pid: number; url: string; api_docs_url: string; started_at?: string } | null;
+  };
+  schedules: OpsScheduleItem[];
+  backup: BackupStatusResponse;
+  active_tasks: Record<string, boolean>;
+}
+
+export interface OpsGapItem {
+  symbol: string;
+  market: Market;
+  period: Period;
+  session: TradeSessionFilter;
+  trade_date: string;
+  kind: "intraday_gap" | "missing_day" | string;
+  start_ts: string;
+  end_ts: string;
+  missing_minutes: number;
+  start_local: string;
+  end_local: string;
+  gap_key: string;
+}
+
+export interface OpsGapsResponse {
+  scanned_symbols: number;
+  cached_symbols: number;
+  affected_symbols_count: number;
+  affected_symbols: string[];
+  total_gaps: number;
+  total_missing_minutes: number;
+  intraday_gap_count: number;
+  missing_day_count: number;
+  lookback_days: number;
+  gaps: OpsGapItem[];
+}
+
+export interface OpsBackgroundTaskResponse {
+  started?: boolean;
+  already_running?: boolean;
+  message?: string;
+  ok?: boolean;
+  summary?: string;
+}
+
+export interface OpsAlertTestResponse {
+  ok: boolean;
+  outcomes: Record<string, boolean>;
+}
+
+export interface OpsScheduleUpdateResponse {
+  ok: boolean;
+  enabled: boolean;
+  schedules: OpsScheduleItem[];
+  installed_count?: number;
+  removed?: string[];
 }

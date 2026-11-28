@@ -169,7 +169,7 @@ flowchart TB
 | **配置与凭证** | `~/.cairn/.env`、`~/.cairn/config/{universe,strategies}.yaml` | Pydantic Settings + YAML | 任意目录调用 `cairn` / `cairn web` 均读取同一份配置与密钥（`cairn init` 自动初始化模板）。 |
 | **K 线列式缓存** | `~/.cairn/data/cache/bars/{market}/{period}/{session}/{symbol}/{year}.parquet` | Polars 写（原子 `.tmp` 替换）+ DuckDB 读（内存实例） | Zstd 压缩比高（20,000 根 1m Bar 仅约 `0.44 MB`）；`monitor` 写入与 `backtest` / `web` 查询互不锁库。 |
 | **元数据与偏好库** | `~/.cairn/data/cairn_state.sqlite`、`~/.cairn/data/daemon.json`、`~/.cairn/data/.monitor.lock` | SQLite WAL 模式 + 原子 JSON | 维护 `monthly_symbol_quota`、`sync_coverage`（水位线与账户历史下限）、`security_static`、`symbol_catalog`（26,000+ 三地证券名称检索目录）、`corp_actions`、`signals_log`、`orders_log`、`ai_analyses`（AI 研判快照与前向准度验证）、`user_favorites`（全球行情红心收藏等高价值用户偏好，自动随 Google Drive WAL 热快照备份）、守护进程状态与单 WS 锁。 |
-| **运维诊断与错误日志库** | `~/.cairn/data/cairn_ops.sqlite` | 独立 SQLite WAL 模式 | 专门记录 `api_error_logs`（Web 5xx 接口错误及东财/CNN/Crypto 等上游拉取失败明细），与核心 `cairn_state.sqlite` 彻底写隔离，支持默认 30 天滚动裁剪，不阻塞核心配额/同步写锁也不膨胀核心热备快照。 |
+| **运维诊断与错误日志库** | `~/.cairn/data/cairn_ops.sqlite` | 独立 SQLite WAL 模式 | 专门记录 `api_error_logs`（Web 5xx 接口错误、东财/CNN/Crypto 上游拉取失败、每日同步/补洞 15 次重试耗尽与备份/目录失败明细）、`job_runs`（定时任务执行历史、耗时、重试数与飞书告警状态）与 `verified_gaps`（已核实源头无成交的 1m 空洞，避免重复白拉），与核心 `cairn_state.sqlite` 彻底写隔离，支持默认 30 天滚动裁剪，不阻塞核心配额/同步写锁也不膨胀核心热备快照。 |
 | **守护进程日志** | `~/.cairn/logs/cairn-daemon.log` | 标准库自动 20 MB 轮转 | 记录后台 `monitor` / `bot` 实时输出，支持 `cairn daemon logs -f`。 |
 
 ### 5.2 不可变缓存 + 动态前复权

@@ -14,6 +14,9 @@ from longbridge.openapi import AsyncQuoteContext
 
 from cairn.core.config import load_universe
 from cairn.core.models import Market, Period, TradeSessionFilter
+from cairn.data.catalog import CatalogSyncResult, sync_symbol_catalog
+from cairn.data.integrity import BarGap, scan_store_1m_gaps
+from cairn.data.ops_log import OpsLogDatabase
 from cairn.data.quota import StateDatabase, make_history_kline_limiter
 from cairn.data.storage import MarketDataStore
 from cairn.data.syncer import HistorySyncer, SyncReport
@@ -93,6 +96,7 @@ class DataSyncService:
         state_db: StateDatabase,
         store: MarketDataStore,
         macro_store: MacroDataStore | None = None,
+        ops_db: OpsLogDatabase | None = None,
         universe_path: Path | None = None,
         syncer_factory: Callable[[], Awaitable[HistorySyncer]] | None = None,
         tushare_client_factory: Callable[[], TushareHttpClient] | None = None,
@@ -101,6 +105,7 @@ class DataSyncService:
         self.state_db = state_db
         self.store = store
         self.macro_store = macro_store or MacroDataStore(store.data_dir)
+        self.ops_db = ops_db or OpsLogDatabase(store.data_dir / "cairn_ops.sqlite")
         self.universe_path = universe_path or auth_service.settings.universe_file
         self._syncer_factory = syncer_factory
         self._tushare_client_factory = tushare_client_factory
@@ -277,8 +282,146 @@ class DataSyncService:
             log_cb=log_cb,
         )
 
+    async def sync_catalog(
+        self,
+        *,
+        markets: tuple[str, ...] = ("CN", "HK", "US"),
+        universe_path: Path | None = None,
+    ) -> CatalogSyncResult:
+        """Unified symbol catalog refresh (zero Longbridge quota), shared by CLI, Web, and Ops."""
+        return await sync_symbol_catalog(
+            self.state_db,
+            markets=markets,
+            universe_path=universe_path or self.universe_path,
+        )
+
+    def _resolve_target_symbols(
+        self,
+        *,
+        markets: set[Market] | None = None,
+        symbols: list[str] | None = None,
+        universe_path: Path | None = None,
+    ) -> list[tuple[str, Market, TradeSessionFilter]]:
+        if symbols:
+            out: list[tuple[str, Market, TradeSessionFilter]] = []
+            for raw in symbols:
+                sym = raw.strip().upper()
+                if not sym:
+                    continue
+                mkt = Market.from_symbol(sym)
+                if markets and mkt not in markets:
+                    continue
+                out.append((sym, mkt, TradeSessionFilter.INTRADAY))
+            return out
+        uni = load_universe(universe_path or self.universe_path)
+        return [
+            (sym, mkt, sess)
+            for sym, mkt, sess, _ in uni.all_symbols()
+            if not markets or mkt in markets
+        ]
+
+    def audit_gaps(
+        self,
+        *,
+        markets: set[Market] | None = None,
+        symbols: list[str] | None = None,
+        lookback_days: int = 14,
+        include_verified: bool = False,
+        universe_path: Path | None = None,
+        now_utc: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Scan local 1m Parquet cache for missing minutes / power-outage holes & missing trading days."""
+        targets = self._resolve_target_symbols(
+            markets=markets,
+            symbols=symbols,
+            universe_path=universe_path,
+        )
+        verified_keys = set() if include_verified else self.ops_db.get_verified_gap_keys()
+        return scan_store_1m_gaps(
+            self.store,
+            targets,
+            lookback_days=lookback_days,
+            now_utc=now_utc,
+            verified_gap_keys=verified_keys,
+        )
+
+    async def repair_symbol_day_gaps(
+        self,
+        *,
+        symbol: str,
+        gaps: list[BarGap],
+        allow_interactive_oauth: bool = False,
+    ) -> dict[str, Any]:
+        """Repair one `(symbol, trade_date)` cluster of 1m gaps in a single Longbridge range call.
+
+        Marks gaps that remain empty upstream (zero-trade minute or trading halt) in
+        `cairn_ops.sqlite.verified_gaps` so subsequent daily audits skip them automatically.
+        """
+        if not gaps:
+            return {
+                "symbol": symbol.upper(),
+                "trade_date": "",
+                "api_calls": 0,
+                "bars_added": 0,
+                "repaired_gaps": 0,
+                "verified_empty_gaps": 0,
+            }
+
+        sym = symbol.upper()
+        sess = gaps[0].session
+        win_start = min(g.start_ts for g in gaps)
+        win_end = max(g.end_ts for g in gaps)
+
+        # Snapshot existing timestamps in `[win_start, win_end]` before repair
+        before_df = self.store.load_bars_df(sym, Period.MIN_1, start=win_start, end=win_end, session=sess)
+        before_ts = set(before_df["timestamp"].to_list()) if not before_df.is_empty() else set()
+
+        syncer = await self.get_longbridge_syncer(allow_interactive_oauth=allow_interactive_oauth)
+        rep = await syncer.sync_range(
+            symbol=sym,
+            period=Period.MIN_1,
+            start_dt=win_start,
+            end_dt=win_end,
+            session=sess,
+        )
+
+        after_df = self.store.load_bars_df(sym, Period.MIN_1, start=win_start, end=win_end, session=sess)
+        after_ts = set(after_df["timestamp"].to_list()) if not after_df.is_empty() else set()
+        newly_added = after_ts - before_ts
+
+        repaired_gaps = 0
+        verified_empty_gaps = 0
+        for g in gaps:
+            filled_in_gap = [ts for ts in newly_added if g.start_ts <= ts <= g.end_ts]
+            if filled_in_gap:
+                repaired_gaps += 1
+                # If only partially filled, remaining missing minutes will be checked on next scan;
+                # if completely filled, it disappears naturally on next scan.
+            else:
+                # Upstream returned cleanly for this historical range yet contained zero bars in [start_ts, end_ts]
+                verified_empty_gaps += 1
+                self.ops_db.mark_verified_gap(
+                    gap_key=g.gap_key,
+                    symbol=g.symbol,
+                    period=g.period.value,
+                    session=g.session.value,
+                    trade_date=g.trade_date,
+                    start_ts=g.start_ts.isoformat(),
+                    end_ts=g.end_ts.isoformat(),
+                    reason="upstream_empty_after_repair",
+                )
+
+        return {
+            "symbol": sym,
+            "trade_date": gaps[0].trade_date,
+            "api_calls": rep.api_calls,
+            "bars_added": len(newly_added),
+            "repaired_gaps": repaired_gaps,
+            "verified_empty_gaps": verified_empty_gaps,
+        }
+
     def get_status(self) -> dict[str, Any]:
-        """Return unified status snapshot across Longbridge, Tushare archive, and Catalog."""
+        """Return unified status snapshot across Longbridge, Tushare archive, Catalog, and Integrity."""
         s = self.auth_service.settings
         quota_rows = self.state_db.get_month_symbols()
         cov_rows = self.state_db.list_sync_coverage()
@@ -320,4 +463,7 @@ class DataSyncService:
                 "failed_count": len(failed),
             },
             "catalog": self.state_db.get_catalog_stats(),
+            "integrity": {
+                "verified_gaps_count": self.ops_db.count_verified_gaps(),
+            },
         }

@@ -194,3 +194,24 @@ class BackupScheduleRequest(BaseModel):
 
 class GlobalFavoritesUpdateRequest(BaseModel):
     items: list[str] = Field(default_factory=list, max_length=200)
+
+
+class OpsRepairGapsRequest(BaseModel):
+    lookback_days: int = Field(default=14, ge=1, le=90)
+    market: str | None = Field(default=None, description="可选市场过滤: CN | HK | US")
+    max_retries: int = Field(default=15, ge=0, le=30)
+    background: bool = Field(default=True, description="后台异步执行，立即返回")
+
+
+class OpsSyncDailyRequest(BaseModel):
+    markets: list[str] | None = Field(default=None, description="可选市场列表，如 ['CN', 'HK'] 或 ['US']")
+    max_retries: int = Field(default=15, ge=0, le=30)
+    background: bool = Field(default=True, description="后台异步执行，立即返回")
+
+
+class OpsScheduleRequest(BaseModel):
+    enabled: bool = Field(..., description="true=安装/刷新定时任务，false=卸载")
+    apac: str = Field(default="16:45", description="亚太 (CN/HK) 盘后增量时间 HH:MM")
+    us: str = Field(default="06:45", description="美股 (US) 盘后增量时间 HH:MM")
+    gap_check: str = Field(default="07:30", description="每日 1m 缺口巡检补全时间 HH:MM")
+    max_retries: int = Field(default=15, ge=0, le=30)

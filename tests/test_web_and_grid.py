@@ -848,7 +848,14 @@ def test_global_markets_snapshot_timeline_and_kline_api(tmp_path: Path) -> None:
                         "rating": "greed",
                         "previous_close": 52.0,
                         "previous_1_week": 48.0,
-                    }
+                    },
+                    "fear_and_greed_historical": {
+                        "data": [
+                            {"x": 1794614400000.0, "y": 44.2, "rating": "fear"},       # 2026-11-14
+                            {"x": 1794700800000.0, "y": 48.5, "rating": "neutral"},    # 2026-11-15
+                            {"x": 1795737600000.0, "y": 56.4, "rating": "greed"},      # 2026-11-27
+                        ]
+                    },
                 },
             )
         if "api.alternative.me/fng" in url:
@@ -856,9 +863,46 @@ def test_global_markets_snapshot_timeline_and_kline_api(tmp_path: Path) -> None:
                 200,
                 json={
                     "data": [
-                        {"value": "34", "value_classification": "Fear"},
-                        {"value": "30", "value_classification": "Fear"},
+                        {"value": "34", "value_classification": "Fear", "timestamp": "1795737600"},
+                        {"value": "30", "value_classification": "Fear", "timestamp": "1794700800"},
                     ]
+                },
+            )
+        if "datacenter-web.eastmoney.com" in url:
+            rpt = request.url.params.get("reportName", "")
+            flt = request.url.params.get("filter", "")
+            if rpt == "RPT_ECONOMY_CPI":
+                return httpx.Response(200, json={"result": {"data": [{"REPORT_DATE": "2026-10-01 00:00:00", "NATIONAL_SAME": 0.7, "NATIONAL_SEQUENTIAL": 0.0}]}})
+            if rpt == "RPT_ECONOMY_PPI":
+                return httpx.Response(200, json={"result": {"data": [{"REPORT_DATE": "2026-10-01 00:00:00", "BASE_SAME": 5.7}]}})
+            if rpt == "RPT_ECONOMY_CURRENCY_SUPPLY":
+                return httpx.Response(200, json={"result": {"data": [{"REPORT_DATE": "2026-10-01 00:00:00", "BASIC_CURRENCY_SAME": 7.1, "CURRENCY_SAME": 4.4}]}})
+            if rpt == "RPT_ECONOMY_PMI":
+                return httpx.Response(200, json={"result": {"data": [{"REPORT_DATE": "2026-10-01 00:00:00", "MAKE_INDEX": 49.3, "NMAKE_INDEX": 49.7}]}})
+            if "EMG00000746" in flt:
+                return httpx.Response(200, json={"result": {"data": [{"REPORT_DATE": "2026-10-01 00:00:00", "VALUE": None}, {"REPORT_DATE": "2026-09-01 00:00:00", "VALUE": 2.6}, {"REPORT_DATE": "2026-08-01 00:00:00", "VALUE": 2.4}]}})
+            if "EMG00177799" in flt:
+                return httpx.Response(200, json={"result": {"data": [{"REPORT_DATE": "2026-10-01 00:00:00", "VALUE": 5.0}, {"REPORT_DATE": "2026-09-01 00:00:00", "VALUE": 4.8}]}})
+            if "EMG00177897" in flt:
+                return httpx.Response(200, json={"result": {"data": [{"REPORT_DATE": "2026-10-01 00:00:00", "VALUE": 0.3}]}})
+            if "EMG00342250" in flt:
+                return httpx.Response(200, json={"result": {"data": [{"REPORT_DATE": "2026-10-01 00:00:00", "VALUE": 4.0}]}})
+            if "EMG00358536" in flt:
+                return httpx.Response(200, json={"result": {"data": [{"REPORT_DATE": "2026-10-01 00:00:00", "VALUE": 3.75}]}})
+            if "EMG00002790" in flt:
+                return httpx.Response(200, json={"result": {"data": [{"REPORT_DATE": "2026-10-01 00:00:00", "VALUE": 55.5}]}})
+            if "EMG00002791" in flt:
+                return httpx.Response(200, json={"result": {"data": [{"REPORT_DATE": "2026-10-01 00:00:00", "VALUE": 54.5}]}})
+            return httpx.Response(
+                200,
+                json={
+                    "result": {
+                        "data": [
+                            {"REPORT_DATE": "2026-10-01 00:00:00", "VALUE": None},
+                            {"REPORT_DATE": "2026-09-01 00:00:00", "VALUE": 3.7},
+                            {"REPORT_DATE": "2026-08-01 00:00:00", "VALUE": 3.4},
+                        ]
+                    }
                 },
             )
         if "ulist.np/get" in url:
@@ -956,6 +1000,17 @@ def test_global_markets_snapshot_timeline_and_kline_api(tmp_path: Path) -> None:
     assert gauge_ids == {"CNN_FNG", "CRYPTO_FNG"}
     ratio_ids = {r["id"] for r in live["macro_ratios"]}
     assert ratio_ids == {"GOLD_SILVER_RATIO", "US_CN_SPREAD"}
+    econ_map = {r["id"]: r for r in live["macro_economy"]}
+    assert set(econ_map.keys()) == {
+        "US_CPI", "US_PPI", "CN_CPI", "CN_PPI",
+        "US_FED_RATE", "CN_M2", "CN_PMI", "US_PMI",
+    }
+    assert econ_map["US_CPI"]["value"] == "3.7%"
+    assert econ_map["CN_CPI"]["value"] == "0.7%"
+    assert econ_map["CN_PPI"]["value"] == "5.7%"
+    assert econ_map["US_FED_RATE"]["value"] == "3.75~4.00%"
+    assert econ_map["CN_PMI"]["value"] == "49.3"
+    assert econ_map["US_PMI"]["value"] == "55.5"
     gs_ratio = next(r for r in live["macro_ratios"] if r["id"] == "GOLD_SILVER_RATIO")
     assert gs_ratio["value"] == "83.5"  # 3665.02 / 43.9
 
@@ -1004,6 +1059,42 @@ def test_global_markets_snapshot_timeline_and_kline_api(tmp_path: Path) -> None:
     r_fav_get = client.get("/api/markets/global/favorites")
     assert r_fav_get.status_code == 200
     assert r_fav_get.json()["items"] == ["XAU", "SPX", "SZZS"]
+
+    # 5) Macro/Sentiment historical trend series API (CNN, Crypto, Gold/Silver ratio, US-CN 10Y spread)
+    r_cnn = client.get("/api/markets/global/macro-history", params={"indicator_id": "CNN_FNG"})
+    assert r_cnn.status_code == 200, r_cnn.text
+    d_cnn = r_cnn.json()
+    assert len(d_cnn["points"]) == 3 and d_cnn["summary"]["latest"] == 56.4
+
+    r_cnn_hist = client.get(
+        "/api/markets/global/macro-history",
+        params={"indicator_id": "CNN_FNG", "as_of": "2026-11-15"},
+    )
+    assert r_cnn_hist.status_code == 200
+    assert len(r_cnn_hist.json()["points"]) == 2
+
+    r_gsr = client.get("/api/markets/global/macro-history", params={"indicator_id": "GOLD_SILVER_RATIO"})
+    assert r_gsr.status_code == 200 and len(r_gsr.json()["points"]) == 27
+
+    r_spread = client.get("/api/markets/global/macro-history", params={"indicator_id": "US_CN_SPREAD"})
+    assert r_spread.status_code == 200 and len(r_spread.json()["points"]) == 27
+    assert r_spread.json()["summary"]["latest"] == 2.4
+
+    r_cpi = client.get("/api/markets/global/macro-history", params={"indicator_id": "US_CPI"})
+    assert r_cpi.status_code == 200, r_cpi.text
+    d_cpi = r_cpi.json()
+    assert len(d_cpi["points"]) == 2
+    assert d_cpi["points"][-1]["cpi"] == 3.7 and d_cpi["points"][-1]["core_cpi"] == 2.6
+
+    r_usppi = client.get("/api/markets/global/macro-history", params={"indicator_id": "US_PPI"})
+    assert r_usppi.status_code == 200, r_usppi.text
+    usppi_sep = next(p for p in r_usppi.json()["points"] if p["date"] == "2026-09-01")
+    assert usppi_sep["scissors"] == 2.2  # 4.8 - 2.6
+
+    for mid in ("CN_CPI", "CN_PPI", "US_FED_RATE", "CN_M2", "CN_PMI", "US_PMI"):
+        r_m = client.get("/api/markets/global/macro-history", params={"indicator_id": mid})
+        assert r_m.status_code == 200, f"{mid}: {r_m.text}"
+        assert len(r_m.json()["points"]) >= 1
 
 
 def test_ops_error_log_db_isolation_pruning_and_api(tmp_path: Path) -> None:

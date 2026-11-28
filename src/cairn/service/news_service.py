@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
 from longbridge.openapi import AsyncContentContext, AsyncQuoteContext, Market as LbMarket
@@ -89,6 +89,9 @@ class NewsService:
         self._news_cache: dict[str, tuple[float, list[dict[str, Any]]]] = {}
         self._topics_cache: dict[str, tuple[float, list[dict[str, Any]]]] = {}
         self._temp_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+        self._temp_hist_cache: dict[tuple[str, int], tuple[float, list[dict[str, Any]]]] = {}
+        self._temp_hist_lock = asyncio.Lock()
+        self._last_temp_hist_call: float = 0.0
 
     def reset_clients(self) -> None:
         self._content_ctx = None
@@ -176,6 +179,54 @@ class NewsService:
                 except Exception:
                     pass
         return out
+
+    async def get_market_temperature_history(
+        self,
+        market: Market,
+        *,
+        days: int = 1095,
+        force_refresh: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Fetch historical daily market temperature (up to 3 years, 15-min TTL)."""
+        eff_days = max(30, min(int(days), 1200))
+        cache_key = (market.value, eff_days)
+        now = time.monotonic()
+        cached = self._temp_hist_cache.get(cache_key)
+        if not force_refresh and cached is not None and (now - cached[0]) < 900.0:
+            return cached[1]
+
+        async with self._temp_hist_lock:
+            now = time.monotonic()
+            cached = self._temp_hist_cache.get(cache_key)
+            if not force_refresh and cached is not None and (now - cached[0]) < 900.0:
+                return cached[1]
+
+            # Longbridge history_market_temperature enforces a 1s rate limit (429002); pace calls gently
+            elapsed = now - self._last_temp_hist_call
+            if self._last_temp_hist_call > 0 and elapsed < 0.75:
+                await asyncio.sleep(0.75 - elapsed)
+
+            _, qctx = await self._get_contexts()
+            end_d = date.today()
+            start_d = end_d - timedelta(days=eff_days)
+            self._last_temp_hist_call = time.monotonic()
+            res = await qctx.history_market_temperature(MARKET_TO_LB[market], start_d, end_d)
+            records = getattr(res, "records", []) or []
+
+            by_date: dict[str, dict[str, Any]] = {}
+            for rec in records:
+                ts_iso = _to_utc_iso(getattr(rec, "timestamp", None))
+                day_str = ts_iso[:10]
+                by_date[day_str] = {
+                    "date": day_str,
+                    "temperature": int(getattr(rec, "temperature", 0) or 0),
+                    "valuation": int(getattr(rec, "valuation", 0) or 0),
+                    "sentiment": int(getattr(rec, "sentiment", 0) or 0),
+                    "description": str(getattr(rec, "description", "") or ""),
+                }
+            ordered = [by_date[k] for k in sorted(by_date.keys())]
+            self._temp_hist_cache[cache_key] = (time.monotonic(), ordered)
+            return ordered
 
     async def get_symbol_intel(
         self,

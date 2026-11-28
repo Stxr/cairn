@@ -880,6 +880,81 @@ export const GLOBAL_ASSET_GLOSSARY: Record<string, HelpEntry> = {
       { label: "怎么看", text: "利差走阔（美债远高于中债）时，美元吸引力增强、人民币易承压；利差收窄（如美联储降息）通常带动人民币升值与外资回流港股/A 股。" },
     ],
   },
+  US_CPI: {
+    title: "美国 CPI 同比（美元通胀指数）",
+    subtitle: "US Consumer Price Index YoY · 美联储降息/加息核心锚",
+    badge: "美元通胀",
+    summary: "衡量美国居民消费篮子物价相比去年同期的涨跌幅（月度公布），直接决定美联储货币政策松紧、美债收益率与黄金/美股估值。",
+    sections: [
+      { label: "名义 CPI vs 核心 CPI", text: "名义 CPI 包含食品与能源（受油价波动影响大）；核心 CPI 剔除食品与能源，更能反映长期粘性通胀，也是美联储最看重的参考。" },
+      { label: "怎么看区间", text: "美联储长期目标为 2.0%。CPI 高于 3.0% 往往压制降息预期、推高美债收益率；回落向 2.0% 靠拢通常利好美股成长股与黄金。" },
+    ],
+    tip: "点击卡片即可展开近 3 年月度走势（默认看近 1 年），同屏对比名义 CPI 与核心 CPI 相对 2.0% 目标线的位置。",
+  },
+  US_PPI: {
+    title: "美国核心 PPI 同比与剪刀差（生产端通胀）",
+    subtitle: "US Producer Price Index · CPI 的上游领先指标",
+    badge: "美国通胀",
+    summary: "衡量美国工业品出厂与批发环节的价格涨幅，上游成本上涨通常会滞后 1~3 个月向居民消费端 CPI 传导。",
+    sections: [
+      { label: "核心 PPI − 核心 CPI 剪刀差", text: "剪刀差为正且走阔时，说明上游出厂价涨幅快于下游消费价，中下游企业利润率承压且通胀仍有二次传导风险；剪刀差回落则有利于消费/科技企业毛利修复。" },
+      { label: "怎么看", text: "核心 PPI 持续走高往往压制降息预期与成长股估值；回落向 2% 靠拢通常利好美债与风险资产。" },
+    ],
+  },
+  CN_CPI: {
+    title: "中国 CPI 同比（居民消费物价）",
+    subtitle: "China Consumer Price Index YoY",
+    badge: "中国通胀",
+    summary: "反映国内居民日常消费品与服务价格同比变化，是衡量内需冷暖与通缩/通胀风险的核心指标。",
+    sections: [
+      { label: "怎么看", text: "温和通胀（1%~3%）通常对应经济内需健康；接近或跌破 0% 反映消费需求偏弱，往往伴随货币与财政宽松预期。" },
+    ],
+  },
+  CN_PPI: {
+    title: "中国 PPI 同比（工业品出厂价）",
+    subtitle: "China Producer Price Index · 工业企业盈利周期锚",
+    badge: "中国通胀",
+    summary: "衡量国内工业上游与制造环节出厂价格变化，与周期股盈利及 A 股企业整体营收增速高度相关。",
+    sections: [
+      { label: "PPI − CPI 剪刀差", text: "剪刀差为正且走阔时，上游资源品利润扩张、中游制造承压；PPI 由负转正往往预示库存周期触底复苏。" },
+    ],
+  },
+  US_FED_RATE: {
+    title: "美联储联邦基金目标利率",
+    subtitle: "Federal Funds Target Rate · 全球资产定价总闸门",
+    badge: "全球利率锚",
+    summary: "美联储 FOMC 议息会议设定的银行间隔夜拆借利率目标区间（上限/下限），决定全球美元资金成本与无风险收益率中枢。",
+    sections: [
+      { label: "怎么看", text: "加息周期收紧流动性、压制高估值资产；降息周期释放流动性、通常利好黄金、美股成长股及新兴市场。" },
+    ],
+  },
+  CN_M2: {
+    title: "中国 M2 / M1 货币增速与剪刀差",
+    subtitle: "广义货币 M2 · 狭义货币 M1 · A 股流动性风向标",
+    badge: "国内流动性",
+    summary: "M2 代表全社会广义货币存量增速，M1 代表企业活期存款与现金增速，二者之差（M1−M2）反映资金是“躺定期”还是“活起来投入经营/消费”。",
+    sections: [
+      { label: "M1 − M2 剪刀差", text: "历史经验显示，M1 增速向上拐头、M1−M2 剪刀差收敛或转正时，往往对应企业信心修复与 A 股估值扩张周期。" },
+    ],
+  },
+  CN_PMI: {
+    title: "中国 PMI（制造业 / 非制造业）",
+    subtitle: "Purchasing Managers' Index · 宏观景气先行指标",
+    badge: "中国景气度",
+    summary: "国家统计局每月底率先公布的采购经理指数，以 50.0 为扩张与收缩的荣枯分界线。",
+    sections: [
+      { label: "怎么看", text: "高于 50 代表经济活动环比扩张，低于 50 代表收缩；连续站稳 50 上方且新订单回暖通常利好顺周期板块。" },
+    ],
+  },
+  US_PMI: {
+    title: "美国 ISM PMI（制造业 / 服务业）",
+    subtitle: "ISM Manufacturing & Services PMI · 全球衰退/复苏晴雨表",
+    badge: "美国景气度",
+    summary: "美国供应管理协会发布的月度景气指标，由于服务业占美国 GDP 约 70%+，同时观察制造业与服务业 PMI 最能把握美国经济韧性。",
+    sections: [
+      { label: "怎么看", text: "50 为荣枯线：双双高于 50 代表经济扩张；跌破 45 往往触发市场对衰退的强烈定价。" },
+    ],
+  },
 };
 
 export function getGlobalAssetHelp(assetId: string, name: string, code: string): HelpEntry {

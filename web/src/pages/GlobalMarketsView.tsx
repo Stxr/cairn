@@ -12,12 +12,14 @@ import {
   Globe,
   Heart,
   History,
+  LineChart,
   Loader2,
   RefreshCw,
   RotateCcw,
   X,
 } from "lucide-react";
 import { KlineChart } from "../components/charts/KlineChart";
+import { MacroHistoryChart } from "../components/charts/MacroHistoryChart";
 import { DatePicker } from "../components/ui/DatePicker";
 import { HelpPopover } from "../components/ui/HelpPopover";
 import { api, formatSignedPct, marketBadgeStyle } from "../lib/api";
@@ -28,6 +30,7 @@ import type {
   GlobalMarketItem,
   GlobalMarketKlineResponse,
   GlobalMarketSnapshotResponse,
+  MacroHistoryResponse,
   Period,
   WorkbenchPreset,
 } from "../types/api";
@@ -62,7 +65,51 @@ function gaugeBadgeStyle(id: string): string {
   if (id === "CRYPTO_FNG") return "bg-amber-500/15 text-amber-300 border-amber-500/35";
   if (id === "GOLD_SILVER_RATIO") return "bg-yellow-500/15 text-yellow-300 border-yellow-500/35";
   if (id === "US_CN_SPREAD") return "bg-sky-500/15 text-sky-300 border-sky-500/35";
+  if (id === "US_CPI" || id === "US_PPI") return "bg-rose-500/15 text-rose-300 border-rose-500/35";
+  if (id === "CN_CPI" || id === "CN_PPI") return "bg-amber-500/15 text-amber-300 border-amber-500/35";
+  if (id === "US_FED_RATE") return "bg-fuchsia-500/15 text-fuchsia-300 border-fuchsia-500/35";
+  if (id === "CN_M2") return "bg-cyan-500/15 text-cyan-300 border-cyan-500/35";
+  if (id === "CN_PMI" || id === "US_PMI") return "bg-emerald-500/15 text-emerald-300 border-emerald-500/35";
   return "bg-slate-800 text-slate-300 border-slate-700";
+}
+
+function macroFallbackTitle(indicatorId: string): string {
+  const map: Record<string, string> = {
+    TEMP_HK: "港股市场温度 · 历史走势",
+    TEMP_US: "美股市场温度 · 历史走势",
+    TEMP_CN: "A 股市场温度 · 历史走势",
+    CNN_FNG: "CNN 美股恐慌与贪婪 · 历史走势",
+    CRYPTO_FNG: "加密市场恐慌与贪婪 · 历史走势",
+    GOLD_SILVER_RATIO: "金银比 · 历史走势",
+    US_CN_SPREAD: "中美 10 年期国债利差 · 历史走势",
+    US_CPI: "美国 CPI 同比 (美元通胀) · 月度历史走势",
+    US_PPI: "美国核心 PPI 同比与核心 PPI−CPI 剪刀差 · 月度历史走势",
+    CN_CPI: "中国 CPI 同比 · 月度历史走势",
+    CN_PPI: "中国 PPI 同比与剪刀差 · 月度历史走势",
+    US_FED_RATE: "美联储联邦基金目标利率 · 历史周期",
+    CN_M2: "中国 M2 / M1 货币增速 · 月度历史走势",
+    CN_PMI: "中国 PMI (制造业 / 非制造业) · 月度历史走势",
+    US_PMI: "美国 ISM PMI (制造业 / 服务业) · 月度历史走势",
+  };
+  return map[indicatorId] ?? "宏观指标历史走势";
+}
+
+/** Match Tailwind `grid-cols-1 sm:grid-cols-2 lg:grid-cols-4` for the 8-card macro economy grid. */
+function useMacroGridCols(): number {
+  const compute = () => {
+    if (typeof window === "undefined") return 4;
+    const w = window.innerWidth;
+    if (w >= 1024) return 4;
+    if (w >= 640) return 2;
+    return 1;
+  };
+  const [cols, setCols] = useState<number>(compute);
+  useEffect(() => {
+    const onResize = () => setCols(compute());
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
+  return cols;
 }
 
 const GLOBAL_PERIOD_TABS: {
@@ -168,6 +215,7 @@ export function GlobalMarketsView({
   onJumpBacktest,
 }: GlobalMarketsViewProps) {
   const gridCols = useResponsiveGridCols();
+  const macroGridCols = useMacroGridCols();
 
   const [snapshot, setSnapshot] = useState<GlobalMarketSnapshotResponse | null>(null);
   const [loading, setLoading] = useState(false);
@@ -181,6 +229,7 @@ export function GlobalMarketsView({
   const [autoRefresh, setAutoRefresh] = useState(true);
   const [activeGroup, setActiveGroup] = useState<string>("all");
   const [showMacroDashboard, setShowMacroDashboard] = useState(true);
+  const [showMacroEconomy, setShowMacroEconomy] = useState(true);
   const [favorites, setFavorites] = useState<string[]>(() => loadFavoriteIds());
   const favSaveSeqRef = useRef(0);
 
@@ -251,8 +300,16 @@ export function GlobalMarketsView({
   const [klineError, setKlineError] = useState<string | null>(null);
 
   const expandedPanelRef = useRef<HTMLDivElement | null>(null);
+  const macroExpandedRef = useRef<HTMLDivElement | null>(null);
   const klineSeqRef = useRef(0);
+  const macroSeqRef = useRef(0);
   const snapSeqRef = useRef(0);
+
+  // Inline row-expanded historical trend chart for the 7 macro/temperature dashboard cards
+  const [expandedMacroId, setExpandedMacroId] = useState<string | null>(null);
+  const [macroHistory, setMacroHistory] = useState<MacroHistoryResponse | null>(null);
+  const [macroLoading, setMacroLoading] = useState(false);
+  const [macroError, setMacroError] = useState<string | null>(null);
 
   const loadSnapshot = useCallback(
     async (targetAsOf: string | null, forceRefresh = false) => {
@@ -289,17 +346,62 @@ export function GlobalMarketsView({
     return () => window.clearInterval(timer);
   }, [active, autoRefresh, asOfDate, loadSnapshot]);
 
-  // Allow Esc key to collapse the currently expanded K-line card cleanly
+  // Allow Esc key to collapse any currently expanded K-line or macro trend card cleanly
   useEffect(() => {
-    if (!expandedAssetId) return;
+    if (!expandedAssetId && !expandedMacroId) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         setExpandedAssetId(null);
+        setExpandedMacroId(null);
       }
     };
     document.addEventListener("keydown", onKey);
     return () => document.removeEventListener("keydown", onKey);
-  }, [expandedAssetId]);
+  }, [expandedAssetId, expandedMacroId]);
+
+  const loadMacroHistory = useCallback(
+    async (indicatorId: string, forceRefresh = false) => {
+      const seq = ++macroSeqRef.current;
+      setMacroLoading(true);
+      setMacroError(null);
+      try {
+        const res = await api.getGlobalMacroHistory({
+          indicatorId,
+          asOf: asOfDate,
+          days: 1095,
+          forceRefresh,
+        });
+        if (macroSeqRef.current !== seq) return;
+        setMacroHistory(res);
+      } catch (err) {
+        if (macroSeqRef.current !== seq) return;
+        setMacroError(err instanceof Error ? err.message : String(err));
+      } finally {
+        if (macroSeqRef.current === seq) setMacroLoading(false);
+      }
+    },
+    [asOfDate]
+  );
+
+  useEffect(() => {
+    if (expandedMacroId) {
+      void loadMacroHistory(expandedMacroId, false);
+    }
+  }, [expandedMacroId, loadMacroHistory]);
+
+  const handleToggleMacroCard = (indicatorId: string) => {
+    if (expandedMacroId === indicatorId) {
+      setExpandedMacroId(null);
+      return;
+    }
+    setExpandedAssetId(null);
+    setMacroHistory(null);
+    setMacroError(null);
+    setExpandedMacroId(indicatorId);
+    window.requestAnimationFrame(() => {
+      macroExpandedRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    });
+  };
 
   // Load K-line only when a card is expanded
   const loadAssetKline = useCallback(
@@ -371,15 +473,26 @@ export function GlobalMarketsView({
   };
 
   const visibleGroups = useMemo(() => {
-    if (!snapshot || activeGroup === "favorites") return [];
+    if (!snapshot || activeGroup === "favorites" || activeGroup === "macro_economy") return [];
     if (activeGroup === "all") return snapshot.groups;
     return snapshot.groups.filter((g) => g.id === activeGroup);
   }, [snapshot, activeGroup]);
+
+  const macroEconomy = snapshot?.macro_economy ?? [];
+  const sentimentGauges = snapshot?.sentiment_gauges ?? [];
+  const macroRatios = snapshot?.macro_ratios ?? [];
 
   const favoriteItems = useMemo(() => {
     if (!snapshot) return [];
     return snapshot.items.filter((x) => favoriteSet.has(x.id));
   }, [snapshot, favoriteSet]);
+
+  const favoriteMacroItems = useMemo(() => {
+    const allMacros = [...macroEconomy, ...macroRatios];
+    return allMacros.filter((m) => favoriteSet.has(m.id));
+  }, [macroEconomy, macroRatios, favoriteSet]);
+
+  const totalFavoriteCount = favoriteItems.length + favoriteMacroItems.length;
 
   const orderedTemps = useMemo(() => {
     const temps = snapshot?.market_temperatures ?? {};
@@ -388,11 +501,9 @@ export function GlobalMarketsView({
       .filter((x): x is NonNullable<typeof x> => Boolean(x));
   }, [snapshot]);
 
-  const sentimentGauges = snapshot?.sentiment_gauges ?? [];
-  const macroRatios = snapshot?.macro_ratios ?? [];
   const hasMacroDashboardData =
     (!asOfDate && orderedTemps.length > 0) ||
-    (!asOfDate && sentimentGauges.length > 0) ||
+    sentimentGauges.length > 0 ||
     macroRatios.length > 0;
 
   const toggleIndicator = (id: string) => {
@@ -406,6 +517,7 @@ export function GlobalMarketsView({
       setExpandedAssetId(null);
       return;
     }
+    setExpandedMacroId(null);
     setKlineData(null);
     setKlineError(null);
     setExpandedAssetId(assetId);
@@ -732,6 +844,167 @@ export function GlobalMarketsView({
     );
   };
 
+  const renderMacroExpandedCard = (indicatorId: string, colIdx: number, totalCols: number) => {
+    const pointerPct = Math.max(8, Math.min(92, ((colIdx + 0.5) / Math.max(1, totalCols)) * 100));
+    const isFav = favoriteSet.has(indicatorId);
+    const canFavorite = !indicatorId.startsWith("TEMP_") && indicatorId !== "CNN_FNG" && indicatorId !== "CRYPTO_FNG";
+    return (
+      <div
+        key={`macro-expanded-${indicatorId}`}
+        ref={macroExpandedRef}
+        className="col-span-full relative pt-2"
+      >
+        <span
+          aria-hidden="true"
+          style={{ left: `${pointerPct}%` }}
+          className="absolute top-[3px] -translate-x-1/2 h-3 w-3 rotate-45 border-l border-t border-cyan-400/55 bg-[#0b1324] z-10"
+        />
+        <div className="inline-kline-expand rounded-2xl border border-cyan-400/50 bg-[#0b1324]/98 p-4 shadow-2xl shadow-black/60 ring-1 ring-cyan-400/15 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800/80 pb-2.5">
+            <div className="flex flex-wrap items-center gap-2 min-w-0">
+              <LineChart className="w-4 h-4 text-cyan-400 shrink-0" />
+              <span className="text-sm font-semibold text-slate-100">
+                {macroHistory?.title ?? macroFallbackTitle(indicatorId)}
+              </span>
+              {canFavorite && (
+                <button
+                  type="button"
+                  aria-label={isFav ? "取消收藏" : "加入收藏"}
+                  aria-pressed={isFav}
+                  onClick={(e) => toggleFavorite(indicatorId, e)}
+                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[11px] transition cursor-pointer ${
+                    isFav
+                      ? "border-rose-500/40 bg-rose-500/15 text-rose-300 hover:bg-rose-500/25"
+                      : "border-slate-700/80 bg-slate-900/70 text-slate-400 hover:text-rose-300 hover:border-rose-500/35"
+                  }`}
+                >
+                  <Heart className={`w-3 h-3 ${isFav ? "fill-rose-500 text-rose-400" : ""}`} />
+                  <span>{isFav ? "已收藏" : "收藏"}</span>
+                </button>
+              )}
+              {asOfDate && (
+                <span className="px-2 py-0.5 rounded-full bg-amber-500/15 border border-amber-400/35 text-[10px] font-mono-num text-amber-200">
+                  截至 {asOfDate}
+                </span>
+              )}
+              {macroLoading && <Loader2 className="w-3.5 h-3.5 animate-spin text-cyan-400" />}
+            </div>
+            <button
+              type="button"
+              onClick={() => setExpandedMacroId(null)}
+              aria-label="收起历史走势"
+              title="收起 (再次点击卡片或按 Esc 也可收起)"
+              className="inline-flex items-center gap-1 rounded-lg border border-slate-700/80 bg-slate-900/80 px-2 py-1 text-[11px] text-slate-400 hover:text-slate-100 hover:bg-slate-800 transition cursor-pointer"
+            >
+              <X className="w-3.5 h-3.5" />
+              收起
+            </button>
+          </div>
+
+          {macroError ? (
+            <div className="rounded-lg border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
+              {macroError}
+            </div>
+          ) : macroLoading && !macroHistory ? (
+            <div className="py-14 flex items-center justify-center gap-2 text-xs text-slate-400">
+              <Loader2 className="w-4 h-4 animate-spin text-cyan-400" />
+              正在加载近 3 年历史走势...
+            </div>
+          ) : macroHistory ? (
+            <MacroHistoryChart data={macroHistory} height={300} />
+          ) : null}
+        </div>
+      </div>
+    );
+  };
+
+  const renderMacroRatioCard = (r: {
+    id: string;
+    badge: string;
+    title: string;
+    value: string;
+    status: string;
+    detail: string;
+  }) => {
+    const isExpanded = expandedMacroId === r.id;
+    const isFav = favoriteSet.has(r.id);
+    return (
+      <div
+        key={r.id}
+        role="button"
+        tabIndex={0}
+        aria-expanded={isExpanded}
+        onClick={() => handleToggleMacroCard(r.id)}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            handleToggleMacroCard(r.id);
+          }
+        }}
+        className={`rounded-xl border px-4 py-3 flex flex-col justify-between gap-2 transition cursor-pointer focus-visible:outline-2 focus-visible:outline-cyan-400 focus-visible:outline-offset-2 ${
+          isExpanded
+            ? "border-cyan-400/80 bg-cyan-500/12 ring-1 ring-cyan-400/35 shadow-lg shadow-cyan-500/10"
+            : "border-slate-800/85 bg-[#0d1424]/95 hover:border-slate-700 hover:bg-slate-900/75"
+        }`}
+      >
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5 min-w-0">
+            <span
+              className={`px-1.5 py-0.5 rounded border text-[10px] font-semibold shrink-0 ${gaugeBadgeStyle(
+                r.id
+              )}`}
+            >
+              {r.badge}
+            </span>
+            <span className="text-xs font-semibold text-slate-200 truncate">{r.title}</span>
+            <HelpPopover entry={getGlobalAssetHelp(r.id, r.title, r.badge)} />
+          </div>
+          <button
+            type="button"
+            aria-label={isFav ? `取消收藏 ${r.title}` : `收藏 ${r.title}`}
+            aria-pressed={isFav}
+            title={isFav ? "取消收藏" : "点击收藏"}
+            onClick={(e) => toggleFavorite(r.id, e)}
+            onKeyDown={(e) => e.stopPropagation()}
+            className={`p-1 rounded-md transition cursor-pointer shrink-0 ${
+              isFav
+                ? "text-rose-400 hover:bg-rose-500/15"
+                : "text-slate-600 hover:text-rose-400 hover:bg-slate-800/80"
+            }`}
+          >
+            <Heart className={`w-3.5 h-3.5 ${isFav ? "fill-rose-500 text-rose-400" : ""}`} />
+          </button>
+        </div>
+        <div className="flex items-baseline justify-between gap-2">
+          <span className="text-lg font-bold font-mono-num text-slate-100 tracking-tight">
+            {r.value}
+          </span>
+          <span className="text-[11px] font-medium text-cyan-300/90 truncate">{r.status}</span>
+        </div>
+        <div className="flex items-center justify-between gap-2 text-[10px] font-mono-num text-slate-500">
+          <span className="truncate">{r.detail}</span>
+          <span
+            className={`inline-flex items-center gap-0.5 font-sans shrink-0 ${
+              isExpanded ? "text-cyan-300 font-medium" : "text-slate-500"
+            }`}
+          >
+            {isExpanded ? (
+              <>
+                收起
+                <ChevronUp className="w-3 h-3" />
+              </>
+            ) : (
+              <>
+                走势
+                <ChevronDown className="w-3 h-3" />
+              </>
+            )}
+          </span>
+        </div>
+      </div>
+    );
+  };
+
   const renderCardGrid = (items: GlobalMarketItem[]) => {
     const expandedIdx = expandedAssetId ? items.findIndex((x) => x.id === expandedAssetId) : -1;
     const expandedItem = expandedIdx >= 0 ? items[expandedIdx] : null;
@@ -802,6 +1075,7 @@ export function GlobalMarketsView({
             onClick={() => {
               void loadSnapshot(asOfDate, true);
               if (expandedAssetId) void loadAssetKline(true);
+              if (expandedMacroId) void loadMacroHistory(expandedMacroId, true);
             }}
             className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700/80 bg-slate-900/80 px-2.5 py-1 text-xs text-slate-300 hover:text-slate-100 hover:border-slate-600 transition cursor-pointer disabled:opacity-50"
           >
@@ -915,6 +1189,7 @@ export function GlobalMarketsView({
                 { label: "3月", back: 65 },
                 { label: "半年", back: 125 },
                 { label: "1年", back: 250 },
+                { label: "3年", back: 750 },
               ].map((btn) => {
                 const isActive =
                   (btn.back === 0 && asOfDate === null) ||
@@ -972,12 +1247,12 @@ export function GlobalMarketsView({
               >
                 <Heart
                   className={`w-3 h-3 ${
-                    activeGroup === "favorites" || favoriteItems.length > 0
+                    activeGroup === "favorites" || totalFavoriteCount > 0
                       ? "fill-rose-500 text-rose-400"
                       : ""
                   }`}
                 />
-                <span>收藏 ({favoriteItems.length})</span>
+                <span>收藏 ({totalFavoriteCount})</span>
               </button>
               <button
                 type="button"
@@ -988,8 +1263,21 @@ export function GlobalMarketsView({
                     : "bg-slate-900/70 text-slate-400 border-slate-800 hover:text-slate-200"
                 }`}
               >
-                全部 ({snapshot?.items.length ?? 0})
+                全部 ({(snapshot?.items.length ?? 0) + macroEconomy.length})
               </button>
+              {macroEconomy.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setActiveGroup("macro_economy")}
+                  className={`px-2.5 py-0.5 rounded-md text-[11px] font-medium border whitespace-nowrap transition cursor-pointer ${
+                    activeGroup === "macro_economy"
+                      ? "bg-cyan-500/18 text-cyan-200 border-cyan-500/40"
+                      : "bg-slate-900/70 text-slate-400 border-slate-800 hover:text-slate-200"
+                  }`}
+                >
+                  中美宏观
+                </button>
+              )}
               {(snapshot?.groups ?? []).map((g) => (
                 <button
                   key={g.id}
@@ -1019,8 +1307,8 @@ export function GlobalMarketsView({
         </div>
       )}
 
-      {/* Market Temperature & Global Macro Sentiment Dashboard (hidden in Favorites-only view) */}
-      {activeGroup !== "favorites" && hasMacroDashboardData && (
+      {/* Market Temperature & Global Macro Sentiment Dashboard (hidden in Favorites-only / single macro view) */}
+      {activeGroup !== "favorites" && activeGroup !== "macro_economy" && hasMacroDashboardData && (
         <section className="space-y-2.5">
           <div className="flex items-center justify-between gap-2 px-0.5">
             <div className="flex items-center gap-2">
@@ -1030,8 +1318,8 @@ export function GlobalMarketsView({
               </h3>
               <span className="text-[11px] text-slate-500 hidden sm:inline">
                 {asOfDate
-                  ? `历史比值已同步回溯至 ${asOfDate}`
-                  : "三地市场温度 · CNN/加密恐慌贪婪 · 金银比 · 中美利差"}
+                  ? `历史情绪与比值已同步回溯至 ${asOfDate}`
+                  : "三地市场温度 · CNN/加密恐慌贪婪 · 金银比 · 中美 10Y 利差"}
               </span>
             </div>
             <button
@@ -1053,149 +1341,260 @@ export function GlobalMarketsView({
             </button>
           </div>
 
-          {showMacroDashboard && (
-            <div className="space-y-3">
-              {/* Row 1: HK / US / CN Market Temperature Progress Cards (live mode) */}
-              {!asOfDate && orderedTemps.length > 0 && (
-                <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-                  {orderedTemps.map((t) => (
-                    <div
-                      key={t.market}
-                      className="rounded-xl border border-slate-800/85 bg-[#0d1424]/95 px-4 py-3 space-y-2"
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="flex items-center gap-2 min-w-0">
-                          <span
-                            className={`px-1.5 py-0.5 rounded border text-[10px] font-semibold shrink-0 ${marketBadgeStyle(
-                              t.market
-                            )}`}
-                          >
-                            {t.market}
-                          </span>
-                          <span className="text-xs font-semibold text-slate-200 truncate">
-                            {t.market === "HK"
-                              ? "港股市场温度"
-                              : t.market === "US"
-                              ? "美股市场温度"
-                              : "A 股市场温度"}
-                          </span>
-                          <HelpPopover
-                            entry={getGlobalAssetHelp("MARKET_TEMP", "市场温度", t.market)}
-                          />
-                        </div>
-                        <span className="text-base font-bold font-mono-num text-slate-100 shrink-0">
-                          {t.temperature}
-                          <span className="text-[11px] font-normal text-slate-500"> / 100</span>
-                        </span>
-                      </div>
-                      <div className="h-1.5 w-full rounded-full bg-slate-800 overflow-hidden">
+          {showMacroDashboard && (() => {
+            const expandedTempIdx = !asOfDate
+              ? orderedTemps.findIndex((t) => `TEMP_${t.market}` === expandedMacroId)
+              : -1;
+
+            const row2Ids = [...sentimentGauges.map((g) => g.id), ...macroRatios.map((r) => r.id)];
+            const expandedRow2Idx = expandedMacroId ? row2Ids.indexOf(expandedMacroId) : -1;
+
+            return (
+              <div className="space-y-3">
+                {/* Row 1: HK / US / CN Market Temperature Progress Cards (live mode, clickable for 3Y chart!) */}
+                {!asOfDate && orderedTemps.length > 0 && (
+                  <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                    {orderedTemps.map((t) => {
+                      const macroId = `TEMP_${t.market}`;
+                      const isExpanded = expandedMacroId === macroId;
+                      return (
                         <div
-                          className={`h-full rounded-full transition-all ${scoreBarColor(
-                            t.temperature
-                          )}`}
-                          style={{ width: `${Math.max(4, Math.min(100, t.temperature))}%` }}
-                        />
-                      </div>
-                      <div className="flex items-center justify-between text-[11px] text-slate-400">
-                        <span className="truncate">{t.description || "综合估值与市场情绪"}</span>
-                        <span className="font-mono-num shrink-0 ml-2">
-                          估值 <strong className="text-slate-200">{t.valuation}</strong> · 情绪{" "}
-                          <strong className="text-slate-200">{t.sentiment}</strong>
-                        </span>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              )}
-
-              {/* Row 2: Global Sentiment Gauges (CNN / Crypto F&G) + Derived Macro Ratios (Gold/Silver, US-CN 10Y) */}
-              {((!asOfDate && sentimentGauges.length > 0) || macroRatios.length > 0) && (
-                <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3">
-                  {!asOfDate &&
-                    sentimentGauges.map((g) => (
-                      <div
-                        key={g.id}
-                        className="rounded-xl border border-slate-800/85 bg-[#0d1424]/95 px-4 py-3 space-y-2"
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          <div className="flex items-center gap-1.5 min-w-0">
-                            <span
-                              className={`px-1.5 py-0.5 rounded border text-[10px] font-semibold shrink-0 ${gaugeBadgeStyle(
-                                g.id
-                              )}`}
-                            >
-                              {g.badge}
+                          key={t.market}
+                          role="button"
+                          tabIndex={0}
+                          aria-expanded={isExpanded}
+                          onClick={() => handleToggleMacroCard(macroId)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter" || e.key === " ") {
+                              e.preventDefault();
+                              handleToggleMacroCard(macroId);
+                            }
+                          }}
+                          className={`rounded-xl border px-4 py-3 space-y-2 transition cursor-pointer focus-visible:outline-2 focus-visible:outline-cyan-400 focus-visible:outline-offset-2 ${
+                            isExpanded
+                              ? "border-cyan-400/80 bg-cyan-500/12 ring-1 ring-cyan-400/35 shadow-lg shadow-cyan-500/10"
+                              : "border-slate-800/85 bg-[#0d1424]/95 hover:border-slate-700 hover:bg-slate-900/75"
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-2 min-w-0">
+                              <span
+                                className={`px-1.5 py-0.5 rounded border text-[10px] font-semibold shrink-0 ${marketBadgeStyle(
+                                  t.market
+                                )}`}
+                              >
+                                {t.market}
+                              </span>
+                              <span className="text-xs font-semibold text-slate-200 truncate">
+                                {t.market === "HK"
+                                  ? "港股市场温度"
+                                  : t.market === "US"
+                                  ? "美股市场温度"
+                                  : "A 股市场温度"}
+                              </span>
+                              <HelpPopover
+                                entry={getGlobalAssetHelp("MARKET_TEMP", "市场温度", t.market)}
+                              />
+                            </div>
+                            <span className="text-base font-bold font-mono-num text-slate-100 shrink-0">
+                              {t.temperature}
+                              <span className="text-[11px] font-normal text-slate-500"> / 100</span>
                             </span>
-                            <span className="text-xs font-semibold text-slate-200 truncate">
-                              {g.title}
-                            </span>
-                            <HelpPopover entry={getGlobalAssetHelp(g.id, g.title, g.badge)} />
                           </div>
-                          <span className="text-base font-bold font-mono-num text-slate-100 shrink-0">
-                            {g.score}
-                            <span className="text-[11px] font-normal text-slate-500">
-                              {" "}
-                              / {g.max_score}
-                            </span>
-                          </span>
+                          <div className="h-1.5 w-full rounded-full bg-slate-800 overflow-hidden">
+                            <div
+                              className={`h-full rounded-full transition-all ${scoreBarColor(
+                                t.temperature
+                              )}`}
+                              style={{ width: `${Math.max(4, Math.min(100, t.temperature))}%` }}
+                            />
+                          </div>
+                          <div className="flex items-center justify-between text-[11px] text-slate-400 gap-2">
+                            <span className="truncate">{t.description || "综合估值与市场情绪"}</span>
+                            <div className="flex items-center gap-2 shrink-0">
+                              <span className="font-mono-num">
+                                估值 <strong className="text-slate-200">{t.valuation}</strong> · 情绪{" "}
+                                <strong className="text-slate-200">{t.sentiment}</strong>
+                              </span>
+                              <span
+                                className={`inline-flex items-center gap-0.5 text-[10px] ${
+                                  isExpanded ? "text-cyan-300 font-medium" : "text-slate-500"
+                                }`}
+                              >
+                                {isExpanded ? (
+                                  <>
+                                    收起
+                                    <ChevronUp className="w-3 h-3" />
+                                  </>
+                                ) : (
+                                  <>
+                                    走势
+                                    <ChevronDown className="w-3 h-3" />
+                                  </>
+                                )}
+                              </span>
+                            </div>
+                          </div>
                         </div>
-                        <div className="h-1.5 w-full rounded-full bg-slate-800 overflow-hidden">
-                          <div
-                            className={`h-full rounded-full transition-all ${scoreBarColor(
-                              g.score
-                            )}`}
-                            style={{ width: `${Math.max(4, Math.min(100, g.score))}%` }}
-                          />
-                        </div>
-                        <div className="flex items-center justify-between text-[11px] text-slate-400">
-                          <span className="font-medium text-slate-200">{g.status}</span>
-                          <span className="font-mono-num text-[10px] text-slate-500 truncate ml-2">
-                            {g.detail}
-                          </span>
-                        </div>
-                      </div>
-                    ))}
+                      );
+                    })}
+                    {expandedTempIdx >= 0 &&
+                      expandedMacroId &&
+                      renderMacroExpandedCard(expandedMacroId, expandedTempIdx, orderedTemps.length)}
+                  </div>
+                )}
 
-                  {macroRatios.map((r) => (
-                    <div
-                      key={r.id}
-                      className="rounded-xl border border-slate-800/85 bg-[#0d1424]/95 px-4 py-3 flex flex-col justify-between gap-2"
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="flex items-center gap-1.5 min-w-0">
-                          <span
-                            className={`px-1.5 py-0.5 rounded border text-[10px] font-semibold shrink-0 ${gaugeBadgeStyle(
-                              r.id
-                            )}`}
-                          >
-                            {r.badge}
-                          </span>
-                          <span className="text-xs font-semibold text-slate-200 truncate">
-                            {r.title}
-                          </span>
-                          <HelpPopover entry={getGlobalAssetHelp(r.id, r.title, r.badge)} />
+                {/* Row 2: Global Sentiment Gauges (CNN / Crypto F&G) + Derived Macro Ratios (4 balanced columns) */}
+                {(sentimentGauges.length > 0 || macroRatios.length > 0) && (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3">
+                    {sentimentGauges.map((g) => {
+                      const isExpanded = expandedMacroId === g.id;
+                      return (
+                        <div
+                          key={g.id}
+                          role="button"
+                          tabIndex={0}
+                          aria-expanded={isExpanded}
+                          onClick={() => handleToggleMacroCard(g.id)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter" || e.key === " ") {
+                              e.preventDefault();
+                              handleToggleMacroCard(g.id);
+                            }
+                          }}
+                          className={`rounded-xl border px-4 py-3 space-y-2 transition cursor-pointer focus-visible:outline-2 focus-visible:outline-cyan-400 focus-visible:outline-offset-2 ${
+                            isExpanded
+                              ? "border-cyan-400/80 bg-cyan-500/12 ring-1 ring-cyan-400/35 shadow-lg shadow-cyan-500/10"
+                              : "border-slate-800/85 bg-[#0d1424]/95 hover:border-slate-700 hover:bg-slate-900/75"
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-1.5 min-w-0">
+                              <span
+                                className={`px-1.5 py-0.5 rounded border text-[10px] font-semibold shrink-0 ${gaugeBadgeStyle(
+                                  g.id
+                                )}`}
+                              >
+                                {g.badge}
+                              </span>
+                              <span className="text-xs font-semibold text-slate-200 truncate">
+                                {g.title}
+                              </span>
+                              <HelpPopover entry={getGlobalAssetHelp(g.id, g.title, g.badge)} />
+                            </div>
+                            <span className="text-base font-bold font-mono-num text-slate-100 shrink-0">
+                              {g.score}
+                              <span className="text-[11px] font-normal text-slate-500">
+                                {" "}
+                                / {g.max_score}
+                              </span>
+                            </span>
+                          </div>
+                          <div className="h-1.5 w-full rounded-full bg-slate-800 overflow-hidden">
+                            <div
+                              className={`h-full rounded-full transition-all ${scoreBarColor(
+                                g.score
+                              )}`}
+                              style={{ width: `${Math.max(4, Math.min(100, g.score))}%` }}
+                            />
+                          </div>
+                          <div className="flex items-center justify-between text-[11px] text-slate-400 gap-2">
+                            <span className="font-medium text-slate-200 shrink-0">{g.status}</span>
+                            <div className="flex items-center gap-2 min-w-0">
+                              <span className="font-mono-num text-[10px] text-slate-500 truncate">
+                                {g.detail}
+                              </span>
+                              <span
+                                className={`inline-flex items-center gap-0.5 text-[10px] shrink-0 ${
+                                  isExpanded ? "text-cyan-300 font-medium" : "text-slate-500"
+                                }`}
+                              >
+                                {isExpanded ? (
+                                  <ChevronUp className="w-3 h-3" />
+                                ) : (
+                                  <ChevronDown className="w-3 h-3" />
+                                )}
+                              </span>
+                            </div>
+                          </div>
                         </div>
-                        <Gauge className="w-3.5 h-3.5 text-slate-600 shrink-0" />
-                      </div>
-                      <div className="flex items-baseline justify-between gap-2">
-                        <span className="text-lg font-bold font-mono-num text-slate-100 tracking-tight">
-                          {r.value}
-                        </span>
-                        <span className="text-[11px] font-medium text-cyan-300/90 truncate">
-                          {r.status}
-                        </span>
-                      </div>
-                      <div className="text-[10px] font-mono-num text-slate-500 truncate">
-                        {r.detail}
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-          )}
+                      );
+                    })}
+
+                    {macroRatios.map(renderMacroRatioCard)}
+
+                    {expandedRow2Idx >= 0 &&
+                      expandedMacroId &&
+                      renderMacroExpandedCard(expandedMacroId, expandedRow2Idx, row2Ids.length)}
+                  </div>
+                )}
+              </div>
+            );
+          })()}
         </section>
       )}
+
+      {/* Dedicated CN & US Macro Economy Section (Inflation, Fed Rate, M2/M1, PMI — 8 cards in 4x2 grid) */}
+      {(activeGroup === "all" || activeGroup === "macro_economy") && macroEconomy.length > 0 && (() => {
+        const expIdx = expandedMacroId ? macroEconomy.findIndex((m) => m.id === expandedMacroId) : -1;
+        const rowEndIdx =
+          expIdx >= 0
+            ? Math.min(macroEconomy.length - 1, Math.floor(expIdx / macroGridCols) * macroGridCols + macroGridCols - 1)
+            : -1;
+        const colInRow = expIdx >= 0 ? expIdx % macroGridCols : 0;
+
+        return (
+          <section className="space-y-2.5">
+            <div className="flex items-center justify-between gap-2 px-0.5">
+              <div className="flex items-center gap-2">
+                <Gauge className="w-3.5 h-3.5 text-cyan-400" />
+                <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-200">
+                  中美宏观经济
+                </h3>
+                <span className="text-[11px] text-slate-500 hidden sm:inline">
+                  通胀 (CPI/PPI) · 利率与货币 (Fed/M2) · 景气度 (中美 PMI) · 点击展开近 3 年走势
+                </span>
+              </div>
+              <div className="flex items-center gap-2">
+                <span className="text-[10px] text-slate-600">{macroEconomy.length} 项</span>
+                {activeGroup === "all" && (
+                  <button
+                    type="button"
+                    onClick={() => setShowMacroEconomy((v) => !v)}
+                    className="inline-flex items-center gap-1 text-[11px] text-slate-400 hover:text-slate-200 transition cursor-pointer"
+                  >
+                    {showMacroEconomy ? (
+                      <>
+                        收起
+                        <ChevronUp className="w-3.5 h-3.5" />
+                      </>
+                    ) : (
+                      <>
+                        展开
+                        <ChevronDown className="w-3.5 h-3.5" />
+                      </>
+                    )}
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {(showMacroEconomy || activeGroup === "macro_economy") && (
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                {expIdx >= 0 && expandedMacroId && rowEndIdx >= 0 ? (
+                  <>
+                    {macroEconomy.slice(0, rowEndIdx + 1).map(renderMacroRatioCard)}
+                    {renderMacroExpandedCard(expandedMacroId, colInRow, macroGridCols)}
+                    {macroEconomy.slice(rowEndIdx + 1).map(renderMacroRatioCard)}
+                  </>
+                ) : (
+                  macroEconomy.map(renderMacroRatioCard)
+                )}
+              </div>
+            )}
+          </section>
+        );
+      })()}
 
       {/* Full-Viewport Global Market Cards with Inline Row-Below Expansion */}
       {loading && !snapshot ? (
@@ -1204,15 +1603,15 @@ export function GlobalMarketsView({
           正在同步全球股指、贵金属、原油、汇率与债市行情...
         </div>
       ) : activeGroup === "favorites" ? (
-        favoriteItems.length === 0 ? (
+        totalFavoriteCount === 0 ? (
           <div className="rounded-xl border border-slate-800/85 bg-[#0d1424]/90 py-16 px-6 flex flex-col items-center justify-center text-center gap-3">
             <div className="h-10 w-10 rounded-full bg-rose-500/12 border border-rose-500/30 flex items-center justify-center">
               <Heart className="w-5 h-5 text-rose-400" />
             </div>
             <div className="space-y-1">
-              <p className="text-sm font-semibold text-slate-200">还没有收藏任何行情卡片</p>
+              <p className="text-sm font-semibold text-slate-200">还没有收藏任何行情或宏观卡片</p>
               <p className="text-xs text-slate-400 max-w-md">
-                点击任意市场卡片右上角的 ♥ 图标即可收藏；收藏后的指标会全部平铺汇总在这里，无需按板块翻找。
+                点击任意市场行情或中美宏观卡片右上角的 ♥ 图标即可收藏；收藏后的指标会全部平铺汇总在这里，无需按板块翻找。
               </p>
             </div>
             <button
@@ -1232,14 +1631,57 @@ export function GlobalMarketsView({
                   我的收藏
                 </h3>
                 <span className="text-[11px] text-slate-500">
-                  所有已收藏行情集中展示 · 不按板块分组
+                  所有已收藏行情与宏观指标平铺展示 · 不按板块分组
                 </span>
               </div>
               <span className="text-[10px] text-slate-500 font-mono-num">
-                {favoriteItems.length} 项
+                {totalFavoriteCount} 项
               </span>
             </div>
-            {renderCardGrid(favoriteItems)}
+
+            {(() => {
+              type FavEntry =
+                | { kind: "market"; id: string; item: GlobalMarketItem }
+                | { kind: "macro"; id: string; item: (typeof favoriteMacroItems)[number] };
+              const flatEntries: FavEntry[] = [
+                ...favoriteItems.map((item): FavEntry => ({ kind: "market", id: item.id, item })),
+                ...favoriteMacroItems.map((item): FavEntry => ({ kind: "macro", id: item.id, item })),
+              ];
+              const expandedMktIdx = expandedAssetId
+                ? flatEntries.findIndex((e) => e.kind === "market" && e.id === expandedAssetId)
+                : -1;
+              const expandedMacIdx = expandedMacroId
+                ? flatEntries.findIndex((e) => e.kind === "macro" && e.id === expandedMacroId)
+                : -1;
+
+              // Pick active expanded entry (prefer whichever is present in favorites)
+              const activeIdx = expandedMktIdx >= 0 ? expandedMktIdx : expandedMacIdx;
+              const activeEntry = activeIdx >= 0 ? flatEntries[activeIdx] : null;
+              const rowEndIdx =
+                activeIdx >= 0
+                  ? Math.min(flatEntries.length - 1, Math.floor(activeIdx / gridCols) * gridCols + gridCols - 1)
+                  : -1;
+              const colInRow = activeIdx >= 0 ? activeIdx % gridCols : 0;
+
+              const renderEntry = (entry: FavEntry) =>
+                entry.kind === "market" ? renderAssetCard(entry.item) : renderMacroRatioCard(entry.item);
+
+              return (
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5 gap-3">
+                  {activeEntry && rowEndIdx >= 0 ? (
+                    <>
+                      {flatEntries.slice(0, rowEndIdx + 1).map(renderEntry)}
+                      {activeEntry.kind === "market"
+                        ? renderInlineExpandedCard(activeEntry.item, colInRow, gridCols)
+                        : renderMacroExpandedCard(activeEntry.id, colInRow, gridCols)}
+                      {flatEntries.slice(rowEndIdx + 1).map(renderEntry)}
+                    </>
+                  ) : (
+                    flatEntries.map(renderEntry)
+                  )}
+                </div>
+              );
+            })()}
           </section>
         )
       ) : (
