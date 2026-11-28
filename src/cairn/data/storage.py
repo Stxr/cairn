@@ -14,9 +14,17 @@ Design principles:
 from __future__ import annotations
 
 import os
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows fallback
+    fcntl = None  # type: ignore[assignment]
 
 import duckdb
 import polars as pl
@@ -48,6 +56,21 @@ MARKET_TIMEZONES: dict[Market, ZoneInfo] = {
 
 def _safe_symbol(symbol: str) -> str:
     return symbol.upper().replace("/", "_")
+
+
+@contextmanager
+def _symbol_write_lock(sym_dir: Path) -> Iterator[None]:
+    """Cross-process + cross-thread exclusive lock for atomic Parquet read-modify-write."""
+    sym_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = sym_dir / ".write.lock"
+    with lock_path.open("a+", encoding="utf-8") as lock_fp:
+        if fcntl is not None:
+            fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            if fcntl is not None:
+                fcntl.flock(lock_fp.fileno(), fcntl.LOCK_UN)
 
 
 def normalize_volume(market: Market, raw_volume: int) -> int:
@@ -130,28 +153,34 @@ class MarketDataStore:
 
             years = new_df.select(pl.col("timestamp").dt.year().unique()).to_series().to_list()
             sym_dir = self._symbol_dir(market, period, session, symbol)
-            sym_dir.mkdir(parents=True, exist_ok=True)
 
-            for year in years:
-                year_new = new_df.filter(pl.col("timestamp").dt.year() == year)
-                part_path = self._partition_path(market, period, session, symbol, int(year))
+            with _symbol_write_lock(sym_dir):
+                for year in years:
+                    year_new = new_df.filter(pl.col("timestamp").dt.year() == year)
+                    part_path = self._partition_path(market, period, session, symbol, int(year))
 
-                if part_path.exists():
-                    existing = pl.read_parquet(part_path).cast(BAR_SCHEMA)
-                    merged = (
-                        pl.concat([existing, year_new], how="vertical")
-                        .unique(subset=["timestamp"], keep="last")
-                        .sort("timestamp")
+                    if part_path.exists():
+                        existing = pl.read_parquet(part_path).cast(BAR_SCHEMA)
+                        merged = (
+                            pl.concat([existing, year_new], how="vertical")
+                            .unique(subset=["timestamp"], keep="last")
+                            .sort("timestamp")
+                        )
+                    else:
+                        merged = year_new.unique(subset=["timestamp"], keep="last").sort("timestamp")
+
+                    tmp_path = part_path.with_name(
+                        f"{part_path.name}.tmp.{os.getpid()}.{threading.get_ident()}"
                     )
-                else:
-                    merged = year_new.unique(subset=["timestamp"], keep="last").sort("timestamp")
+                    try:
+                        merged.write_parquet(tmp_path, compression="zstd")
+                        os.replace(tmp_path, part_path)
+                    except Exception:
+                        tmp_path.unlink(missing_ok=True)
+                        raise
 
-                tmp_path = part_path.with_suffix(".parquet.tmp")
-                merged.write_parquet(tmp_path, compression="zstd")
-                os.replace(tmp_path, part_path)
-
-            # Recompute accurate cache bounds across all yearly partitions for this series
-            stats = self.get_series_bounds(symbol, period, session)
+                # Recompute accurate cache bounds across all yearly partitions for this series
+                stats = self.get_series_bounds(symbol, period, session)
             if stats:
                 self.state_db.upsert_sync_coverage(
                     symbol=symbol,

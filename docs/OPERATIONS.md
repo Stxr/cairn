@@ -30,12 +30,12 @@
 
 ## 2. 统一纳管的四类数据同步任务
 
-| 任务名（别名） | 方向 | LaunchAgent Label | 实现脚本 / 命令 | 日志文件 |
+| 任务名（别名） | 方向 | LaunchAgent Label | 统一底层命令 | 日志文件 |
 | :--- | :--- | :--- | :--- | :--- |
-| `longbridge` (`lb`, `sync380`) | 远端 → 本地 | `com.cairn.sync380` | `cairn sync` | `~/.cairn/logs/sync-380-3y-1m.log` |
-| `tushare` (`ts`) | 远端 → 本地 | `com.cairn.tushare-sync` | `scripts/sync_tushare_archive.py` | `~/.cairn/logs/tushare-sync.log` |
-| `catalog` (`cat`) | 远端 → 本地 | `com.cairn.catalog-sync` | `scripts/sync_symbol_catalog.py` | `~/.cairn/logs/catalog-sync.log` |
-| `gdrive` (`gd`) | 本地 → 远端 | `com.cairn.gdrive-sync` | `scripts/sync_gdrive.sh` | `~/.cairn/logs/gdrive-sync.log` |
+| `longbridge` (`lb`, `sync380`) | 远端 → 本地 | `com.cairn.sync380` | `cairn sync --source longbridge` | `~/.cairn/logs/sync-380-3y-1m.log` |
+| `tushare` (`ts`) | 远端 → 本地 | `com.cairn.tushare-sync` | `cairn sync --source tushare` | `~/.cairn/logs/tushare-sync.log` |
+| `catalog` (`cat`) | 远端 → 本地 | `com.cairn.catalog-sync` | `cairn catalog sync` | `~/.cairn/logs/catalog-sync.log` |
+| `gdrive` (`gd`) | 本地 → 远端 | `com.cairn.gdrive-backup` | `cairn backup run --source launchd` | `~/.cairn/logs/gdrive-backup.log` |
 
 ---
 

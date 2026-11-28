@@ -48,14 +48,41 @@ def test_tushare_symbol_mapping_and_bar_conversions() -> None:
     assert cn_bars[0].turnover == 5849112431.0
 
     # CN stk_mins: vol is already in shares, amount is already in RMB
+    # Left-endpoint normalization merges 09:30 auction + 09:31 -> 09:30, shifts 11:30 -> 11:29,
+    # shifts 13:01 -> 13:00, and keeps 15:00 closing auction intact.
     min_bars = tushare_mins_to_bars(
         "600519.SH",
-        [{"trade_time": "2026-11-26 09:30:00", "open": 1470.0, "high": 1470.0, "low": 1470.0, "close": 1470.0, "vol": 55500, "amount": 81585000.0}],
+        [
+            {"trade_time": "2026-11-27 09:30:00", "open": 1470.0, "high": 1470.0, "low": 1470.0, "close": 1470.0, "vol": 49100, "amount": 72177000.0},
+            {"trade_time": "2026-11-27 09:31:00", "open": 1468.0, "high": 1471.0, "low": 1461.0, "close": 1462.5, "vol": 58300, "amount": 85315000.0},
+            {"trade_time": "2026-11-27 11:30:00", "open": 1465.0, "high": 1466.0, "low": 1464.0, "close": 1465.5, "vol": 12000, "amount": 17580000.0},
+            {"trade_time": "2026-11-27 13:01:00", "open": 1466.0, "high": 1467.0, "low": 1465.0, "close": 1466.5, "vol": 15000, "amount": 21990000.0},
+            {"trade_time": "2026-11-27 15:00:00", "open": 1472.36, "high": 1472.36, "low": 1472.36, "close": 1472.36, "vol": 44600, "amount": 65667256.0},
+        ],
     )
-    assert len(min_bars) == 1
-    assert min_bars[0].volume == 55500
-    assert min_bars[0].raw_volume == 555
-    assert min_bars[0].turnover == 81585000.0
+    from zoneinfo import ZoneInfo
+
+    tz_cn = ZoneInfo("Asia/Shanghai")
+    hms = [b.timestamp.astimezone(tz_cn).strftime("%H:%M") for b in min_bars]
+    assert hms == ["09:30", "11:29", "13:00", "15:00"]
+    assert min_bars[0].open == 1470.0
+    assert min_bars[0].high == 1471.0
+    assert min_bars[0].low == 1461.0
+    assert min_bars[0].close == 1462.5
+    assert min_bars[0].volume == 49100 + 58300
+    assert min_bars[0].raw_volume == 1074
+    assert min_bars[0].turnover == 72177000.0 + 85315000.0
+
+    # Raw unaligned mode preserves original 5 timestamps when requested
+    raw_min_bars = tushare_mins_to_bars(
+        "600519.SH",
+        [
+            {"trade_time": "2026-11-27 09:30:00", "open": 1470.0, "high": 1470.0, "low": 1470.0, "close": 1470.0, "vol": 49100, "amount": 72177000.0},
+            {"trade_time": "2026-11-27 09:31:00", "open": 1468.0, "high": 1471.0, "low": 1461.0, "close": 1462.5, "vol": 58300, "amount": 85315000.0},
+        ],
+        align_left_endpoint=False,
+    )
+    assert [b.timestamp.astimezone(tz_cn).strftime("%H:%M") for b in raw_min_bars] == ["09:30", "09:31"]
 
     # Adj factor synthesis (cash dividend vs split)
     actions = adj_factors_to_corp_actions(
@@ -158,3 +185,29 @@ def test_macro_csi300_etf_ratio_calculation_and_api(tmp_path: Path) -> None:
     assert body["summary"]["latest_ratio_pct"] == 0.6
     assert body["summary"]["max_ratio_pct"] == 0.75
     assert body["summary"]["latest_csi300_close"] == 4063.0
+
+
+def test_tushare_phase6_cache_window_skip_logic() -> None:
+    import importlib.util
+    from datetime import date
+
+    script_path = Path(__file__).resolve().parents[1] / "scripts" / "sync_tushare_archive.py"
+    spec = importlib.util.spec_from_file_location("sync_tushare_archive", script_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    cov_earliest = date(2023, 11, 1)
+    cov_latest = date(2026, 11, 27)  # Friday
+
+    # Fully inside cached span -> skip
+    assert mod._is_window_covered_locally(date(2024, 1, 1), date(2024, 1, 30), cov_earliest, cov_latest) is True
+    # Trailing Saturday covered by Friday within 3-day weekend tolerance -> skip
+    assert mod._is_window_covered_locally(date(2026, 10, 30), date(2026, 11, 28), cov_earliest, cov_latest) is True
+    # Straddles earlier boundary -> must NOT skip
+    assert mod._is_window_covered_locally(date(2023, 10, 15), date(2023, 11, 13), cov_earliest, cov_latest) is False
+    # Older than Longbridge 3y floor -> must NOT skip
+    assert mod._is_window_covered_locally(date(2022, 5, 1), date(2022, 5, 30), cov_earliest, cov_latest) is False
+    # No local coverage -> must NOT skip
+    assert mod._is_window_covered_locally(date(2026, 10, 30), date(2026, 11, 28), None, None) is False
+

@@ -149,12 +149,12 @@ load_job_meta() {
       JOB_PID_FILE="$DATA_DIR/sync-380.pid"
       ;;
     gdrive)
-      JOB_LABEL="com.cairn.gdrive-sync"
+      JOB_LABEL="com.cairn.gdrive-backup"
       JOB_DIR_TAG="本地→远端"
-      JOB_PLIST="$LAUNCH_AGENTS_DIR/com.cairn.gdrive-sync.plist"
-      JOB_LOG="$LOGS_DIR/gdrive-sync.log"
-      JOB_PID_FILE="$DATA_DIR/gdrive-sync.pid"
-      JOB_LOCK_PID_FILE="$DATA_DIR/.gdrive-sync.lock/pid"
+      JOB_PLIST="$LAUNCH_AGENTS_DIR/com.cairn.gdrive-backup.plist"
+      JOB_LOG="$LOGS_DIR/gdrive-backup.log"
+      JOB_PID_FILE="$DATA_DIR/gdrive-backup.pid"
+      JOB_LOCK_PID_FILE="$DATA_DIR/.backup.lock"
       ;;
     catalog)
       JOB_LABEL="com.cairn.catalog-sync"
@@ -185,7 +185,20 @@ external_lock_pid() {
   local lock_pid_file="$1"
   if [[ -n "$lock_pid_file" && -f "$lock_pid_file" ]]; then
     local pid
-    pid="$(cat "$lock_pid_file" 2>/dev/null || true)"
+    pid="$(python3 - "$lock_pid_file" <<'PY' 2>/dev/null || true
+import json, sys
+raw = open(sys.argv[1], encoding="utf-8", errors="ignore").read().strip()
+if raw.isdigit():
+    print(raw)
+else:
+    try:
+        d = json.loads(raw)
+        if isinstance(d, dict) and d.get("pid"):
+            print(int(d["pid"]))
+    except Exception:
+        pass
+PY
+)"
     if [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then
       echo "$pid"
     fi
@@ -428,24 +441,18 @@ cmd_start() {
   local prog_args=()
   case "$job" in
     tushare)
-      local script_path="$repo_root/scripts/sync_tushare_archive.py"
-      [[ -f "$script_path" ]] || { echo "ERROR: 未找到 $script_path" >&2; exit 1; }
       [[ ${#extra_args[@]} -eq 0 ]] && extra_args=(--phases 1,2,3,4,5,6 --interval 1.7 --backoff 65)
-      prog_args=(/usr/bin/caffeinate -i "$cairn_py" "$script_path" "${extra_args[@]}")
+      prog_args=(/usr/bin/caffeinate -i "$cairn_bin" sync --source tushare "${extra_args[@]}")
       ;;
     longbridge)
       [[ ${#extra_args[@]} -eq 0 ]] && extra_args=(--period 1m --start 2023-11-01 --session intraday)
-      prog_args=(/usr/bin/caffeinate -i "$cairn_bin" sync "${extra_args[@]}")
+      prog_args=(/usr/bin/caffeinate -i "$cairn_bin" sync --source longbridge "${extra_args[@]}")
       ;;
     gdrive)
-      local script_path="$repo_root/scripts/sync_gdrive.sh"
-      [[ -f "$script_path" ]] || { echo "ERROR: 未找到 $script_path" >&2; exit 1; }
-      prog_args=(/usr/bin/caffeinate -i /usr/bin/env bash "$script_path" "${extra_args[@]}")
+      prog_args=(/usr/bin/caffeinate -i "$cairn_bin" backup run --source launchd "${extra_args[@]}")
       ;;
     catalog)
-      local script_path="$repo_root/scripts/sync_symbol_catalog.py"
-      [[ -f "$script_path" ]] || { echo "ERROR: 未找到 $script_path" >&2; exit 1; }
-      prog_args=(/usr/bin/caffeinate -i "$cairn_py" "$script_path" "${extra_args[@]}")
+      prog_args=(/usr/bin/caffeinate -i "$cairn_bin" catalog sync "${extra_args[@]}")
       ;;
   esac
 
@@ -493,6 +500,13 @@ cmd_stop() {
   local pid
   pid="$(running_pid "$JOB_LABEL")"
   if launchctl bootout "$GUI_DOMAIN/$JOB_LABEL" 2>/dev/null; then
+    if [[ -n "$pid" ]]; then
+      local waited=0
+      while kill -0 "$pid" 2>/dev/null && [[ "$waited" -lt 50 ]]; do
+        sleep 0.1
+        waited=$(( waited + 1 ))
+      done
+    fi
     rm -f "$JOB_PID_FILE"
     echo "✓ 已停止任务 $job ($JOB_LABEL${pid:+, PID=$pid})"
   else

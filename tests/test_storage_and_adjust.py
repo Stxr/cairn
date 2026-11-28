@@ -87,3 +87,29 @@ def test_dynamic_forward_adjust_split_and_dividend(tmp_path: Path) -> None:
     assert abs(adj[0].close - 100.0) < 1e-6
     assert abs(adj[1].close - 100.0) < 1e-6
     assert adj[0].volume == 1000
+
+
+def test_concurrent_save_bars_preserves_all_updates_without_tmp_collision(tmp_path: Path) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    db = StateDatabase(tmp_path / "state.sqlite")
+    store = MarketDataStore(tmp_path, db)
+    base_ts = datetime(2026, 11, 27, 1, 30, tzinfo=timezone.utc)
+
+    def _writer(worker_id: int) -> None:
+        bars = [
+            _make_bar("600519.SH", base_ts + timedelta(minutes=worker_id * 10 + i), 1470.0 + i, raw_vol=5)
+            for i in range(10)
+        ]
+        store.save_bars(bars, session=TradeSessionFilter.INTRADAY)
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        futs = [pool.submit(_writer, w) for w in range(6)]
+        for f in futs:
+            f.result()
+
+    loaded = store.load_bars("600519.SH", Period.MIN_1)
+    assert len(loaded) == 60
+    sym_dir = tmp_path / "cache" / "bars" / "CN" / "1m" / "intraday" / "600519.SH"
+    assert not list(sym_dir.glob("*.tmp*"))
+

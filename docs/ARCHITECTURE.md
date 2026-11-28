@@ -136,7 +136,8 @@ flowchart TB
 | :--- | :--- | :--- | :--- | :--- |
 | **Longbridge 注册与授权** | `AuthService` | `cairn auth register` + 终端拉起浏览器授权 | 弹窗**一键自动注册 + 跳转浏览器授权 + 热生效**（亦支持 Token 模式） | `/status` 查看状态 |
 | **系统全链路体检** | `AuthService.run_doctor()` | `cairn doctor` (Rich 表格) | 「连接与体检」页一键运行，可视化呈现权限包与三地探针 | `/status` 摘要 |
-| **行情同步与配额管理** | `HistorySyncer` + `StateDatabase` | `cairn sync` / `cache` / `quota --seed` | 回测缺失自动 HTTP 同步 + 在线一键同步条 + 配额补登 | `/cache` `/quota` |
+| **行情同步与配额管理** | `DataSyncService` (`HistorySyncer` + `TushareSyncer` + `StateDatabase`) | `cairn sync --source auto\|longbridge\|tushare` / `cache` / `quota --seed` | 回测缺失自动同步 + 在线同步（支持 `auto`/`longbridge`/`tushare`）+ `/api/sync/status` | `/cache` `/quota` |
+| **云端增量备份** | `BackupService`（SQLite WAL 热备 + `rclone` + `launchd`） | `cairn backup status\|run\|schedule` | 「系统」页一键备份与定时调度 (`/api/backup/*`) | `/backup` |
 | **历史回测与参数寻优** | `BacktestEngine` + `run_parameter_grid` | `cairn backtest` + HTML 报告 | 回测工作台（K 线/指标/买卖点联动）+ 2D 参数热力图 | — |
 | **实时监控与飞书 WS** | `RuntimeManager` | `cairn monitor` / `cairn bot` / `cairn daemon` | 实时监控看板**一键启停监控与飞书 WS**、查看实时事件流 | `/pause` `/resume` `/status` |
 | **通知通道联调** | `RuntimeManager.send_test_signal()` | `cairn notify-test` | 页面一键「测试通知」并实时展示终端 / macOS / 飞书回执 | 收到测试卡片 |

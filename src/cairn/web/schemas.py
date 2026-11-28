@@ -7,6 +7,7 @@ from typing import Any
 from pydantic import BaseModel, Field
 
 from cairn.core.models import AdjustMode, Period, TradeSessionFilter
+from cairn.service.data_sync_service import DataSource
 
 
 class BacktestRunRequest(BaseModel):
@@ -96,6 +97,10 @@ class SyncRequest(BaseModel):
     end: str | None = None
     session: TradeSessionFilter = TradeSessionFilter.INTRADAY
     force_refresh: bool = False
+    source: DataSource = Field(
+        default=DataSource.AUTO,
+        description="数据源路由: auto（默认智能路由）| longbridge | tushare",
+    )
 
 
 class OAuthStartRequest(BaseModel):

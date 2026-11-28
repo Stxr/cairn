@@ -39,6 +39,7 @@ from cairn.data.tushare import MacroDataStore
 from cairn.service.ai_service import AiService, evaluate_ai_analyses_history
 from cairn.service.auth_service import AuthService
 from cairn.service.backup_service import BackupService
+from cairn.service.data_sync_service import DataSource, DataSyncService
 from cairn.service.news_service import NewsService
 from cairn.service.runtime_manager import RuntimeManager
 from cairn.service.watchlist_service import WatchlistService
@@ -295,6 +296,7 @@ def create_app(
     news_service: NewsService | None = None,
     ai_service: AiService | None = None,
     backup_service: BackupService | None = None,
+    data_sync_service: DataSyncService | None = None,
     syncer_factory: Callable[[], Awaitable[HistorySyncer]] | None = None,
     auto_start_monitor: bool = False,
     auto_monitor_mode: ExecutionMode = ExecutionMode.SIGNAL_ONLY,
@@ -310,14 +312,12 @@ def create_app(
     macro_store = MacroDataStore(cfg.cairn_data_dir)
     static_dist = dist_dir if dist_dir is not None else _default_dist_dir()
 
-    # Lazily initialized HTTP-only HistorySyncer (never steals `monitor`'s single WebSocket)
-    history_limiter = make_history_kline_limiter()
-    syncer_lock = asyncio.Lock()
-    cached_syncer: dict[str, HistorySyncer | None] = {"instance": None}
+    data_sync_holder: dict[str, DataSyncService | None] = {"instance": None}
     news_svc_holder: dict[str, NewsService | None] = {"instance": None}
 
     def _reset_syncer() -> None:
-        cached_syncer["instance"] = None
+        if data_sync_holder["instance"] is not None:
+            data_sync_holder["instance"].reset_clients()
         if news_svc_holder["instance"] is not None:
             news_svc_holder["instance"].reset_clients()
 
@@ -343,6 +343,15 @@ def create_app(
     ai_svc = ai_service or AiService.from_auth_service(auth_svc)
     watchlist_svc = WatchlistService(universe_path=eff_universe_path, state_db=db)
     backup_svc = backup_service or BackupService(cfg)
+    data_sync_svc = data_sync_service or DataSyncService(
+        auth_service=auth_svc,
+        state_db=db,
+        store=data_store,
+        macro_store=macro_store,
+        universe_path=eff_universe_path,
+        syncer_factory=syncer_factory,
+    )
+    data_sync_holder["instance"] = data_sync_svc
 
     runtime_mgr = runtime_manager or RuntimeManager(
         auth_service=auth_svc,
@@ -361,28 +370,7 @@ def create_app(
         runtime_mgr.backup_service = backup_svc
 
     async def _get_syncer() -> HistorySyncer:
-        if cached_syncer["instance"] is not None:
-            return cached_syncer["instance"]
-        async with syncer_lock:
-            if cached_syncer["instance"] is not None:
-                return cached_syncer["instance"]
-            if syncer_factory is not None:
-                syncer = await syncer_factory()
-            else:
-                sdk_cfg, http_cli = await auth_svc.build_http_sdk_config(
-                    allow_interactive_oauth=False
-                )
-                qctx = AsyncQuoteContext.create(sdk_cfg)
-                syncer = HistorySyncer(
-                    quote_ctx=qctx,
-                    store=data_store,
-                    state_db=db,
-                    quota_budget=auth_svc.settings.cairn_monthly_quota_budget,
-                    limiter=history_limiter,
-                    http_client=http_cli,
-                )
-            cached_syncer["instance"] = syncer
-            return syncer
+        return await data_sync_svc.get_longbridge_syncer(allow_interactive_oauth=False)
 
     async def _sync_symbol_now(
         symbol: str,
@@ -391,33 +379,19 @@ def create_app(
         start_dt: datetime | None,
         end_dt: datetime | None,
         force_refresh: bool = False,
+        source: DataSource = DataSource.AUTO,
     ) -> SyncReport:
-        now_utc = datetime.now(timezone.utc)
-        eff_end = end_dt or now_utc
-        if start_dt is not None:
-            eff_start = start_dt
-        else:
-            default_days = 15 if period.is_intraday else 365
-            eff_start = eff_end - timedelta(days=default_days)
-
-        syncer = await _get_syncer()
-        try:
-            await syncer.sync_static_info([symbol])
-        except Exception:
-            pass
-        rep = await syncer.sync_symbol(
+        return await data_sync_svc.sync_symbol(
             symbol=symbol,
             period=period,
-            start_dt=eff_start,
-            end_dt=eff_end,
             session=session,
+            start_dt=start_dt,
+            end_dt=end_dt,
             force_refresh=force_refresh,
+            source=source,
+            allow_interactive_oauth=False,
+            sync_metadata=True,
         )
-        try:
-            await syncer.sync_corp_actions(symbol)
-        except Exception:
-            pass
-        return rep
 
     async def _load_or_auto_sync_bars(
         *,
@@ -987,9 +961,17 @@ def create_app(
             "used_online_fallback": used_online,
         }
 
+    @app.get("/api/sync/status")
+    async def sync_status() -> dict[str, Any]:
+        """Unified multi-source inbound sync & outbound cloud-backup status snapshot."""
+        return {
+            **data_sync_svc.get_status(),
+            "backup": backup_svc.get_status(include_remote=False),
+        }
+
     @app.post("/api/sync")
     async def sync_data(req: SyncRequest) -> dict[str, Any]:
-        """Cache-first incremental sync over Longbridge HTTP transport (never disrupts monitor WS)."""
+        """Unified cache-first incremental sync across Longbridge & Tushare (never disrupts monitor WS)."""
         target_list: list[tuple[str, TradeSessionFilter]] = []
         if req.symbols:
             for raw_sym in req.symbols:
@@ -1012,11 +994,12 @@ def create_app(
         start_dt, end_dt = _parse_date_bounds(req.start, req.end, req.days, latest_cached_iso=None)
         reports: list[dict[str, Any]] = []
         try:
-            syncer = await _get_syncer()
-            try:
-                await syncer.sync_static_info([s for s, _ in target_list])
-            except Exception:
-                pass
+            if req.source != DataSource.TUSHARE:
+                try:
+                    syncer = await _get_syncer()
+                    await syncer.sync_static_info([s for s, _ in target_list])
+                except Exception:
+                    pass
             for sym, sym_sess in target_list:
                 rep = await _sync_symbol_now(
                     symbol=sym,
@@ -1025,10 +1008,12 @@ def create_app(
                     start_dt=start_dt,
                     end_dt=end_dt,
                     force_refresh=req.force_refresh,
+                    source=req.source,
                 )
                 reports.append(
                     {
                         "symbol": rep.symbol,
+                        "source": rep.source,
                         "period": rep.period.value,
                         "session": rep.session.value,
                         "fetched_bars": rep.fetched_bars,
@@ -1048,6 +1033,7 @@ def create_app(
             raise HTTPException(status_code=503, detail=f"同步失败：{exc}") from exc
 
         return {
+            "source": req.source.value,
             "synced_count": len(reports),
             "total_fetched_bars": sum(r["fetched_bars"] for r in reports),
             "total_api_calls": sum(r["api_calls"] for r in reports),

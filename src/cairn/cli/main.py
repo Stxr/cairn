@@ -56,6 +56,7 @@ from cairn.live.daemon import (
 from cairn.service.ai_service import AiService
 from cairn.service.auth_service import AuthService
 from cairn.service.backup_service import BackupService
+from cairn.service.data_sync_service import DataSource, DataSyncService
 from cairn.service.runtime_manager import RuntimeManager
 from cairn.service.watchlist_service import WatchlistService
 from cairn.strategy import STRATEGY_REGISTRY, create_strategy
@@ -401,10 +402,48 @@ def sync_cmd(
     end: Optional[str] = typer.Option(None, help="结束日期 YYYY-MM-DD"),
     session: TradeSessionFilter = typer.Option(TradeSessionFilter.INTRADAY, help="交易时段: intraday | all"),
     force_refresh: bool = typer.Option(False, help="忽略缓存命中判断强制重拉"),
+    source: DataSource = typer.Option(
+        DataSource.AUTO,
+        "--source",
+        help="数据源: auto（默认智能路由）| longbridge | tushare",
+    ),
+    phases: str = typer.Option(
+        "1,2,3,4,5,6",
+        "--phases",
+        help="仅 `--source tushare` 且未指定 `--symbols` 时生效：多阶段归档 (1..6)",
+    ),
+    years: int = typer.Option(8, "--years", help="Tushare 归档日线回溯年数"),
+    min_years: int = typer.Option(8, "--min-years", help="Tushare Phase 6 1m 回溯年数"),
+    interval: float = typer.Option(1.65, "--interval", help="Tushare 请求最小间隔（秒）"),
+    backoff: float = typer.Option(65.0, "--backoff", help="Tushare 429 限频退避（秒）"),
     universe_file: Optional[Path] = typer.Option(None, help="观察池配置文件（默认 ~/.cairn/config/universe.yaml）"),
 ) -> None:
-    """缓存优先增量同步历史分钟/日线到本地 Parquet 数据库（使用 HTTP 拉取，不干扰实盘长连接）。"""
-    settings, state_db, store, _, _ = _load_runtime()
+    """统一数据入库入口：缓存优先增量同步历史行情（自动或显式路由 Longbridge / Tushare，不干扰实盘长连接）。"""
+    settings, state_db, store, auth_svc, _ = _load_runtime(universe_file=universe_file)
+    eff_uni_path = universe_file.expanduser().resolve() if universe_file is not None else settings.universe_file
+    sync_svc = DataSyncService(
+        auth_service=auth_svc,
+        state_db=state_db,
+        store=store,
+        universe_path=eff_uni_path,
+    )
+
+    # Full resumable multi-phase Tushare archive mode (`cairn sync --source tushare`)
+    if source == DataSource.TUSHARE and not symbols and start is None and end is None:
+        phase_set = {p.strip() for p in phases.split(",") if p.strip()}
+        try:
+            sync_svc.run_tushare_archive(
+                phases=phase_set,
+                years=years,
+                min_years=min_years,
+                interval=interval,
+                backoff=backoff,
+                universe_path=eff_uni_path,
+            )
+        except Exception as exc:
+            console.print(f"[bold red]✗ Tushare 归档同步失败：{exc}[/bold red]")
+            raise typer.Exit(code=1) from exc
+        return
 
     target_list: list[tuple[str, TradeSessionFilter]] = []
     if symbols:
@@ -412,7 +451,7 @@ def sync_cmd(
             if s.strip():
                 target_list.append((s.strip().upper(), session))
     else:
-        uni = load_universe(universe_file or settings.universe_file)
+        uni = load_universe(eff_uni_path)
         for sym, _, sym_sess, _ in uni.all_symbols():
             target_list.append((sym, sym_sess))
 
@@ -428,25 +467,20 @@ def sync_cmd(
     )
 
     async def _run() -> None:
-        cfg, http_cli = await build_sdk_config_and_http(settings, use_http_pull=True)
-        qctx = AsyncQuoteContext.create(cfg)
-        syncer = HistorySyncer(
-            quote_ctx=qctx,
-            store=store,
-            state_db=state_db,
-            quota_budget=settings.cairn_monthly_quota_budget,
-            http_client=http_cli,
+        # Pre-batch static info via Longbridge only when at least one symbol uses Longbridge
+        if source != DataSource.TUSHARE:
+            try:
+                lb_syncer = await sync_svc.get_longbridge_syncer(allow_interactive_oauth=True)
+                await lb_syncer.sync_static_info([s for s, _ in target_list])
+            except Exception as exc:
+                console.print(f"[yellow]静态信息同步警告: {exc}[/yellow]")
+
+        tbl = Table(
+            title=f"同步结果 ({period.value} · source={source.value} · "
+            f"{start_dt.strftime('%Y-%m-%d')} → {end_dt.strftime('%Y-%m-%d')})"
         )
-
-        # Sync static info (for HK lot_size, currency, names) in a single batch
-        sym_only = [s for s, _ in target_list]
-        try:
-            await syncer.sync_static_info(sym_only)
-        except Exception as exc:
-            console.print(f"[yellow]静态信息同步警告: {exc}[/yellow]")
-
-        tbl = Table(title=f"同步结果 ({period.value} · {start_dt.strftime('%Y-%m-%d')} → {end_dt.strftime('%Y-%m-%d')})")
         tbl.add_column("标的", style="bold cyan")
+        tbl.add_column("数据源")
         tbl.add_column("缓存命中")
         tbl.add_column("本次拉取", justify="right")
         tbl.add_column("本地总条数", justify="right")
@@ -458,17 +492,20 @@ def sync_cmd(
         for idx, (sym, sym_sess) in enumerate(target_list, 1):
             t0 = time.monotonic()
             try:
-                rep = await syncer.sync_symbol(
+                rep = await sync_svc.sync_symbol(
                     symbol=sym,
                     period=period,
+                    session=sym_sess,
                     start_dt=start_dt,
                     end_dt=end_dt,
-                    session=sym_sess,
                     force_refresh=force_refresh,
+                    source=source,
+                    allow_interactive_oauth=True,
+                    sync_metadata=True,
                 )
-                await syncer.sync_corp_actions(sym)
                 tbl.add_row(
                     rep.symbol,
+                    rep.source,
                     "[green]HIT[/green]" if rep.cache_hit_only else "[yellow]SYNC[/yellow]",
                     f"{rep.fetched_bars:,}",
                     f"{rep.total_cached_bars:,}",
@@ -481,7 +518,7 @@ def sync_cmd(
                     status_tag = "HIT" if rep.cache_hit_only else "SYNC"
                     console.print(
                         f"[dim][{idx}/{total_targets}][/dim] [cyan]{rep.symbol}[/cyan] "
-                        f"{status_tag} · +{rep.fetched_bars:,} (总 {rep.total_cached_bars:,}) · "
+                        f"[{rep.source}] {status_tag} · +{rep.fetched_bars:,} (总 {rep.total_cached_bars:,}) · "
                         f"API {rep.api_calls} · {elapsed:.1f}s · {rep.note}"
                     )
             except QuotaBudgetExceededError as exc:
@@ -489,7 +526,7 @@ def sync_cmd(
                 break
             except Exception as exc:
                 err_msg = str(exc).replace("\n", " ")[:120]
-                tbl.add_row(sym, "[red]ERR[/red]", "0", "-", "-", "-", err_msg)
+                tbl.add_row(sym, source.value, "[red]ERR[/red]", "0", "-", "-", "-", err_msg)
                 console.print(f"[bold red][{idx}/{total_targets}] {sym} 同步失败（已跳过继续）: {err_msg}[/bold red]")
 
         console.print(tbl)
