@@ -52,6 +52,20 @@ export function AuthConnectModal({
   const [enableOvernight, setEnableOvernight] = useState(true);
 
   const openedUrlRef = useRef<string | null>(null);
+  const dialogRef = useRef<HTMLDialogElement | null>(null);
+  const pressedOutsideRef = useRef(false);
+
+  useEffect(() => {
+    const dlg = dialogRef.current;
+    if (!dlg) return;
+    if (open) {
+      if (!dlg.open) {
+        dlg.showModal();
+      }
+    } else if (dlg.open) {
+      dlg.close();
+    }
+  }, [open]);
 
   useEffect(() => {
     if (!open) return;
@@ -86,8 +100,6 @@ export function AuthConnectModal({
     }, 1500);
     return () => window.clearInterval(timer);
   }, [open, waiting, onAuthenticated]);
-
-  if (!open) return null;
 
   const handleStartOAuth = async (forceReauth = false) => {
     setBusy(true);
@@ -147,9 +159,35 @@ export function AuthConnectModal({
 
   const authUrl = status?.oauth_flow.auth_url;
 
+  const isPointerOutside = (e: React.PointerEvent<HTMLDialogElement>) => {
+    const dlg = dialogRef.current;
+    if (!dlg) return false;
+    const r = dlg.getBoundingClientRect();
+    return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+  };
+
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 backdrop-blur-sm p-4">
-      <div className="w-full max-w-lg rounded-2xl border border-slate-700/80 bg-[#0d1424] shadow-2xl shadow-black/60 overflow-hidden">
+    <dialog
+      ref={dialogRef}
+      aria-labelledby="auth-connect-modal-title"
+      {...({ closedby: "any" } as Record<string, string>)}
+      onClose={() => {
+        if (open) onClose();
+      }}
+      onPointerDown={(e) => {
+        if (!("closedBy" in HTMLDialogElement.prototype)) {
+          pressedOutsideRef.current = isPointerOutside(e);
+        }
+      }}
+      onPointerUp={(e) => {
+        if (!("closedBy" in HTMLDialogElement.prototype) && pressedOutsideRef.current && isPointerOutside(e)) {
+          dialogRef.current?.close();
+        }
+        pressedOutsideRef.current = false;
+      }}
+      className="cairn-modal"
+    >
+      <div className="w-[min(32rem,calc(100vw-2rem))] rounded-2xl border border-slate-700/80 bg-[#0d1424] shadow-2xl shadow-black/60 overflow-hidden">
         {/* Modal Header */}
         <div className="flex items-center justify-between px-5 py-4 border-b border-slate-800/80 bg-slate-900/60">
           <div className="flex items-center gap-2.5">
@@ -157,12 +195,15 @@ export function AuthConnectModal({
               <Link2 className="w-4 h-4" />
             </span>
             <div>
-              <h2 className="text-sm font-semibold text-slate-100">连接 Longbridge OpenAPI</h2>
+              <h1 id="auth-connect-modal-title" className="text-sm font-semibold text-slate-100">
+                连接 Longbridge OpenAPI
+              </h1>
               <p className="text-[11px] text-slate-400">无需终端命令，直接在浏览器内完成注册与授权</p>
             </div>
           </div>
           <button
             type="button"
+            aria-label="关闭连接弹窗"
             onClick={onClose}
             className="p-1.5 rounded-lg text-slate-400 hover:text-slate-100 hover:bg-slate-800 transition cursor-pointer"
           >
@@ -382,6 +423,6 @@ export function AuthConnectModal({
           )}
         </div>
       </div>
-    </div>
+    </dialog>
   );
 }

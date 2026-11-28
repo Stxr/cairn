@@ -2,7 +2,16 @@ export type Market = "HK" | "US" | "CN" | "UNKNOWN";
 export type Period = "1m" | "5m" | "15m" | "30m" | "1h" | "day" | "week" | "month";
 export type AdjustMode = "forward" | "none";
 export type TradeSessionFilter = "intraday" | "all";
-export type TabId = "backtest" | "grid" | "intel" | "cache" | "monitor" | "system";
+export type TabId =
+  | "global"
+  | "research"
+  | "intel"
+  | "backtest"
+  | "compare"
+  | "grid"
+  | "monitor"
+  | "cache"
+  | "system";
 
 export interface OAuthFlowStatus {
   status: "idle" | "registering" | "waiting_authorization" | "authenticated" | "failed";
@@ -167,6 +176,10 @@ export interface SymbolSearchItem {
 export interface SymbolSearchResponse {
   query: string;
   items: SymbolSearchItem[];
+  offset?: number;
+  limit?: number;
+  has_more?: boolean;
+  next_offset?: number;
   catalog_total: number;
   used_online_fallback?: boolean;
 }
@@ -254,6 +267,8 @@ export interface BarsResponse {
   count: number;
   truncated: boolean;
   bars: BarPoint[];
+  indicators?: Record<string, IndicatorSeriesData>;
+  sync_info?: SyncInfo;
 }
 
 export interface StrategyParamSpec {
@@ -464,7 +479,10 @@ export interface RoundTripRecord {
 }
 
 export interface IndicatorSeriesData {
-  pane: "main" | "sub";
+  pane: "main" | "sub" | "volume";
+  group?: string;
+  series_type?: "line" | "histogram";
+  color?: string;
   points: { time: number; value: number }[];
 }
 
@@ -642,4 +660,81 @@ export interface WorkbenchPreset {
   strategyType?: string;
   params?: Record<string, number>;
   focusTime?: number;
+}
+
+
+export interface GlobalMarketGroup {
+  id: string;
+  title: string;
+  subtitle: string;
+}
+
+export interface GlobalMarketItem {
+  id: string;
+  name: string;
+  code: string;
+  group: string;
+  unit: string;
+  decimals: number;
+  research_symbol: string | null;
+  price: number | null;
+  change: number | null;
+  change_pct: number | null;
+  high: number | null;
+  low: number | null;
+  open: number | null;
+  prev_close: number | null;
+  actual_date: string | null;
+  sparkline: number[];
+}
+
+export interface SentimentGaugeItem {
+  id: string;
+  badge: string;
+  title: string;
+  score: number;
+  max_score: number;
+  status: string;
+  detail: string;
+}
+
+export interface MacroRatioItem {
+  id: string;
+  badge: string;
+  title: string;
+  value: string;
+  status: string;
+  detail: string;
+}
+
+export interface GlobalMarketSnapshotResponse {
+  as_of: string | null;
+  is_historical: boolean;
+  fetched_at: string;
+  groups: GlobalMarketGroup[];
+  items: GlobalMarketItem[];
+  available_dates: string[];
+  market_temperatures: Record<string, MarketTemperatureItem>;
+  sentiment_gauges?: SentimentGaugeItem[];
+  macro_ratios?: MacroRatioItem[];
+}
+
+export type GlobalKlinePeriod = "day" | "1h" | "5m" | "1m";
+
+export interface GlobalMarketKlineResponse {
+  asset: {
+    id: string;
+    name: string;
+    code: string;
+    group: string;
+    unit: string;
+    decimals: number;
+    research_symbol: string | null;
+  };
+  period: GlobalKlinePeriod;
+  timezone: string;
+  as_of: string | null;
+  count: number;
+  bars: BarPoint[];
+  indicators: Record<string, IndicatorSeriesData>;
 }

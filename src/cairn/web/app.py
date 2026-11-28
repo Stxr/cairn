@@ -36,10 +36,12 @@ from cairn.data.storage import MARKET_TIMEZONES, MarketDataStore
 from cairn.data.syncer import HistorySyncer, SyncReport
 from cairn.service.ai_service import AiService
 from cairn.service.auth_service import AuthService
+from cairn.service.global_market_service import GlobalMarketService
 from cairn.service.news_service import NewsService
 from cairn.service.runtime_manager import RuntimeManager
 from cairn.service.watchlist_service import WatchlistService
 from cairn.strategy import STRATEGY_REGISTRY, create_strategy, list_strategy_metadata
+from cairn.strategy.indicators import compute_common_indicators
 from cairn.web.schemas import (
     AiAnalyzeRequest,
     AiConfigUpdateRequest,
@@ -287,6 +289,7 @@ def create_app(
     runtime_manager: RuntimeManager | None = None,
     news_service: NewsService | None = None,
     ai_service: AiService | None = None,
+    global_market_service: GlobalMarketService | None = None,
     syncer_factory: Callable[[], Awaitable[HistorySyncer]] | None = None,
     auto_start_monitor: bool = False,
     auto_monitor_mode: ExecutionMode = ExecutionMode.SIGNAL_ONLY,
@@ -332,6 +335,7 @@ def create_app(
     news_svc = news_service or NewsService(auth_service=auth_svc)
     news_svc_holder["instance"] = news_svc
     ai_svc = ai_service or AiService.from_auth_service(auth_svc)
+    global_mkt_svc = global_market_service or GlobalMarketService()
     watchlist_svc = WatchlistService(universe_path=eff_universe_path, state_db=db)
 
     runtime_mgr = runtime_manager or RuntimeManager(
@@ -834,7 +838,8 @@ def create_app(
     async def search_symbols(
         q: str = Query(default="", description="代码、中文简称、英文名或拼音首字母"),
         market: str | None = Query(default=None, description="可选市场过滤: CN | HK | US"),
-        limit: int = Query(default=15, ge=1, le=50),
+        limit: int = Query(default=40, ge=1, le=100),
+        offset: int = Query(default=0, ge=0),
         allow_online: bool = Query(default=True, description="本地目录未命中时自动走免费在线补全并写回缓存"),
     ) -> dict[str, Any]:
         query = q.strip()
@@ -859,41 +864,51 @@ def create_app(
                     "name": entry.name,
                 }
 
-        results: list[dict[str, Any]] = []
-        seen: set[str] = set()
-
-        def _append_item(raw: dict[str, Any]) -> None:
+        def _format_item(raw: dict[str, Any]) -> dict[str, Any]:
             sym = str(raw["symbol"]).upper()
-            if sym in seen:
-                return
-            if mkt_filter and str(raw.get("market", "")).upper() != mkt_filter:
-                return
-            seen.add(sym)
             cov = cached_map.get(sym)
             uni_row = uni_map.get(sym)
             name_zh = str(raw.get("name_zh") or "")
             name_en = str(raw.get("name_en") or "")
-            display_name = str(raw.get("name") or name_zh or (uni_row["name"] if uni_row else "") or name_en).strip()
-            results.append(
-                {
-                    "symbol": sym,
-                    "code": str(raw.get("code") or sym.split(".", 1)[0]),
-                    "market": str(raw.get("market") or "UNKNOWN"),
-                    "name": display_name,
-                    "name_zh": name_zh,
-                    "name_en": name_en,
-                    "asset_type": str(raw.get("asset_type") or "STOCK"),
-                    "cached": cov is not None,
-                    "in_universe": uni_row is not None,
-                    "cached_period": cov["period"] if cov else None,
-                    "cached_bars": int(cov["bar_count"]) if cov else 0,
-                }
-            )
+            display_name = str(
+                raw.get("name") or name_zh or (uni_row["name"] if uni_row else "") or name_en
+            ).strip()
+            return {
+                "symbol": sym,
+                "code": str(raw.get("code") or sym.split(".", 1)[0]),
+                "market": str(raw.get("market") or "UNKNOWN"),
+                "name": display_name,
+                "name_zh": name_zh,
+                "name_en": name_en,
+                "asset_type": str(raw.get("asset_type") or "STOCK"),
+                "cached": cov is not None,
+                "in_universe": uni_row is not None,
+                "cached_period": cov["period"] if cov else None,
+                "cached_bars": int(cov["bar_count"]) if cov else 0,
+            }
 
-        # 1) Prioritize matching cached & watchlist symbols first
-        priority_pool: list[dict[str, Any]] = []
+        # 1) Build filtered priority pool (cached first, then watchlist)
+        matched_priority: list[dict[str, Any]] = []
+        priority_syms: set[str] = set()
+
+        def _consider_priority(raw: dict[str, Any]) -> None:
+            sym = str(raw["symbol"]).upper()
+            if sym in priority_syms:
+                return
+            if mkt_filter and str(raw.get("market", "")).upper() != mkt_filter:
+                return
+            if query:
+                if not (
+                    q_upper in sym
+                    or q_upper in str(raw.get("code", "")).upper()
+                    or query.lower() in str(raw.get("name", "")).lower()
+                ):
+                    return
+            priority_syms.add(sym)
+            matched_priority.append(_format_item(raw))
+
         for sym, cov in cached_map.items():
-            priority_pool.append(
+            _consider_priority(
                 {
                     "symbol": sym,
                     "code": sym.split(".", 1)[0],
@@ -906,7 +921,7 @@ def create_app(
             )
         for sym, u in uni_map.items():
             if sym not in cached_map:
-                priority_pool.append(
+                _consider_priority(
                     {
                         "symbol": sym,
                         "code": sym.split(".", 1)[0],
@@ -918,45 +933,78 @@ def create_app(
                     }
                 )
 
-        if not query:
-            for item in priority_pool[:limit]:
-                _append_item(item)
-        else:
-            for item in priority_pool:
-                if (
-                    q_upper in item["symbol"]
-                    or q_upper in item["code"]
-                    or query.lower() in item["name"].lower()
-                ):
-                    _append_item(item)
-                    if len(results) >= limit:
-                        break
+        # Slice priority pool for current page
+        priority_count = len(matched_priority)
+        page_items: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        if offset < priority_count:
+            for item in matched_priority[offset : offset + limit]:
+                page_items.append(item)
+                seen.add(item["symbol"])
 
-        # 2) Local SQLite full symbol_catalog search
+        # 2) Continue seamlessly into local SQLite symbol_catalog (both search & full browse!)
         cat_stats = db.get_catalog_stats()
         catalog_total = int(cat_stats["total"])
-        if query and len(results) < limit:
-            for row in db.search_symbol_catalog(query, market=mkt_filter, limit=limit * 2):
-                _append_item(row)
-                if len(results) >= limit:
-                    break
+        rem = limit - len(page_items)
+        cat_offset = max(0, offset - priority_count)
+        has_more = False
 
-        # 3) Best-effort free online suggest fallback when local hits are sparse (and cache back to SQLite)
+        if rem > 0 and catalog_total > 0:
+            # Fetch `rem + 1` to determine `has_more` exactly without an extra COUNT(*) query
+            cat_rows = db.search_symbol_catalog(
+                query,
+                market=mkt_filter,
+                limit=rem + 1,
+                offset=cat_offset,
+                exclude_symbols=priority_syms,
+            )
+            if len(cat_rows) > rem:
+                has_more = True
+                cat_rows = cat_rows[:rem]
+            for row in cat_rows:
+                formatted = _format_item(row)
+                if formatted["symbol"] not in seen:
+                    seen.add(formatted["symbol"])
+                    page_items.append(formatted)
+        elif rem == 0:
+            # Priority slice filled this page completely; check if more priority or catalog rows follow
+            if offset + limit < priority_count:
+                has_more = True
+            elif catalog_total > 0:
+                probe = db.search_symbol_catalog(
+                    query,
+                    market=mkt_filter,
+                    limit=1,
+                    offset=0,
+                    exclude_symbols=priority_syms,
+                )
+                has_more = len(probe) > 0
+
+        # 3) Best-effort free online suggest fallback (first page only, when local hits are sparse)
         used_online = False
-        if query and allow_online and (len(results) < min(5, limit) or catalog_total == 0):
+        if offset == 0 and query and allow_online and (len(page_items) < min(5, limit) or catalog_total == 0):
             online_hits = await suggest_symbols_online(query, market=mkt_filter, limit=limit)
             if online_hits:
                 used_online = True
                 db.upsert_catalog_entries(online_hits)
                 for row in online_hits:
-                    _append_item(row)
-                    if len(results) >= limit:
-                        break
+                    if mkt_filter and str(row.get("market", "")).upper() != mkt_filter:
+                        continue
+                    formatted = _format_item(row)
+                    if formatted["symbol"] not in seen:
+                        seen.add(formatted["symbol"])
+                        page_items.append(formatted)
+                        if len(page_items) >= limit:
+                            break
                 catalog_total = int(db.get_catalog_stats()["total"])
 
         return {
             "query": query,
-            "items": results[:limit],
+            "items": page_items[:limit],
+            "offset": offset,
+            "limit": limit,
+            "has_more": has_more,
+            "next_offset": offset + len(page_items[:limit]),
             "catalog_total": catalog_total,
             "used_online_fallback": used_online,
         }
@@ -1062,31 +1110,54 @@ def create_app(
         end: str | None = Query(default=None),
         days: int | None = Query(default=None, ge=1, le=3650),
         limit: int = Query(default=10000, ge=10, le=50000),
+        indicators: str | None = Query(default=None),
+        auto_sync: bool = Query(default=False),
     ) -> dict[str, Any]:
-        sym = symbol.upper()
+        sym = symbol.upper().strip()
         try:
             market = Market.from_symbol(sym)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-        cov = db.get_sync_coverage(sym, period.value, session.value)
-        start_dt, end_dt = _parse_date_bounds(
-            start, end, days, latest_cached_iso=cov["latest_ts"] if cov else None
-        )
-        bars = await asyncio.to_thread(
-            data_store.load_bars,
-            sym,
-            period,
-            start_dt,
-            end_dt,
-            session,
-            adjust,
-        )
+        sync_info: dict[str, Any] | None = None
+        if auto_sync:
+            bars, sync_info = await _load_or_auto_sync_bars(
+                symbol=sym,
+                period=period,
+                session=session,
+                adjust=adjust,
+                start=start,
+                end=end,
+                days=days,
+                auto_sync=True,
+            )
+        else:
+            cov = db.get_sync_coverage(sym, period.value, session.value)
+            start_dt, end_dt = _parse_date_bounds(
+                start, end, days, latest_cached_iso=cov["latest_ts"] if cov else None
+            )
+            bars = await asyncio.to_thread(
+                data_store.load_bars,
+                sym,
+                period,
+                start_dt,
+                end_dt,
+                session,
+                adjust,
+            )
+
         truncated = False
         if len(bars) > limit:
             bars = bars[-limit:]
             truncated = True
-        return {
+
+        requested_indicators = [x.strip() for x in (indicators or "").split(",") if x.strip()]
+        computed_indicators = (
+            await asyncio.to_thread(compute_common_indicators, bars, requested_indicators)
+            if requested_indicators and bars
+            else {}
+        )
+        payload: dict[str, Any] = {
             "symbol": sym,
             "market": market.value,
             "timezone": str(MARKET_TIMEZONES[market]),
@@ -1096,7 +1167,11 @@ def create_app(
             "count": len(bars),
             "truncated": truncated,
             "bars": [_serialize_bar(b) for b in bars],
+            "indicators": computed_indicators,
         }
+        if sync_info is not None:
+            payload["sync_info"] = sync_info
+        return payload
 
     @app.get("/api/strategies")
     async def get_strategies() -> dict[str, Any]:
@@ -1117,6 +1192,52 @@ def create_app(
                 for s in strat_cfg.strategies
             ],
         }
+
+    # --- Global Markets Dashboard (Zero Longbridge Quota, Live + Timeline + Multi-Period K-line) ---
+
+    @app.get("/api/markets/global")
+    async def get_global_markets(
+        as_of: str | None = Query(default=None, description="可选历史日期 YYYY-MM-DD，用于时间轴回溯"),
+        force_refresh: bool = Query(default=False),
+    ) -> dict[str, Any]:
+        temps: dict[str, Any] = {}
+        if not as_of and auth_svc.get_status().get("ready"):
+            try:
+                temps = await news_svc.get_market_temperatures(force_refresh=force_refresh)
+            except Exception:
+                temps = {}
+        try:
+            return await global_mkt_svc.get_snapshot(
+                as_of=as_of,
+                force_refresh=force_refresh,
+                market_temperatures=temps,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail=f"拉取全球市场行情失败：{exc}") from exc
+
+    @app.get("/api/markets/global/kline")
+    async def get_global_market_kline(
+        asset_id: str = Query(..., min_length=1),
+        period: str = Query(default="day", description="day | 1h | 5m | 1m"),
+        as_of: str | None = Query(default=None),
+        intraday_only: bool = Query(default=False),
+        indicators: str | None = Query(default=None),
+        force_refresh: bool = Query(default=False),
+    ) -> dict[str, Any]:
+        req_inds = [x.strip() for x in (indicators or "").split(",") if x.strip()]
+        try:
+            return await global_mkt_svc.get_asset_kline(
+                asset_id,
+                period=period,
+                as_of=as_of,
+                intraday_only=intraday_only,
+                indicators=req_inds,
+                force_refresh=force_refresh,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail=f"拉取全球标的 K 线失败：{exc}") from exc
 
     # --- Longbridge News / Market Temperature & Pluggable AI Routes ---
 

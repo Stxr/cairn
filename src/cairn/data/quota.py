@@ -468,80 +468,124 @@ class StateDatabase:
         *,
         market: str | None = None,
         limit: int = 20,
+        offset: int = 0,
+        exclude_symbols: set[str] | tuple[str, ...] | None = None,
     ) -> list[dict[str, Any]]:
-        """Search cached CN/HK/US symbols by code, symbol, Chinese/English name, or pinyin."""
+        """Search or browse cached CN/HK/US symbols with deterministic offset pagination."""
         q = query.strip()
-        if not q:
-            return []
-        q_upper = q.upper()
-        q_like = f"%{q}%"
-        q_upper_like = f"%{q_upper}%"
-        q_prefix = f"{q}%"
-        q_upper_prefix = f"{q_upper}%"
-        # For HK numeric queries like "00700" also match stripped code "700"
-        q_stripped = q_upper.lstrip("0") or q_upper
+        eff_limit = max(1, min(limit, 200))
+        eff_offset = max(0, int(offset))
 
-        where_parts = [
-            "(symbol LIKE ? OR code LIKE ? OR code = ? OR name_zh LIKE ? OR UPPER(name_en) LIKE ? OR pinyin LIKE ?)"
-        ]
-        params: list[Any] = [q_upper_like, q_upper_like, q_stripped, q_like, q_upper_like, q_upper_like]
+        where_parts: list[str] = []
+        params: list[Any] = []
+
+        if q:
+            q_upper = q.upper()
+            q_like = f"%{q}%"
+            q_upper_like = f"%{q_upper}%"
+            q_prefix = f"{q}%"
+            q_upper_prefix = f"{q_upper}%"
+            # For HK numeric queries like "00700" also match stripped code "700"
+            q_stripped = q_upper.lstrip("0") or q_upper
+            where_parts.append(
+                "(symbol LIKE ? OR code LIKE ? OR code = ? OR name_zh LIKE ? OR UPPER(name_en) LIKE ? OR pinyin LIKE ?)"
+            )
+            params.extend([q_upper_like, q_upper_like, q_stripped, q_like, q_upper_like, q_upper_like])
+
         if market and market.upper() in ("CN", "HK", "US"):
             where_parts.append("market = ?")
             params.append(market.upper())
 
-        sql = f"""
-            SELECT symbol, code, market, name_zh, name_en, pinyin, asset_type, source
-            FROM symbol_catalog
-            WHERE {' AND '.join(where_parts)}
-            ORDER BY
-                CASE
-                    WHEN symbol = ? OR code = ? OR code = ? OR name_zh = ? THEN 0
-                    WHEN pinyin = ? THEN 1
-                    WHEN code LIKE ? OR symbol LIKE ? OR name_zh LIKE ? OR pinyin LIKE ? THEN 2
-                    WHEN UPPER(name_en) LIKE ? THEN 3
-                    ELSE 4
-                END ASC,
-                CASE asset_type
-                    WHEN 'STOCK' THEN 0
-                    WHEN 'ETF' THEN 1
-                    WHEN 'INDEX' THEN 2
-                    ELSE 3
-                END ASC,
-                LENGTH(symbol) ASC,
-                symbol ASC
-            LIMIT ?
-        """
-        params.extend(
-            [
-                q_upper,
-                q_upper,
-                q_stripped,
-                q,
-                q_upper,
-                q_upper_prefix,
-                q_upper_prefix,
-                q_prefix,
-                q_upper_prefix,
-                q_upper_prefix,
-                max(1, min(limit, 100)),
-            ]
-        )
+        excl_list = sorted({s.upper() for s in (exclude_symbols or ()) if s})
+        # SQLite handles thousands of bound params easily; guard only extreme sizes
+        if excl_list and len(excl_list) <= 900:
+            placeholders = ",".join("?" for _ in excl_list)
+            where_parts.append(f"symbol NOT IN ({placeholders})")
+            params.extend(excl_list)
+            post_exclude: set[str] = set()
+        else:
+            post_exclude = set(excl_list)
+
+        where_sql = f"WHERE {' AND '.join(where_parts)}" if where_parts else ""
+
+        if q:
+            sql = f"""
+                SELECT symbol, code, market, name_zh, name_en, pinyin, asset_type, source
+                FROM symbol_catalog
+                {where_sql}
+                ORDER BY
+                    CASE
+                        WHEN symbol = ? OR code = ? OR code = ? OR name_zh = ? THEN 0
+                        WHEN pinyin = ? THEN 1
+                        WHEN code LIKE ? OR symbol LIKE ? OR name_zh LIKE ? OR pinyin LIKE ? THEN 2
+                        WHEN UPPER(name_en) LIKE ? THEN 3
+                        ELSE 4
+                    END ASC,
+                    CASE asset_type
+                        WHEN 'STOCK' THEN 0
+                        WHEN 'ETF' THEN 1
+                        WHEN 'INDEX' THEN 2
+                        ELSE 3
+                    END ASC,
+                    LENGTH(symbol) ASC,
+                    symbol ASC
+                LIMIT ? OFFSET ?
+            """
+            params.extend(
+                [
+                    q_upper,
+                    q_upper,
+                    q_stripped,
+                    q,
+                    q_upper,
+                    q_upper_prefix,
+                    q_upper_prefix,
+                    q_prefix,
+                    q_upper_prefix,
+                    q_upper_prefix,
+                    eff_limit,
+                    eff_offset,
+                ]
+            )
+        else:
+            sql = f"""
+                SELECT symbol, code, market, name_zh, name_en, pinyin, asset_type, source
+                FROM symbol_catalog
+                {where_sql}
+                ORDER BY
+                    CASE asset_type
+                        WHEN 'INDEX' THEN 0
+                        WHEN 'STOCK' THEN 1
+                        WHEN 'ETF' THEN 2
+                        ELSE 3
+                    END ASC,
+                    symbol ASC
+                LIMIT ? OFFSET ?
+            """
+            params.extend([eff_limit, eff_offset])
+
         with self._connect() as conn:
             rows = conn.execute(sql, params).fetchall()
-        return [
-            {
-                "symbol": str(r["symbol"]),
-                "code": str(r["code"]),
-                "market": str(r["market"]),
-                "name": (str(r["name_zh"]) or str(r["name_en"])).strip(),
-                "name_zh": str(r["name_zh"]),
-                "name_en": str(r["name_en"]),
-                "pinyin": str(r["pinyin"]),
-                "asset_type": str(r["asset_type"]),
-                "source": str(r["source"]),
-            }
-            for r in rows
-        ]
+
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            sym = str(r["symbol"])
+            if post_exclude and sym.upper() in post_exclude:
+                continue
+            out.append(
+                {
+                    "symbol": sym,
+                    "code": str(r["code"]),
+                    "market": str(r["market"]),
+                    "name": (str(r["name_zh"]) or str(r["name_en"])).strip(),
+                    "name_zh": str(r["name_zh"]),
+                    "name_en": str(r["name_en"]),
+                    "pinyin": str(r["pinyin"]),
+                    "asset_type": str(r["asset_type"]),
+                    "source": str(r["source"]),
+                }
+            )
+        return out
 
     # --- Corporate Actions ---
 

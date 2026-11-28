@@ -10,6 +10,9 @@ import type {
   CacheResponse,
   CatalogSyncResponse,
   DoctorReport,
+  GlobalKlinePeriod,
+  GlobalMarketKlineResponse,
+  GlobalMarketSnapshotResponse,
   GridSearchResponse,
   MonitorSnapshot,
   NotifyTestResponse,
@@ -98,10 +101,17 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ markets: markets ?? ["CN", "HK", "US"] }),
     }),
-  searchSymbols: (params: { q: string; market?: string; limit?: number; allowOnline?: boolean }) => {
+  searchSymbols: (params: {
+    q: string;
+    market?: string;
+    limit?: number;
+    offset?: number;
+    allowOnline?: boolean;
+  }) => {
     const q = new URLSearchParams({
       q: params.q,
-      limit: String(params.limit ?? 15),
+      limit: String(params.limit ?? 50),
+      offset: String(params.offset ?? 0),
       allow_online: String(params.allowOnline ?? true),
     });
     if (params.market) q.set("market", params.market);
@@ -185,6 +195,8 @@ export const api = {
     end?: string;
     days?: number;
     limit?: number;
+    indicators?: string[];
+    autoSync?: boolean;
   }) => {
     const q = new URLSearchParams({
       symbol: params.symbol,
@@ -196,6 +208,10 @@ export const api = {
     if (params.start) q.set("start", params.start);
     if (params.end) q.set("end", params.end);
     if (params.days) q.set("days", String(params.days));
+    if (params.indicators && params.indicators.length > 0) {
+      q.set("indicators", params.indicators.join(","));
+    }
+    if (params.autoSync) q.set("auto_sync", "true");
     return requestJson<BarsResponse>(`/api/bars?${q.toString()}`);
   },
   runBacktest: (body: {
@@ -331,6 +347,35 @@ export const api = {
       method: "POST",
       body: JSON.stringify(body),
     }),
+  getGlobalMarkets: (params?: { asOf?: string | null; forceRefresh?: boolean }) => {
+    const q = new URLSearchParams();
+    if (params?.asOf) q.set("as_of", params.asOf);
+    if (params?.forceRefresh) q.set("force_refresh", "true");
+    const qs = q.toString();
+    return requestJson<GlobalMarketSnapshotResponse>(
+      qs ? `/api/markets/global?${qs}` : "/api/markets/global"
+    );
+  },
+  getGlobalMarketKline: (params: {
+    assetId: string;
+    period: GlobalKlinePeriod;
+    asOf?: string | null;
+    intradayOnly?: boolean;
+    indicators?: string[];
+    forceRefresh?: boolean;
+  }) => {
+    const q = new URLSearchParams({
+      asset_id: params.assetId,
+      period: params.period,
+    });
+    if (params.asOf) q.set("as_of", params.asOf);
+    if (params.intradayOnly) q.set("intraday_only", "true");
+    if (params.indicators && params.indicators.length > 0) {
+      q.set("indicators", params.indicators.join(","));
+    }
+    if (params.forceRefresh) q.set("force_refresh", "true");
+    return requestJson<GlobalMarketKlineResponse>(`/api/markets/global/kline?${q.toString()}`);
+  },
 };
 
 export function formatIsoShort(iso: string | null | undefined, tz?: string): string {

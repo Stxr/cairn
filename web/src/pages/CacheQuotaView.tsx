@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { AlertTriangle, ArrowUpRight, CloudDownload, Database, Gauge, HardDrive, Info, Layers, Loader2, RefreshCw, Search } from "lucide-react";
 import { KlineChart } from "../components/charts/KlineChart";
+import { DateRangePicker } from "../components/ui/DatePicker";
 import { KpiCard } from "../components/ui/KpiCard";
 import { Select, type SelectOption } from "../components/ui/Select";
 import { SymbolMultiInput } from "../components/ui/SymbolInput";
@@ -47,6 +48,7 @@ interface CacheQuotaViewProps {
   quotaData: QuotaResponse | null;
   symbolNames?: Record<string, string>;
   onJumpBacktest: (preset: WorkbenchPreset) => void;
+  onJumpResearch?: (preset: { symbol: string; period?: Period }) => void;
   onResolveSymbolName?: (symbol: string, name: string) => void;
   onDataChanged?: () => void;
 }
@@ -56,6 +58,7 @@ export function CacheQuotaView({
   quotaData,
   symbolNames,
   onJumpBacktest,
+  onJumpResearch,
   onResolveSymbolName,
   onDataChanged,
 }: CacheQuotaViewProps) {
@@ -298,23 +301,18 @@ export function CacheQuotaView({
 
         {syncRange === "custom" && (
           <div className="flex flex-wrap items-center gap-3 rounded-lg border border-slate-800 bg-slate-900/50 px-3 py-2 text-xs">
-            <span className="text-[11px] text-slate-400">自定义回补区间</span>
-            <div className="flex items-center gap-2">
-              <input
-                type="date"
-                value={syncStartDate}
-                onChange={(e) => setSyncStartDate(e.target.value)}
-                className="rounded-md border border-slate-700/80 bg-slate-950/80 px-2.5 py-1 text-xs text-slate-100 font-mono-num focus:border-cyan-500 focus:outline-none"
-              />
-              <span className="text-slate-500">→</span>
-              <input
-                type="date"
-                value={syncEndDate}
-                onChange={(e) => setSyncEndDate(e.target.value)}
-                className="rounded-md border border-slate-700/80 bg-slate-950/80 px-2.5 py-1 text-xs text-slate-100 font-mono-num focus:border-cyan-500 focus:outline-none"
-              />
-              <span className="text-[11px] text-slate-500">（结束日期留空默认至最新）</span>
-            </div>
+            <span className="text-[11px] font-medium text-slate-400">自定义回补区间</span>
+            <DateRangePicker
+              className="w-64"
+              allowOpenEnd
+              startDate={syncStartDate}
+              endDate={syncEndDate}
+              onChange={(s, e) => {
+                setSyncStartDate(s);
+                setSyncEndDate(e);
+              }}
+            />
+            <span className="text-[11px] text-slate-500">（结束日期留空默认至最新）</span>
           </div>
         )}
 
@@ -395,6 +393,18 @@ export function CacheQuotaView({
                   原始不复权
                 </button>
               </div>
+              {onJumpResearch && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    onJumpResearch({ symbol: selected.symbol, period: selected.period })
+                  }
+                  className="inline-flex items-center gap-1 rounded-lg bg-slate-800/80 border border-slate-700/80 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-700/80 transition cursor-pointer"
+                >
+                  去历史研究叠加指标
+                  <ArrowUpRight className="w-3.5 h-3.5" />
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() =>
@@ -490,7 +500,19 @@ export function CacheQuotaView({
                           {formatIsoShort(item.earliest_ts)} → {formatIsoShort(item.latest_ts)}
                         </td>
                         <td className="px-4 py-2.5 text-slate-400">{item.history_floor_date ?? "—"}</td>
-                        <td className="px-4 py-2.5 text-right font-sans">
+                        <td className="px-4 py-2.5 text-right font-sans space-x-2.5 whitespace-nowrap">
+                          {onJumpResearch && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onJumpResearch({ symbol: item.symbol, period: item.period });
+                              }}
+                              className="text-slate-300 hover:text-cyan-200 font-medium cursor-pointer"
+                            >
+                              研究
+                            </button>
+                          )}
                           <button
                             type="button"
                             onClick={(e) => {

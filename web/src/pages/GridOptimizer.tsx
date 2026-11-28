@@ -1,9 +1,12 @@
 import { useEffect, useMemo, useState } from "react";
 import { AlertTriangle, ArrowUpRight, CloudDownload, Flame, Grid3X3, Loader2, Sparkles } from "lucide-react";
 import { GridHeatmapChart } from "../components/charts/GridHeatmapChart";
+import { DateRangePicker } from "../components/ui/DatePicker";
+import { HelpPopover } from "../components/ui/HelpPopover";
 import { Select, type SelectOption } from "../components/ui/Select";
 import { SymbolInput } from "../components/ui/SymbolInput";
 import { api, formatSignedPct } from "../lib/api";
+import { getStrategyHelp } from "../lib/glossary";
 import type {
   AdjustMode,
   CacheItem,
@@ -51,6 +54,7 @@ const GRID_DAYS_OPTIONS: SelectOption<string>[] = [
   { value: "365", label: "近 1 年", hint: "365 天" },
   { value: "1095", label: "近 3 年", hint: "1095 天" },
   { value: "2920", label: "近 8 年", hint: "2920 天" },
+  { value: "custom", label: "自定义起止日期" },
 ];
 
 const GRID_ADJUST_OPTIONS: SelectOption<AdjustMode>[] = [
@@ -126,10 +130,12 @@ export function GridOptimizer({
   const [symbol, setSymbol] = useState<string>(() => cacheItems[0]?.symbol ?? universeSymbols[0]?.symbol ?? "700.HK");
   const getSymbolName = (sym: string): string => symbolNames?.[sym.trim().toUpperCase()] ?? "";
   const currentSymbolName = getSymbolName(symbol);
-  const [period, setPeriod] = useState<Period>(() => cacheItems[0]?.period ?? "1m");
+  const [period, setPeriod] = useState<Period>("1h");
   const [adjust, setAdjust] = useState<AdjustMode>("forward");
   const [session] = useState<TradeSessionFilter>("intraday");
-  const [daysPreset, setDaysPreset] = useState<string>("all");
+  const [daysPreset, setDaysPreset] = useState<string>("365");
+  const [startDate, setStartDate] = useState<string>("");
+  const [endDate, setEndDate] = useState<string>("");
   const gridStrategies = useMemo(
     () => strategies.filter((s) => s.supports_grid !== false),
     [strategies]
@@ -159,11 +165,15 @@ export function GridOptimizer({
 
   const handleRunGrid = async () => {
     if (!symbol || !xParam || xVals.length === 0) return;
+    if (daysPreset === "custom" && !startDate) {
+      setError("自定义区间请先选择起始日期");
+      return;
+    }
     setLoading(true);
     setError(null);
     setSyncNotice(null);
     try {
-      const daysVal = daysPreset === "all" ? null : Number(daysPreset);
+      const daysVal = daysPreset === "all" || daysPreset === "custom" ? null : Number(daysPreset);
       const res = await api.runGridSearch({
         symbol,
         period,
@@ -174,6 +184,8 @@ export function GridOptimizer({
         y_param: yParam || null,
         y_values: yParam ? yVals : null,
         metric,
+        start: daysPreset === "custom" && startDate ? startDate : null,
+        end: daysPreset === "custom" && endDate ? endDate : null,
         days: daysVal,
         capital,
         slippage_bps: slippageBps,
@@ -269,10 +281,26 @@ export function GridOptimizer({
 
           <div className="grid grid-cols-2 gap-2">
             <div>
-              <label className="block text-[11px] text-slate-400 mb-1">策略模板</label>
+              <div className="flex items-center gap-1 mb-1">
+                <label className="text-[11px] text-slate-400">策略模板</label>
+                {activeStrategy && (
+                  <HelpPopover
+                    entry={getStrategyHelp(
+                      activeStrategy.type,
+                      activeStrategy.display_name,
+                      activeStrategy.description
+                    )}
+                  />
+                )}
+              </div>
               <Select
                 value={strategyType}
-                options={gridStrategies.map((s) => ({ value: s.type, label: s.display_name, hint: s.type }))}
+                options={gridStrategies.map((s) => ({
+                  value: s.type,
+                  label: s.display_name,
+                  hint: s.category === "volume_price" ? "量价" : "经典",
+                  help: getStrategyHelp(s.type, s.display_name, s.description),
+                }))}
                 onChange={setStrategyType}
                 buttonClassName="px-2.5 py-1.5"
                 ariaLabel="策略模板"
@@ -312,6 +340,20 @@ export function GridOptimizer({
               />
             </div>
           </div>
+
+          {daysPreset === "custom" && (
+            <div>
+              <label className="block text-[11px] text-slate-400 mb-1">自定义起止区间</label>
+              <DateRangePicker
+                startDate={startDate}
+                endDate={endDate}
+                onChange={(s, e) => {
+                  setStartDate(s);
+                  setEndDate(e);
+                }}
+              />
+            </div>
+          )}
 
           {/* X Axis */}
           {activeStrategy && (

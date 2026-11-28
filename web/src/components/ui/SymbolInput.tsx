@@ -1,8 +1,12 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { Database, Loader2, RefreshCw, Search, X } from "lucide-react";
+import { Database, RefreshCw, Search, X } from "lucide-react";
 import { api, marketBadgeStyle } from "../../lib/api";
 import type { SymbolSearchItem } from "../../types/api";
+
+const PAGE_SIZE = 50;
+const ROW_HEIGHT = 38;
+const OVERSCAN_ROWS = 8;
 
 interface DropdownPosition {
   top: number;
@@ -27,9 +31,9 @@ function useDropdownPosition(
     const viewportW = window.innerWidth;
     const spaceBelow = viewportH - rect.bottom - 12;
     const spaceAbove = rect.top - 12;
-    const desiredH = 300;
+    const desiredH = 340;
     const openUpward = spaceBelow < 210 && spaceAbove > spaceBelow;
-    const maxHeight = Math.max(150, Math.min(desiredH, openUpward ? spaceAbove : spaceBelow));
+    const maxHeight = Math.max(180, Math.min(desiredH, openUpward ? spaceAbove : spaceBelow));
     const width = Math.max(rect.width, minWidth);
     let left = rect.left;
     if (left + width > viewportW - 8) {
@@ -52,7 +56,13 @@ function useDropdownPosition(
   useEffect(() => {
     if (!open) return;
     const onResize = () => compute();
-    const onScroll = () => compute();
+    const onScroll = (e: Event) => {
+      // Ignore inner virtual-list scrolling so dropdown doesn't re-layout on every wheel tick
+      if (e.target instanceof Element && e.target.closest?.('[data-symbol-menu="true"]')) {
+        return;
+      }
+      compute();
+    };
     window.addEventListener("resize", onResize);
     window.addEventListener("scroll", onScroll, true);
     return () => {
@@ -67,26 +77,49 @@ function useDropdownPosition(
 function useSymbolSearch(open: boolean, query: string) {
   const [items, setItems] = useState<SymbolSearchItem[]>([]);
   const [loading, setLoading] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [hasMore, setHasMore] = useState(false);
   const [catalogTotal, setCatalogTotal] = useState<number | null>(null);
-  const seqRef = useRef(0);
 
+  const seqRef = useRef(0);
+  const nextOffsetRef = useRef(0);
+  const loadingMoreRef = useRef(false);
+  const hasMoreRef = useRef(false);
+  const queryRef = useRef(query.trim());
+
+  // First-page load whenever dropdown opens or query changes
   useEffect(() => {
     if (!open) return;
     const trimmed = query.trim();
+    queryRef.current = trimmed;
     const delay = trimmed.length === 0 ? 0 : 140;
     const currentSeq = ++seqRef.current;
+    loadingMoreRef.current = false;
+    setLoadingMore(false);
 
     const timer = window.setTimeout(async () => {
       setLoading(true);
       try {
-        const res = await api.searchSymbols({ q: trimmed, limit: 15, allowOnline: true });
+        const res = await api.searchSymbols({
+          q: trimmed,
+          limit: PAGE_SIZE,
+          offset: 0,
+          allowOnline: true,
+        });
         if (seqRef.current === currentSeq) {
           setItems(res.items);
           setCatalogTotal(res.catalog_total);
+          const more = Boolean(res.has_more);
+          setHasMore(more);
+          hasMoreRef.current = more;
+          nextOffsetRef.current = res.next_offset ?? res.items.length;
         }
       } catch {
         if (seqRef.current === currentSeq) {
           setItems([]);
+          setHasMore(false);
+          hasMoreRef.current = false;
+          nextOffsetRef.current = 0;
         }
       } finally {
         if (seqRef.current === currentSeq) {
@@ -98,7 +131,44 @@ function useSymbolSearch(open: boolean, query: string) {
     return () => window.clearTimeout(timer);
   }, [open, query]);
 
-  return { items, loading, catalogTotal, setCatalogTotal };
+  // Segmented pagination loader triggered when scrolling near the bottom
+  const loadMore = useCallback(async () => {
+    if (!open || loadingMoreRef.current || !hasMoreRef.current) return;
+    loadingMoreRef.current = true;
+    setLoadingMore(true);
+    const activeSeq = seqRef.current;
+    const reqOffset = nextOffsetRef.current;
+    const trimmed = queryRef.current;
+    try {
+      const res = await api.searchSymbols({
+        q: trimmed,
+        limit: PAGE_SIZE,
+        offset: reqOffset,
+        allowOnline: false,
+      });
+      if (seqRef.current !== activeSeq) return;
+      setItems((prev) => {
+        if (res.items.length === 0) return prev;
+        const existing = new Set(prev.map((x) => x.symbol));
+        const appended = res.items.filter((x) => !existing.has(x.symbol));
+        return appended.length > 0 ? [...prev, ...appended] : prev;
+      });
+      setCatalogTotal(res.catalog_total);
+      const more = Boolean(res.has_more) && res.items.length > 0;
+      setHasMore(more);
+      hasMoreRef.current = more;
+      nextOffsetRef.current = res.next_offset ?? reqOffset + res.items.length;
+    } catch {
+      // keep currently loaded segments intact
+    } finally {
+      if (seqRef.current === activeSeq) {
+        loadingMoreRef.current = false;
+        setLoadingMore(false);
+      }
+    }
+  }, [open]);
+
+  return { items, loading, loadingMore, hasMore, loadMore, catalogTotal, setCatalogTotal };
 }
 
 interface AutocompleteMenuProps {
@@ -107,12 +177,15 @@ interface AutocompleteMenuProps {
   pos: DropdownPosition | null;
   items: SymbolSearchItem[];
   loading: boolean;
+  loadingMore: boolean;
+  hasMore: boolean;
   query: string;
   activeIdx: number;
   catalogTotal: number | null;
   syncingCatalog: boolean;
   onHoverIdx: (idx: number) => void;
   onPick: (item: SymbolSearchItem) => void;
+  onLoadMore: () => void;
   onSyncCatalog: () => void;
 }
 
@@ -122,21 +195,87 @@ function AutocompleteMenu({
   pos,
   items,
   loading,
+  loadingMore,
+  hasMore,
   query,
   activeIdx,
   catalogTotal,
   syncingCatalog,
   onHoverIdx,
   onPick,
+  onLoadMore,
   onSyncCatalog,
 }: AutocompleteMenuProps) {
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const [scrollTop, setScrollTop] = useState(0);
+  const [viewportH, setViewportH] = useState(260);
+  const prevQueryRef = useRef(query);
+
+  // Reset scroll to top only when search query actually changes
+  useEffect(() => {
+    if (prevQueryRef.current !== query) {
+      prevQueryRef.current = query;
+      if (scrollRef.current) {
+        scrollRef.current.scrollTop = 0;
+      }
+      setScrollTop(0);
+    }
+  }, [query]);
+
+  // Measure visible list height for accurate virtual windowing
+  useLayoutEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const updateH = () => {
+      if (el.clientHeight > 0) setViewportH(el.clientHeight);
+    };
+    updateH();
+    const ro = new ResizeObserver(updateH);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [pos?.maxHeight]);
+
+  // Keep keyboard-focused activeIdx visible inside the virtual scroll container
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el || items.length === 0) return;
+    const itemTop = activeIdx * ROW_HEIGHT;
+    const itemBottom = itemTop + ROW_HEIGHT;
+    if (itemTop < el.scrollTop) {
+      el.scrollTop = itemTop;
+    } else if (itemBottom > el.scrollTop + el.clientHeight) {
+      el.scrollTop = itemBottom - el.clientHeight;
+    }
+    // Prefetch next segment when navigating near the tail via keyboard
+    if (hasMore && !loadingMore && activeIdx >= items.length - 12) {
+      onLoadMore();
+    }
+  }, [activeIdx, items.length, hasMore, loadingMore, onLoadMore]);
+
   if (!pos) return null;
+
+  const totalHeight = items.length * ROW_HEIGHT;
+  const startIdx = Math.max(0, Math.floor(scrollTop / ROW_HEIGHT) - OVERSCAN_ROWS);
+  const visibleCount = Math.ceil(viewportH / ROW_HEIGHT) + OVERSCAN_ROWS * 2;
+  const endIdx = Math.min(items.length, startIdx + visibleCount);
+  const visibleItems = items.slice(startIdx, endIdx);
+
+  const handleScroll = (e: React.UIEvent<HTMLDivElement>) => {
+    const el = e.currentTarget;
+    const st = el.scrollTop;
+    setScrollTop(st);
+    const remainingPx = el.scrollHeight - st - el.clientHeight;
+    if (hasMore && !loadingMore && remainingPx < ROW_HEIGHT * 6) {
+      onLoadMore();
+    }
+  };
 
   return createPortal(
     <div
       ref={menuRef}
       id={listboxId}
       role="listbox"
+      data-symbol-menu="true"
       style={{
         position: "fixed",
         top: pos.openUpward ? undefined : pos.top,
@@ -149,11 +288,14 @@ function AutocompleteMenu({
       }}
       className="flex flex-col overflow-hidden rounded-xl border border-slate-700/80 bg-[#0d1526]/98 backdrop-blur-xl shadow-2xl shadow-black/70 ring-1 ring-cyan-400/10"
     >
-      <div className="overflow-y-auto p-1 flex-1">
+      <div
+        ref={scrollRef}
+        onScroll={handleScroll}
+        className="overflow-y-auto p-1 flex-1"
+      >
         {loading && items.length === 0 ? (
-          <div className="flex items-center justify-center gap-2 py-5 text-xs text-slate-400">
-            <Loader2 className="w-3.5 h-3.5 animate-spin text-cyan-400" />
-            <span>检索三地标的中...</span>
+          <div className="py-5 text-center text-xs text-slate-400">
+            检索三地标的中...
           </div>
         ) : items.length === 0 ? (
           <div className="py-5 px-3 text-center text-xs text-slate-500">
@@ -162,68 +304,83 @@ function AutocompleteMenu({
               : "输入代码、中文名或英文简称搜索（如 工业富联 / 中际旭创 / AMD）"}
           </div>
         ) : (
-          items.map((item, idx) => {
-            const isActive = idx === activeIdx;
-            return (
-              <button
-                key={item.symbol}
-                type="button"
-                role="option"
-                aria-selected={isActive}
-                data-option-idx={idx}
-                onMouseEnter={() => onHoverIdx(idx)}
-                onMouseDown={(e) => {
-                  // Prevent input blur before selection completes
-                  e.preventDefault();
-                }}
-                onClick={() => onPick(item)}
-                className={`flex w-full items-center justify-between gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs transition cursor-pointer ${
-                  isActive
-                    ? "bg-cyan-500/15 text-slate-100"
-                    : "text-slate-200 hover:bg-slate-800/80"
-                }`}
-              >
-                <div className="flex items-center gap-2 min-w-0">
-                  <span
-                    className={`shrink-0 px-1.5 py-0.5 rounded border text-[10px] font-mono-num ${marketBadgeStyle(
-                      item.market
-                    )}`}
+          <div style={{ height: totalHeight, position: "relative" }}>
+            <div
+              style={{
+                position: "absolute",
+                top: 0,
+                left: 0,
+                right: 0,
+                transform: `translateY(${startIdx * ROW_HEIGHT}px)`,
+              }}
+            >
+              {visibleItems.map((item, relIdx) => {
+                const idx = startIdx + relIdx;
+                const isActive = idx === activeIdx;
+                return (
+                  <button
+                    key={item.symbol}
+                    type="button"
+                    role="option"
+                    aria-selected={isActive}
+                    data-option-idx={idx}
+                    style={{ height: ROW_HEIGHT }}
+                    onMouseEnter={() => onHoverIdx(idx)}
+                    onMouseDown={(e) => {
+                      // Prevent input blur before selection completes
+                      e.preventDefault();
+                    }}
+                    onClick={() => onPick(item)}
+                    className={`flex w-full items-center justify-between gap-2.5 rounded-lg px-2.5 text-left text-xs transition cursor-pointer ${
+                      isActive
+                        ? "bg-cyan-500/15 text-slate-100"
+                        : "text-slate-200 hover:bg-slate-800/80"
+                    }`}
                   >
-                    {item.market}
-                  </span>
-                  <span className="font-mono-num font-semibold text-slate-100 shrink-0">
-                    {item.symbol}
-                  </span>
-                  {item.name && (
-                    <span className="text-slate-400 truncate font-sans">{item.name}</span>
-                  )}
-                </div>
-                <div className="flex items-center gap-1 shrink-0">
-                  {item.cached && (
-                    <span className="px-1.5 py-0.5 rounded bg-emerald-500/12 text-emerald-300 border border-emerald-500/25 text-[10px]">
-                      已缓存
-                    </span>
-                  )}
-                  {!item.cached && item.in_universe && (
-                    <span className="px-1.5 py-0.5 rounded bg-cyan-500/10 text-cyan-300 border border-cyan-500/25 text-[10px]">
-                      观察池
-                    </span>
-                  )}
-                  {item.asset_type === "ETF" && (
-                    <span className="px-1.5 py-0.5 rounded bg-slate-800 text-slate-400 text-[10px] font-mono-num">
-                      ETF
-                    </span>
-                  )}
-                  {item.asset_type === "INDEX" && (
-                    <span className="px-1.5 py-0.5 rounded bg-slate-800 text-slate-400 text-[10px]">
-                      指数
-                    </span>
-                  )}
-                </div>
-              </button>
-            );
-          })
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span
+                        className={`shrink-0 px-1.5 py-0.5 rounded border text-[10px] font-mono-num ${marketBadgeStyle(
+                          item.market
+                        )}`}
+                      >
+                        {item.market}
+                      </span>
+                      <span className="font-mono-num font-semibold text-slate-100 shrink-0">
+                        {item.symbol}
+                      </span>
+                      {item.name && (
+                        <span className="text-slate-400 truncate font-sans">{item.name}</span>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-1 shrink-0">
+                      {item.cached && (
+                        <span className="px-1.5 py-0.5 rounded bg-emerald-500/12 text-emerald-300 border border-emerald-500/25 text-[10px]">
+                          已缓存
+                        </span>
+                      )}
+                      {!item.cached && item.in_universe && (
+                        <span className="px-1.5 py-0.5 rounded bg-cyan-500/10 text-cyan-300 border border-cyan-500/25 text-[10px]">
+                          观察池
+                        </span>
+                      )}
+                      {item.asset_type === "ETF" && (
+                        <span className="px-1.5 py-0.5 rounded bg-slate-800 text-slate-400 text-[10px] font-mono-num">
+                          ETF
+                        </span>
+                      )}
+                      {item.asset_type === "INDEX" && (
+                        <span className="px-1.5 py-0.5 rounded bg-slate-800 text-slate-400 text-[10px]">
+                          指数
+                        </span>
+                      )}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
         )}
+
       </div>
 
       {/* Footer status & one-click full catalog sync */}
@@ -255,8 +412,6 @@ function AutocompleteMenu({
 
 /* ============================================================================
  * Single-Symbol Autocomplete Input
- * Displays `600519.SH  贵州茅台` cleanly (code + muted grey name, no badge/arrow)
- * and opens a custom dark autocomplete menu supporting code / Chinese / English / pinyin.
  * ========================================================================== */
 
 interface SymbolInputProps {
@@ -298,19 +453,20 @@ export function SymbolInput({
     }
   }, [value, focused]);
 
-  // Clear local override when value switches externally
   useEffect(() => {
     setLocalName("");
   }, [value]);
 
   const resolvedName = symbolName || localName;
   const searchQuery = focused ? draft : "";
-  const { items, loading, catalogTotal, setCatalogTotal } = useSymbolSearch(open, searchQuery);
-  const pos = useDropdownPosition(containerRef, open, 300);
+  const { items, loading, loadingMore, hasMore, loadMore, catalogTotal, setCatalogTotal } =
+    useSymbolSearch(open, searchQuery);
+  const pos = useDropdownPosition(containerRef, open, 310);
 
+  // Only reset keyboard highlight when search query or open state resets (NOT when paginating!)
   useEffect(() => {
     setActiveIdx(0);
-  }, [items.length, searchQuery]);
+  }, [searchQuery, open]);
 
   useEffect(() => {
     if (!open) return;
@@ -377,13 +533,16 @@ export function SymbolInput({
             aria-controls={open ? listboxId : undefined}
             aria-autocomplete="list"
             value={draft}
-            placeholder={value ? `${value}${resolvedName ? ` ${resolvedName}` : ""} · 输入代码或名称搜索` : placeholder}
+            placeholder={
+              value
+                ? `${value}${resolvedName ? ` ${resolvedName}` : ""} · 输入代码或名称搜索`
+                : placeholder
+            }
             onFocus={() => {
               setFocused(true);
               setOpen(true);
             }}
             onBlur={() => {
-              // Commit raw symbol code if user typed a valid symbol like 601138.SH directly
               const trimmed = draft.trim().toUpperCase();
               if (trimmed && trimmed.includes(".")) {
                 onChange(trimmed);
@@ -395,7 +554,6 @@ export function SymbolInput({
               const next = e.target.value;
               setDraft(next);
               if (!open) setOpen(true);
-              // Only live-propagate if it already looks like a full ticker with suffix
               const upper = next.trim().toUpperCase();
               if (upper.includes(".")) {
                 onChange(upper);
@@ -405,11 +563,11 @@ export function SymbolInput({
               if (e.key === "ArrowDown") {
                 e.preventDefault();
                 setOpen(true);
-                setActiveIdx((prev) => (prev + 1) % Math.max(items.length, 1));
+                setActiveIdx((prev) => Math.min(prev + 1, Math.max(items.length - 1, 0)));
               } else if (e.key === "ArrowUp") {
                 e.preventDefault();
                 setOpen(true);
-                setActiveIdx((prev) => (prev - 1 + Math.max(items.length, 1)) % Math.max(items.length, 1));
+                setActiveIdx((prev) => Math.max(prev - 1, 0));
               } else if (e.key === "Enter") {
                 if (open && items[activeIdx]) {
                   e.preventDefault();
@@ -442,12 +600,15 @@ export function SymbolInput({
           pos={pos}
           items={items}
           loading={loading}
+          loadingMore={loadingMore}
+          hasMore={hasMore}
           query={searchQuery}
           activeIdx={activeIdx}
           catalogTotal={catalogTotal}
           syncingCatalog={syncingCatalog}
           onHoverIdx={setActiveIdx}
           onPick={handlePick}
+          onLoadMore={() => void loadMore()}
           onSyncCatalog={() => void handleSyncCatalog()}
         />
       )}
@@ -456,9 +617,7 @@ export function SymbolInput({
 }
 
 /* ============================================================================
- * Multi-Symbol Autocomplete Input (for Online Incremental Sync toolbar)
- * Supports searching by Chinese/English name (e.g. 工业富联, 中际旭创, AMD),
- * rendering clean `code + muted name` tags, and comma-pasting multiple symbols.
+ * Multi-Symbol Autocomplete Input
  * ========================================================================== */
 
 interface SymbolMultiInputProps {
@@ -491,12 +650,13 @@ export function SymbolMultiInput({
   const menuRef = useRef<HTMLDivElement | null>(null);
   const listboxId = useId();
 
-  const { items, loading, catalogTotal, setCatalogTotal } = useSymbolSearch(open, query);
+  const { items, loading, loadingMore, hasMore, loadMore, catalogTotal, setCatalogTotal } =
+    useSymbolSearch(open, query);
   const pos = useDropdownPosition(containerRef, open, 340);
 
   useEffect(() => {
     setActiveIdx(0);
-  }, [items.length, query]);
+  }, [query, open]);
 
   useEffect(() => {
     if (!open) return;
@@ -591,7 +751,6 @@ export function SymbolMultiInput({
           onFocus={() => setOpen(true)}
           onChange={(e) => {
             const val = e.target.value;
-            // Support pasting comma-separated codes directly (e.g. "700.HK, AAPL.US")
             if (val.includes(",") || val.includes("，")) {
               const parts = val
                 .split(/[,，]+/)
@@ -618,11 +777,11 @@ export function SymbolMultiInput({
             if (e.key === "ArrowDown") {
               e.preventDefault();
               setOpen(true);
-              setActiveIdx((prev) => (prev + 1) % Math.max(items.length, 1));
+              setActiveIdx((prev) => Math.min(prev + 1, Math.max(items.length - 1, 0)));
             } else if (e.key === "ArrowUp") {
               e.preventDefault();
               setOpen(true);
-              setActiveIdx((prev) => (prev - 1 + Math.max(items.length, 1)) % Math.max(items.length, 1));
+              setActiveIdx((prev) => Math.max(prev - 1, 0));
             } else if (e.key === "Enter") {
               if (open && items[activeIdx]) {
                 e.preventDefault();
@@ -649,12 +808,15 @@ export function SymbolMultiInput({
           pos={pos}
           items={items}
           loading={loading}
+          loadingMore={loadingMore}
+          hasMore={hasMore}
           query={query}
           activeIdx={activeIdx}
           catalogTotal={catalogTotal}
           syncingCatalog={syncingCatalog}
           onHoverIdx={setActiveIdx}
           onPick={handlePick}
+          onLoadMore={() => void loadMore()}
           onSyncCatalog={() => void handleSyncCatalog()}
         />
       )}
