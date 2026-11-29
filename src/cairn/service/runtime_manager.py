@@ -6,18 +6,29 @@ import asyncio
 import json
 import os
 from collections import deque
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
 from longbridge.openapi import AsyncQuoteContext, AsyncTradeContext
 from rich.console import Console
 
+from cairn.backtest.engine import BacktestEngine
 from cairn.core.config import load_strategies_config, load_universe
 from cairn.core.errors import MonitorLockError
-from cairn.core.models import ExecutionMode, Market, Period, Signal, SignalSide
-from cairn.data.quota import StateDatabase
+from cairn.core.models import (
+    AdjustMode,
+    ExecutionMode,
+    Market,
+    Period,
+    Signal,
+    SignalSide,
+    TradeSessionFilter,
+)
+from cairn.data.catalog import sync_symbol_catalog
+from cairn.data.quota import QuotaBudgetExceededError, StateDatabase
 from cairn.data.storage import MarketDataStore
+from cairn.data.syncer import HistorySyncer
 from cairn.execution.oms import OrderManager
 from cairn.execution.risk import RiskManager
 from cairn.live.quote_hub import QuoteHub
@@ -30,10 +41,16 @@ from cairn.notify.dispatcher import (
     SignalDispatcher,
 )
 from cairn.notify.lark_bot import LarkAppNotifier, LarkCommandRouter, LarkWsBot
+from cairn.notify.slash_commands import (
+    CAIRN_SLASH_COMMANDS,
+    LarkSlashCommandManager,
+    RemoteSlashCommand,
+    SlashCommandSyncReport,
+)
 from cairn.service.ai_service import AiService
 from cairn.service.auth_service import AuthService
 from cairn.service.watchlist_service import WatchlistService
-from cairn.strategy import create_strategy
+from cairn.strategy import STRATEGY_REGISTRY, create_strategy
 
 
 def _is_pid_alive(pid: int) -> bool:
@@ -176,6 +193,41 @@ class RuntimeManager:
             )
         return None
 
+    def build_lark_slash_command_manager(self) -> LarkSlashCommandManager | None:
+        s = self.auth_service.settings
+        if s.cairn_feishu_app_id.strip() and s.cairn_feishu_app_secret.strip():
+            return LarkSlashCommandManager(
+                app_id=s.cairn_feishu_app_id,
+                app_secret=s.cairn_feishu_app_secret,
+                domain=s.cairn_feishu_domain,
+            )
+        return None
+
+    async def list_feishu_slash_commands(self) -> list[RemoteSlashCommand]:
+        mgr = self.build_lark_slash_command_manager()
+        if mgr is None:
+            raise ValueError(
+                "未配置飞书自建应用凭证（CAIRN_FEISHU_APP_ID / CAIRN_FEISHU_APP_SECRET）。"
+            )
+        return await mgr.list_commands()
+
+    async def sync_feishu_slash_commands(
+        self,
+        *,
+        prune: bool = False,
+        dry_run: bool = False,
+    ) -> SlashCommandSyncReport:
+        mgr = self.build_lark_slash_command_manager()
+        if mgr is None:
+            raise ValueError(
+                "未配置飞书自建应用凭证（CAIRN_FEISHU_APP_ID / CAIRN_FEISHU_APP_SECRET）。"
+            )
+        return await mgr.sync_commands(
+            CAIRN_SLASH_COMMANDS,
+            prune=prune,
+            dry_run=dry_run,
+        )
+
     def build_dispatcher(self) -> SignalDispatcher:
         s = self.auth_service.settings
         notifiers: list[BaseNotifier] = []
@@ -263,6 +315,166 @@ class RuntimeManager:
             "feishu_error": feishu_error,
         }
 
+    # --- Feishu Bot CLI-Aligned Runners ---
+
+    async def _run_feishu_doctor(self) -> dict[str, Any]:
+        return await self.auth_service.run_doctor(allow_interactive_oauth=False)
+
+    async def _run_feishu_sync(
+        self,
+        *,
+        symbols: list[str] | None = None,
+        period: str = "1m",
+        days: int = 15,
+    ) -> dict[str, Any]:
+        eff_period = Period(period)
+        target_list: list[tuple[str, TradeSessionFilter]] = []
+        if symbols:
+            for s in symbols:
+                clean = s.strip().upper()
+                if clean:
+                    target_list.append((clean, TradeSessionFilter.INTRADAY))
+        else:
+            uni = load_universe(self.universe_path)
+            for sym, _, sym_sess, _ in uni.all_symbols():
+                target_list.append((sym, sym_sess))
+
+        end_dt = datetime.now(timezone.utc)
+        start_dt = end_dt - timedelta(days=max(1, days))
+
+        cfg, http_cli = await self.auth_service.build_http_sdk_config(
+            allow_interactive_oauth=False
+        )
+        qctx = AsyncQuoteContext.create(cfg)
+        syncer = HistorySyncer(
+            quote_ctx=qctx,
+            store=self.store,
+            state_db=self.state_db,
+            quota_budget=self.auth_service.settings.cairn_monthly_quota_budget,
+            http_client=http_cli,
+        )
+        sym_only = [sym for sym, _ in target_list]
+        if sym_only:
+            try:
+                await syncer.sync_static_info(sym_only)
+            except Exception:
+                pass
+
+        rows: list[dict[str, Any]] = []
+        for sym, sym_sess in target_list:
+            try:
+                rep = await syncer.sync_symbol(
+                    symbol=sym,
+                    period=eff_period,
+                    start_dt=start_dt,
+                    end_dt=end_dt,
+                    session=sym_sess,
+                )
+                await syncer.sync_corp_actions(sym)
+                rows.append(
+                    {
+                        "symbol": rep.symbol,
+                        "cache_hit_only": rep.cache_hit_only,
+                        "fetched_bars": rep.fetched_bars,
+                        "total_cached_bars": rep.total_cached_bars,
+                        "api_calls": rep.api_calls,
+                        "new_quota_consumed": rep.new_quota_consumed,
+                        "note": rep.note,
+                    }
+                )
+            except QuotaBudgetExceededError as exc:
+                rows.append({"symbol": sym, "error": f"配额中止: {exc}"})
+                break
+            except Exception as exc:
+                rows.append({"symbol": sym, "error": str(exc).replace("\n", " ")[:100]})
+
+        return {
+            "period": eff_period.value,
+            "days": days,
+            "span_label": f"{start_dt.strftime('%Y-%m-%d')} → {end_dt.strftime('%Y-%m-%d')} (HTTP 拉取，不占 WS)",
+            "results": rows,
+        }
+
+    async def _run_feishu_backtest(
+        self,
+        *,
+        symbols: list[str],
+        strategy: str = "ema_cross",
+        period: str = "1m",
+        days: int = 15,
+    ) -> dict[str, Any]:
+        eff_period = Period(period)
+        if strategy not in STRATEGY_REGISTRY:
+            raise ValueError(
+                f"未知策略 '{strategy}'，可选：{', '.join(sorted(STRATEGY_REGISTRY))}"
+            )
+
+        def _execute() -> dict[str, Any]:
+            end_dt = datetime.now(timezone.utc)
+            start_dt = end_dt - timedelta(days=max(1, days))
+            results: list[dict[str, Any]] = []
+            missing: list[str] = []
+            for raw_sym in symbols:
+                sym = raw_sym.strip().upper()
+                if not sym:
+                    continue
+                bars = self.store.load_bars(
+                    sym,
+                    eff_period,
+                    start=start_dt,
+                    end=end_dt,
+                    session=TradeSessionFilter.INTRADAY,
+                    adjust=AdjustMode.FORWARD,
+                )
+                if not bars:
+                    missing.append(sym)
+                    continue
+                st = self.state_db.get_static(sym)
+                lot_size = st.lot_size if st else None
+                strat_obj = create_strategy(strategy, name=strategy)
+                engine = BacktestEngine(
+                    initial_capital=100_000.0,
+                    slippage_bps=2.0,
+                    lot_size=lot_size,
+                )
+                res = engine.run(sym, eff_period, bars, strat_obj)
+                results.append(
+                    {
+                        "symbol": res.symbol,
+                        "market": res.market.value,
+                        "bars_count": res.bars_count,
+                        "total_return_pct": res.total_return_pct,
+                        "buy_hold_return_pct": res.buy_hold_return_pct,
+                        "sharpe_ratio": res.sharpe_ratio,
+                        "max_drawdown_pct": res.max_drawdown_pct,
+                        "win_rate_pct": res.win_rate_pct,
+                        "closed_round_trips": res.closed_round_trips,
+                        "total_fees": res.total_fees,
+                    }
+                )
+            return {
+                "strategy": strategy,
+                "period": eff_period.value,
+                "days": days,
+                "results": results,
+                "missing_symbols": missing,
+            }
+
+        return await asyncio.to_thread(_execute)
+
+    async def _run_feishu_catalog_sync(self, *, markets: str = "CN,HK,US") -> dict[str, Any]:
+        mkt_tuple = tuple(m.strip().upper() for m in markets.split(",") if m.strip()) or ("CN", "HK", "US")
+        res = await sync_symbol_catalog(
+            self.state_db,
+            markets=mkt_tuple,
+            universe_path=self.universe_path,
+        )
+        return {
+            "total_catalog_size": res.total_catalog_size,
+            "by_market": dict(res.by_market),
+            "warnings": list(res.warnings),
+        }
+
     # --- Feishu WS Bot Lifecycle ---
 
     async def start_feishu_bot(
@@ -271,6 +483,7 @@ class RuntimeManager:
         dispatcher: SignalDispatcher | None = None,
         execution_mode: ExecutionMode | None = None,
         allow_interactive_oauth: bool = False,
+        sync_slash_commands: bool | None = None,
     ) -> dict[str, Any]:
         if self._ws_bot is not None:
             return self.get_status()
@@ -308,6 +521,12 @@ class RuntimeManager:
             watchlist_provider=self.watchlist_service.list_watchlist,
             watchlist_adder=self.watchlist_service.add_symbol,
             watchlist_remover=self.watchlist_service.remove_symbol,
+            doctor_runner=self._run_feishu_doctor,
+            sync_runner=self._run_feishu_sync,
+            backtest_runner=self._run_feishu_backtest,
+            catalog_syncer=self._run_feishu_catalog_sync,
+            notify_tester=self.send_test_signal,
+            available_strategies=sorted(STRATEGY_REGISTRY),
         )
         ws_bot = LarkWsBot(
             app_id=s.cairn_feishu_app_id,
@@ -321,6 +540,28 @@ class RuntimeManager:
         ws_bot.start_in_background()
         self._ws_bot = ws_bot
         self._emit_status_event("system", "飞书 WebSocket 长连接机器人已启动")
+
+        should_sync = (
+            s.cairn_feishu_auto_sync_commands
+            if sync_slash_commands is None
+            else sync_slash_commands
+        )
+        if should_sync:
+            try:
+                sync_rep = await self.sync_feishu_slash_commands(prune=False)
+                if sync_rep.created or sync_rep.updated:
+                    msg = (
+                        f"飞书斜杠命令（/）已自动同步：新增 {len(sync_rep.created)} / "
+                        f"更新 {len(sync_rep.updated)} / 保持 {len(sync_rep.unchanged)}"
+                    )
+                    self.console.print(f"[green]✓ {msg}[/green]")
+                    self._emit_status_event("system", msg)
+                if sync_rep.errors:
+                    err_summary = "; ".join(f"/{k}: {v}" for k, v in list(sync_rep.errors.items())[:3])
+                    self.console.print(f"[yellow]⚠ 部分飞书斜杠命令同步失败: {err_summary}[/yellow]")
+            except Exception as exc:
+                self.console.print(f"[yellow]⚠ 飞书斜杠命令自动同步跳过: {exc}[/yellow]")
+
         return self.get_status()
 
     async def stop_feishu_bot(self) -> dict[str, Any]:

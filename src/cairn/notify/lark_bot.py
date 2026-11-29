@@ -18,7 +18,7 @@ import json
 import re
 import threading
 from collections import deque
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from typing import Any
 
 import lark_oapi as lark
@@ -36,13 +36,17 @@ from lark_oapi.event.callback.model.p2_card_action_trigger import (
 )
 from rich.console import Console
 
-from cairn.core.models import Market, Signal
+from cairn.core.models import Market, Period, Signal
 from cairn.data.quota import StateDatabase
 from cairn.data.storage import MarketDataStore
 from cairn.notify.cards import (
     QuoteSnapshot,
     build_ai_config_card,
+    build_backtest_card,
     build_cache_card,
+    build_catalog_search_card,
+    build_catalog_sync_card,
+    build_doctor_card,
     build_help_card,
     build_notice_card,
     build_ping_card,
@@ -50,9 +54,16 @@ from cairn.notify.cards import (
     build_quote_card,
     build_signal_card,
     build_status_card,
+    build_sync_card,
     build_watchlist_card,
 )
 from cairn.notify.dispatcher import BaseNotifier, SignalDispatcher
+from cairn.notify.slash_commands import (
+    CAIRN_SLASH_COMMANDS,
+    LarkSlashCommandManager,
+    SlashCommandSpec,
+    SlashCommandSyncReport,
+)
 
 MENTION_RE = re.compile(r"@_user_\d+\s*")
 
@@ -202,6 +213,12 @@ class LarkCommandRouter:
         watchlist_provider: Callable[..., dict[str, Any]] | None = None,
         watchlist_adder: Callable[..., dict[str, Any]] | None = None,
         watchlist_remover: Callable[[str], dict[str, Any]] | None = None,
+        doctor_runner: Callable[[], Awaitable[dict[str, Any]]] | None = None,
+        sync_runner: Callable[..., Awaitable[dict[str, Any]]] | None = None,
+        backtest_runner: Callable[..., Awaitable[dict[str, Any]]] | None = None,
+        catalog_syncer: Callable[..., Awaitable[dict[str, Any]]] | None = None,
+        notify_tester: Callable[[str], Awaitable[dict[str, Any]]] | None = None,
+        available_strategies: Sequence[str] | None = None,
     ) -> None:
         self.state_db = state_db
         self.store = store
@@ -216,6 +233,12 @@ class LarkCommandRouter:
         self.watchlist_provider = watchlist_provider
         self.watchlist_adder = watchlist_adder
         self.watchlist_remover = watchlist_remover
+        self.doctor_runner = doctor_runner
+        self.sync_runner = sync_runner
+        self.backtest_runner = backtest_runner
+        self.catalog_syncer = catalog_syncer
+        self.notify_tester = notify_tester
+        self.available_strategies = tuple(sorted(available_strategies or ()))
 
     def is_authorized(self, open_id: str) -> bool:
         if not self.allowed_open_ids:
@@ -281,9 +304,170 @@ class LarkCommandRouter:
             return self._make_status_card()
 
         if cmd in ("/quota", "quota", "配额"):
+            notice = ""
+            if args and args[0].strip().lower() in ("seed", "登记", "add"):
+                raw_syms = " ".join(args[1:]).replace("，", ",")
+                syms = [s.strip().upper() for s in re.split(r"[\s,]+", raw_syms) if s.strip()]
+                if not syms:
+                    return build_notice_card(
+                        "缺少标的代码",
+                        "用法：`/quota seed 700.HK,AAPL.US`（登记本月外部已查过的标的）",
+                        template="orange",
+                    )
+                added = self.state_db.seed_month_symbols(syms)
+                notice = f"已补登 {added} 个标的到本月配额账本（输入 {len(syms)} 个）"
             rows = self.state_db.get_month_symbols()
             month = self.state_db.current_month_key()
-            return build_quota_card(month, rows, self.quota_budget)
+            return build_quota_card(month, rows, self.quota_budget, notice=notice)
+
+        if cmd in ("/doctor", "doctor", "体检"):
+            if self.doctor_runner is None:
+                return build_notice_card("体检服务未挂载", "当前模式未挂载系统体检服务。", template="orange")
+            try:
+                report = await self.doctor_runner()
+                return build_doctor_card(report)
+            except Exception as exc:
+                return build_notice_card("系统体检失败", f"`{exc}`", template="red")
+
+        if cmd in ("/sync", "sync", "同步"):
+            if self.sync_runner is None:
+                return build_notice_card("行情同步未挂载", "当前模式未挂载历史行情同步服务。", template="orange")
+            valid_periods = {p.value for p in Period}
+            symbols_arg: list[str] | None = None
+            period_arg = Period.MIN_1.value
+            days_arg = 15
+            for token in args:
+                tk = token.strip()
+                if not tk:
+                    continue
+                low = tk.lower()
+                if low in valid_periods:
+                    period_arg = low
+                elif low.rstrip("d").isdigit():
+                    days_arg = max(1, min(int(low.rstrip("d")), 365))
+                elif "." in tk or "," in tk:
+                    parsed = [s.strip().upper() for s in tk.replace("，", ",").split(",") if s.strip()]
+                    symbols_arg = [*(symbols_arg or []), *parsed]
+                else:
+                    return build_notice_card(
+                        "同步参数格式错误",
+                        "用法：`/sync`（同步观察池）、`/sync 700.HK,AAPL.US [1m|5m|15m|1h|day] [天数]`",
+                        template="orange",
+                    )
+            try:
+                summary = await self.sync_runner(
+                    symbols=symbols_arg,
+                    period=period_arg,
+                    days=days_arg,
+                )
+                return build_sync_card(summary)
+            except Exception as exc:
+                return build_notice_card("行情同步失败", f"`{exc}`", template="red")
+
+        if cmd in ("/backtest", "backtest", "回测"):
+            if self.backtest_runner is None:
+                return build_notice_card("回测引擎未挂载", "当前模式未挂载本地缓存回测引擎。", template="orange")
+            if not args or args[0].strip().lower() in ("list", "strategies", "help", "列表"):
+                strat_line = (
+                    ", ".join(f"`{s}`" for s in self.available_strategies)
+                    if self.available_strategies
+                    else "`ema_cross`, `vwap_reversion`, `vpa_breakout`, `mfi_flow`, `rsi_reversion`, `orb_breakout`"
+                )
+                return build_notice_card(
+                    "本地缓存回测用法",
+                    f"用法：`/backtest <标的[,标的2]> [策略] [周期] [天数]`\n"
+                    f"示例：`/backtest 700.HK ema_cross 1m 15` 或 `/backtest 700.HK,AAPL.US vwap_reversion 5m 30`\n"
+                    f"可选策略：{strat_line}",
+                    template="blue",
+                )
+            valid_periods = {p.value for p in Period}
+            symbols_bt: list[str] = []
+            strategy_arg = "ema_cross"
+            period_arg = Period.MIN_1.value
+            days_arg = 15
+            for token in args:
+                tk = token.strip()
+                if not tk:
+                    continue
+                low = tk.lower()
+                if "." in tk or "," in tk:
+                    symbols_bt.extend(
+                        s.strip().upper() for s in tk.replace("，", ",").split(",") if s.strip()
+                    )
+                elif low in valid_periods:
+                    period_arg = low
+                elif low.rstrip("d").isdigit():
+                    days_arg = max(1, min(int(low.rstrip("d")), 365))
+                else:
+                    strategy_arg = low
+            if not symbols_bt:
+                return build_notice_card(
+                    "缺少回测标的",
+                    "请指定带市场后缀的标的代码，例如：`/backtest 700.HK ema_cross 1m 15`。",
+                    template="orange",
+                )
+            try:
+                summary = await self.backtest_runner(
+                    symbols=symbols_bt,
+                    strategy=strategy_arg,
+                    period=period_arg,
+                    days=days_arg,
+                )
+                return build_backtest_card(summary)
+            except Exception as exc:
+                return build_notice_card("回测运行失败", f"`{exc}`", template="red")
+
+        if cmd in ("/catalog", "catalog", "目录", "搜索"):
+            if not args:
+                return build_notice_card(
+                    "证券目录指令用法",
+                    "用法：`/catalog <关键词或代码>`（本地零配额检索）、`/catalog search <关键词> [CN|HK|US]`、`/catalog sync [CN,HK,US]`（同步全市场目录）",
+                    template="blue",
+                )
+            sub = args[0].strip().lower()
+            if sub in ("sync", "同步"):
+                if self.catalog_syncer is None:
+                    return build_notice_card("目录同步未挂载", "当前模式不支持远程同步证券目录。", template="orange")
+                markets_arg = args[1].strip().upper() if len(args) >= 2 else "CN,HK,US"
+                try:
+                    res = await self.catalog_syncer(markets=markets_arg)
+                    return build_catalog_sync_card(res)
+                except Exception as exc:
+                    return build_notice_card("证券目录同步失败", f"`{exc}`", template="red")
+
+            search_tokens = args[1:] if sub in ("search", "find", "查", "搜索") else args
+            if not search_tokens:
+                return build_notice_card(
+                    "缺少检索关键词",
+                    "用法：`/catalog search 腾讯` 或 `/catalog 工业富联`",
+                    template="orange",
+                )
+            market_filter: str | None = None
+            if len(search_tokens) >= 2 and search_tokens[-1].strip().upper() in ("CN", "HK", "US"):
+                market_filter = search_tokens[-1].strip().upper()
+                search_tokens = search_tokens[:-1]
+            query_str = " ".join(search_tokens).strip()
+            hits = self.state_db.search_symbol_catalog(query_str, market=market_filter, limit=15)
+            return build_catalog_search_card(query_str, hits)
+
+        if cmd in ("/notify-test", "notify-test", "/notify_test", "notify_test", "测试通知"):
+            if self.notify_tester is None:
+                return build_notice_card("通知测试未挂载", "当前模式未挂载通知测试服务。", template="orange")
+            sym = args[0].strip().upper() if args else "600519.SH"
+            try:
+                res = await self.notify_tester(sym)
+                outcomes = res.get("outcomes") or {}
+                lines = [f"- `{k}`: {'✓ 成功' if v else '✗ 失败/跳过'}" for k, v in outcomes.items()]
+                if res.get("feishu_error"):
+                    lines.append(f"- 飞书错误：`{res['feishu_error']}`")
+                return build_notice_card(
+                    f"测试信号已发送 · {res.get('symbol', sym)}",
+                    "\n".join(lines) if lines else "已触发全通道测试通知。",
+                    template="green" if not res.get("feishu_error") else "orange",
+                    subtitle="终端日志 + macOS 通知 + 飞书交互卡片联调回执",
+                )
+            except Exception as exc:
+                return build_notice_card("测试通知失败", f"`{exc}`", template="red")
 
         if cmd in ("/cache", "cache", "缓存"):
             rows = self.state_db.list_sync_coverage()
@@ -327,6 +511,15 @@ class LarkCommandRouter:
                 return build_watchlist_card(self.watchlist_provider())
 
             sub = args[0].strip().lower()
+            if sub in ("list", "ls", "all", "列表"):
+                if len(args) >= 2 and args[1].strip().lower() in ("hk", "us", "cn"):
+                    mkt = Market(args[1].strip().upper())
+                    return build_watchlist_card(
+                        self.watchlist_provider(market=mkt),
+                        notice=f"已筛选 {mkt.value} 市场观察池",
+                    )
+                return build_watchlist_card(self.watchlist_provider())
+
             if sub in ("hk", "us", "cn"):
                 mkt = Market(sub.upper())
                 return build_watchlist_card(
@@ -379,7 +572,7 @@ class LarkCommandRouter:
 
             return build_notice_card(
                 "观察池指令用法",
-                "支持：`/watch`、`/watch HK|US|CN`、`/watch add <代码> [名称]`、`/watch rm <代码>`",
+                "支持：`/watchlist`、`/watchlist list [HK|US|CN]`、`/watchlist HK|US|CN`、`/watchlist add <代码> [名称]`、`/watchlist rm <代码>`（兼容 `/watch` 简写）",
                 template="orange",
             )
 
@@ -514,11 +707,37 @@ class LarkWsBot:
         self._ws_client: Any | None = None
         self._stopping: bool = False
 
-    def _run_coro(self, coro: Any) -> Any:
+    def _run_coro(self, coro: Any, *, timeout: float = 15.0) -> Any:
         if self.main_loop is not None and self.main_loop.is_running():
             fut = asyncio.run_coroutine_threadsafe(coro, self.main_loop)
-            return fut.result(timeout=15.0)
+            return fut.result(timeout=timeout)
         return asyncio.run(coro)
+
+    def _handle_im_message_worker(
+        self,
+        *,
+        msg_id: str,
+        text: str,
+        sender_open_id: str,
+        chat_id: str,
+    ) -> None:
+        try:
+            card = self._run_coro(
+                self.router.handle_text_command(
+                    text,
+                    sender_open_id=sender_open_id,
+                    chat_id=chat_id,
+                ),
+                timeout=90.0,
+            )
+            if card and msg_id:
+                ok = self.notifier.reply_card_sync(msg_id, card)
+                status = "[green]已回复卡片[/green]" if ok else f"[red]回复失败: {self.notifier.last_error}[/red]"
+                self.console.print(
+                    f"[cyan][飞书WS][/cyan] 收到指令 `{text.strip()[:40]}` (open_id={sender_open_id}) → {status}"
+                )
+        except Exception as exc:
+            self.console.print(f"[yellow]飞书 WS 消息处理异常: {exc}[/yellow]")
 
     def _on_im_message(self, data: Any) -> None:
         try:
@@ -539,21 +758,21 @@ class LarkWsBot:
             sender_open_id = str(getattr(getattr(event.sender, "sender_id", None), "open_id", "") or "")
             chat_id = str(getattr(msg, "chat_id", "") or "")
 
-            card = self._run_coro(
-                self.router.handle_text_command(
-                    text,
-                    sender_open_id=sender_open_id,
-                    chat_id=chat_id,
-                )
-            )
-            if card and msg_id:
-                ok = self.notifier.reply_card_sync(msg_id, card)
-                status = "[green]已回复卡片[/green]" if ok else f"[red]回复失败: {self.notifier.last_error}[/red]"
-                self.console.print(
-                    f"[cyan][飞书WS][/cyan] 收到指令 `{text.strip()[:40]}` (open_id={sender_open_id}) → {status}"
-                )
+            # Run command execution off the WS event-loop thread so slow commands
+            # (/sync, /doctor, /catalog sync) never stall WS heartbeats or ACKs.
+            threading.Thread(
+                target=self._handle_im_message_worker,
+                kwargs={
+                    "msg_id": msg_id,
+                    "text": text,
+                    "sender_open_id": sender_open_id,
+                    "chat_id": chat_id,
+                },
+                name="cairn-lark-cmd",
+                daemon=True,
+            ).start()
         except Exception as exc:
-            self.console.print(f"[yellow]飞书 WS 消息处理异常: {exc}[/yellow]")
+            self.console.print(f"[yellow]飞书 WS 消息解析异常: {exc}[/yellow]")
 
     def _on_card_action(self, data: P2CardActionTrigger) -> P2CardActionTriggerResponse:
         try:
@@ -654,10 +873,14 @@ class LarkWsBot:
 
 
 __all__ = [
+    "CAIRN_SLASH_COMMANDS",
     "LarkAppNotifier",
     "LarkCommandRouter",
+    "LarkSlashCommandManager",
     "LarkWsBot",
     "QuoteSnapshot",
+    "SlashCommandSpec",
+    "SlashCommandSyncReport",
     "build_signal_card",
     "infer_receive_id_type",
 ]

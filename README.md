@@ -8,7 +8,7 @@
 - **本地分钟线确定性缓存库**：按 `market/period/session/symbol/year` 分区存储不可变原始不复权（`NoAdjust`）Parquet 分钟线 + DuckDB 零拷贝并发查询 + SQLite WAL 水位线索引，历史已确定区间零重复请求，按需动态前复权。
 - **免费配额与双限流保护**：内置自然月独立标的配额账本（默认安全预算 `380/400`）、历史 K 线专用限流器（`55 次/30 秒`）与交易 API 限流器（`25 次/30 秒`）。
 - **一次编写，回测与实盘共用**：统一 `BaseStrategy.on_bar()` 接口；实时监控基于唯一 `AsyncQuoteContext` WebSocket 与 `PushCandlestickMode.Confirmed` 收盘定型触发，自动写本地缓存并监测 A 股 15 分钟延迟。
-- **原生飞书自建应用 + WebSocket 双向机器人**：基于 `lark-oapi` 无需公网 IP，主动发私聊/群交互卡片并通过 WS 接收 `/ping` `/status` `/quota` `/cache` `/quote` `/pause` `/resume` 与卡片按钮回调；同步支持终端 Rich 日志与 macOS 系统通知。
+- **原生飞书自建应用 + WebSocket 双向机器人**：基于 `lark-oapi` 无需公网 IP，自动同步飞书官方 `/` 斜杠命令面板（与 CLI 全面对齐：`/doctor` `/sync` `/backtest` `/watchlist` `/catalog` `/ai` `/quote` `/cache` `/quota` `/status` `/notify-test` `/pause` `/resume` 等）并支持 Card 2.0 交互卡片按钮回调；同步支持终端 Rich 日志与 macOS 系统通知。
 - **Web 量化可视化工作台（`cairn web`）**：FastAPI + React + TradingView Lightweight Charts v5 + Apache ECharts，内置交互式 K 线/指标/买卖点回测工作台、2D 参数网格寻优热力图、本地缓存与配额浏览器以及 SSE 实时监控看板。
 - **严格交易安全边界**：默认 `SIGNAL_ONLY`；**A 股硬锁定禁止向长桥下单**；港美股预留带事前风控与凭证物理隔离的 OMS 执行层。
 

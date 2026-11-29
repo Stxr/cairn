@@ -3,21 +3,38 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+from typer.testing import CliRunner
+
+from cairn.cli.main import app as cli_app
 from cairn.core.models import Market, Period, Signal, SignalSide
 from cairn.data.quota import StateDatabase
 from cairn.data.storage import MarketDataStore
 from cairn.notify.cards import (
     QuoteSnapshot,
+    build_backtest_card,
     build_cache_card,
+    build_catalog_search_card,
+    build_catalog_sync_card,
+    build_doctor_card,
     build_help_card,
     build_quote_card,
     build_signal_card,
+    build_sync_card,
 )
 from cairn.notify.dispatcher import BaseNotifier, SignalDispatcher
 from cairn.notify.lark_bot import LarkAppNotifier, LarkCommandRouter, infer_receive_id_type
+from cairn.notify.slash_commands import (
+    CAIRN_SLASH_COMMANDS,
+    LarkSlashCommandManager,
+    RemoteSlashCommand,
+    SlashCommandApiError,
+    SlashCommandSpec,
+)
 
 
 class _DummyNotifier(BaseNotifier):
@@ -210,3 +227,296 @@ async def test_lark_command_router_cards_and_callbacks(tmp_path: Path) -> None:
         operator_open_id="ou_admin",
     )
     assert rt == "success" and rcard is not None and rcard["schema"] == "2.0"
+
+
+def test_slash_command_registry_and_help_card_alignment() -> None:
+    names = [spec.command for spec in CAIRN_SLASH_COMMANDS]
+    assert len(names) == len(set(names)), "Slash command names must be unique"
+    assert len(names) <= 100
+    for expected in (
+        "ping",
+        "help",
+        "status",
+        "doctor",
+        "quote",
+        "cache",
+        "quota",
+        "sync",
+        "backtest",
+        "watchlist",
+        "catalog",
+        "ai",
+        "notify-test",
+        "pause",
+        "resume",
+    ):
+        assert expected in names
+
+    # Help card table rows are derived directly from CAIRN_SLASH_COMMANDS
+    help_card = build_help_card()
+    table = next(el for el in help_card["body"]["elements"] if el["tag"] == "table")
+    assert len(table["rows"]) == len(CAIRN_SLASH_COMMANDS)
+    rendered_cmds = {r["cmd"].replace("*", "").lstrip("/") for r in table["rows"]}
+    assert rendered_cmds == set(names)
+
+
+class _FakeRawResp:
+    def __init__(self, payload: dict) -> None:
+        self.content = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+
+
+class _FakeSlashClient:
+    """In-memory stub of Feishu `/open-apis/application/v7/app_slash_commands`."""
+
+    def __init__(self, initial: list[dict] | None = None, fail_code: int = 0) -> None:
+        self._items: dict[str, dict] = {}
+        for item in initial or []:
+            self._items[item["command_id"]] = dict(item)
+        self._seq = 100
+        self.fail_code = fail_code
+        self.calls: list[tuple[str, str, dict | None]] = []
+
+    async def arequest(self, req: object) -> SimpleNamespace:
+        method = str(getattr(req, "http_method").name)
+        uri = str(getattr(req, "uri"))
+        body = getattr(req, "body", None)
+        self.calls.append((method, uri, body))
+
+        if self.fail_code:
+            payload = {"code": self.fail_code, "msg": "lacks permission", "data": {}}
+            return SimpleNamespace(
+                code=self.fail_code,
+                msg="lacks permission",
+                raw=_FakeRawResp(payload),
+                success=lambda: False,
+            )
+
+        if method == "GET" and uri == "/open-apis/application/v7/app_slash_commands":
+            payload = {"code": 0, "msg": "", "data": {"items": list(self._items.values())}}
+        elif method == "POST" and uri == "/open-apis/application/v7/app_slash_commands":
+            assert isinstance(body, dict)
+            self._seq += 1
+            cid = str(self._seq)
+            item = {
+                "command_id": cid,
+                "command": body["command"],
+                "description": body["description"],
+                "icon": body.get("icon", {"icon_key": "skill_outlined"}),
+            }
+            self._items[cid] = item
+            payload = {"code": 0, "msg": "", "data": {"command_id": cid, "app_slash_command": item}}
+        elif method == "PATCH" and uri.startswith("/open-apis/application/v7/app_slash_commands/"):
+            cid = uri.rsplit("/", 1)[-1]
+            assert isinstance(body, dict) and cid in self._items
+            self._items[cid]["description"] = body["description"]
+            if "icon" in body:
+                self._items[cid]["icon"] = body["icon"]
+            payload = {"code": 0, "msg": "", "data": {"app_slash_command": self._items[cid]}}
+        elif method == "DELETE" and uri.startswith("/open-apis/application/v7/app_slash_commands/"):
+            cid = uri.rsplit("/", 1)[-1]
+            self._items.pop(cid, None)
+            payload = {"code": 0, "msg": "", "data": {}}
+        else:
+            raise AssertionError(f"Unexpected request: {method} {uri}")
+
+        return SimpleNamespace(code=0, msg="", raw=_FakeRawResp(payload), success=lambda: True)
+
+
+async def test_slash_command_manager_idempotent_sync_and_prune() -> None:
+    specs = (
+        SlashCommandSpec("ping", "连通检测", "Ping bot", "`/ping`"),
+        SlashCommandSpec("doctor", "系统体检", "Run doctor", "`/doctor`"),
+        SlashCommandSpec("sync", "同步行情", "Sync bars", "`/sync`"),
+    )
+    existing = [
+        {
+            "command_id": "1",
+            "command": "ping",
+            "description": {"default_value": "连通检测", "i18n": {"zh_cn": "连通检测", "en_us": "Ping bot"}},
+            "icon": {"icon_key": "skill_outlined"},
+        },
+        {
+            "command_id": "2",
+            "command": "doctor",
+            "description": {"default_value": "旧描述", "i18n": {"zh_cn": "旧描述", "en_us": "Old"}},
+            "icon": {"icon_key": "skill_outlined"},
+        },
+        {
+            "command_id": "3",
+            "command": "legacy_cmd",
+            "description": {"default_value": "旧命令", "i18n": {"zh_cn": "旧命令"}},
+            "icon": {"icon_key": "skill_outlined"},
+        },
+    ]
+    fake = _FakeSlashClient(initial=existing)
+    mgr = LarkSlashCommandManager(client=fake)
+
+    # Dry-run previews diff without mutating remote state
+    dry = await mgr.sync_commands(specs, prune=True, dry_run=True)
+    assert dry.dry_run is True
+    assert dry.created == ["sync"]
+    assert dry.updated == ["doctor"]
+    assert dry.unchanged == ["ping"]
+    assert dry.deleted == ["legacy_cmd"]
+    assert len(fake.calls) == 1  # only GET
+
+    # Live sync with prune=False creates missing & updates changed, keeps legacy_cmd
+    rep1 = await mgr.sync_commands(specs, prune=False)
+    assert rep1.ok is True
+    assert rep1.created == ["sync"]
+    assert rep1.updated == ["doctor"]
+    assert rep1.unchanged == ["ping"]
+    assert rep1.deleted == []
+
+    # Re-running with prune=True leaves all 3 specs unchanged and removes legacy_cmd
+    rep2 = await mgr.sync_commands(specs, prune=True)
+    assert rep2.created == []
+    assert rep2.updated == []
+    assert set(rep2.unchanged) == {"ping", "doctor", "sync"}
+    assert rep2.deleted == ["legacy_cmd"]
+    assert rep2.remote_total == 3
+
+    # Verify RemoteSlashCommand round-trip
+    listed = await mgr.list_commands()
+    assert len(listed) == 3
+    assert all(isinstance(x, RemoteSlashCommand) for x in listed)
+
+    # Missing scope error surfaces actionable hint
+    denied_mgr = LarkSlashCommandManager(client=_FakeSlashClient(fail_code=99991672))
+    with pytest.raises(SlashCommandApiError) as exc_info:
+        await denied_mgr.list_commands()
+    assert "application:app_slash_command:read" in str(exc_info.value)
+
+
+async def test_cli_aligned_feishu_commands_router_and_cards(tmp_path: Path) -> None:
+    db = StateDatabase(tmp_path / "state.sqlite")
+    db.upsert_catalog_entries(
+        [
+            {"symbol": "700.HK", "market": "HK", "name_zh": "腾讯控股", "name_en": "Tencent", "asset_type": "STOCK"},
+            {"symbol": "600519.SH", "market": "CN", "name_zh": "贵州茅台", "name_en": "Kweichow Moutai", "asset_type": "STOCK"},
+        ]
+    )
+    store = MarketDataStore(tmp_path, db)
+
+    async def _fake_doctor() -> dict:
+        return {
+            "member_id": "123456",
+            "quote_level": "2",
+            "auth_mode": "oauth",
+            "execution_mode": "signal_only",
+            "balances": [{"currency": "HKD", "net_assets": "50000", "total_cash": "50000", "buy_power": "50000"}],
+            "packages": [{"key": "HK_LV1", "name": "港股 LV1", "description": "实时"}],
+            "probe_quotes": [{"symbol": "700.HK", "last_done": "400.0", "volume": 100000, "timestamp": "2026-11-28 10:00:00"}],
+            "quota": {"used": 2, "budget": 380},
+            "disk_usage_mb": 1.25,
+        }
+
+    async def _fake_sync(*, symbols: list[str] | None = None, period: str = "1m", days: int = 15) -> dict:
+        syms = symbols or ["700.HK"]
+        return {
+            "period": period,
+            "days": days,
+            "span_label": f"recent {days}d",
+            "results": [
+                {
+                    "symbol": s,
+                    "cache_hit_only": False,
+                    "fetched_bars": 240,
+                    "total_cached_bars": 1240,
+                    "api_calls": 1,
+                    "new_quota_consumed": False,
+                    "note": "增量同步",
+                }
+                for s in syms
+            ],
+        }
+
+    async def _fake_backtest(*, symbols: list[str], strategy: str = "ema_cross", period: str = "1m", days: int = 15) -> dict:
+        return {
+            "strategy": strategy,
+            "period": period,
+            "days": days,
+            "results": [
+                {
+                    "symbol": s,
+                    "market": "HK",
+                    "bars_count": 500,
+                    "total_return_pct": 3.45,
+                    "buy_hold_return_pct": 1.20,
+                    "sharpe_ratio": 1.85,
+                    "max_drawdown_pct": 1.50,
+                    "win_rate_pct": 66.7,
+                    "closed_round_trips": 3,
+                    "total_fees": 12.5,
+                }
+                for s in symbols
+            ],
+            "missing_symbols": [],
+        }
+
+    async def _fake_catalog_sync(*, markets: str = "CN,HK,US") -> dict:
+        return {"total_catalog_size": 26000, "by_market": {"CN": 5000, "HK": 3000, "US": 18000}, "warnings": []}
+
+    async def _fake_notify_test(sym: str) -> dict:
+        return {"symbol": sym, "outcomes": {"console": True, "feishu_app": True}, "feishu_error": None}
+
+    router = LarkCommandRouter(
+        state_db=db,
+        store=store,
+        quota_budget=380,
+        allowed_open_ids={"ou_admin"},
+        doctor_runner=_fake_doctor,
+        sync_runner=_fake_sync,
+        backtest_runner=_fake_backtest,
+        catalog_syncer=_fake_catalog_sync,
+        notify_tester=_fake_notify_test,
+        watchlist_provider=lambda market=None: {
+            "total_count": 1,
+            "by_market": {"HK": 1, "US": 0, "CN": 0},
+            "items": [{"symbol": "700.HK", "name": "腾讯控股", "market": "HK", "session": "intraday", "cn_hard_locked": False}],
+        },
+        available_strategies=("ema_cross", "vwap_reversion"),
+    )
+
+    doc_card = await router.handle_text_command("/doctor", sender_open_id="ou_admin")
+    assert doc_card is not None and doc_card["schema"] == "2.0" and "123456" in str(doc_card)
+    assert build_doctor_card(await _fake_doctor())["config"]["width_mode"] == "fill"
+
+    q_seed = await router.handle_text_command("/quota seed 700.HK,AAPL.US", sender_open_id="ou_admin")
+    assert q_seed is not None and "已补登 2 个标的" in str(q_seed)
+
+    sync_card = await router.handle_text_command("/sync 700.HK,AAPL.US 5m 30", sender_open_id="ou_admin")
+    assert sync_card is not None and "5m" in sync_card["header"]["title"]["content"]
+    assert "AAPL.US" in str(sync_card)
+    assert build_sync_card(await _fake_sync())["schema"] == "2.0"
+
+    bt_help = await router.handle_text_command("/backtest", sender_open_id="ou_admin")
+    assert bt_help is not None and "vwap_reversion" in str(bt_help)
+
+    bt_card = await router.handle_text_command("/backtest 700.HK vwap_reversion 5m 20", sender_open_id="ou_admin")
+    assert bt_card is not None and "vwap_reversion" in bt_card["header"]["title"]["content"]
+    assert "+3.45%" in str(bt_card)
+    assert build_backtest_card(await _fake_backtest(symbols=["700.HK"]))["schema"] == "2.0"
+
+    cat_search = await router.handle_text_command("/catalog 腾讯", sender_open_id="ou_admin")
+    assert cat_search is not None and "700.HK" in str(cat_search)
+    assert build_catalog_search_card("腾讯", [])["header"]["template"] == "orange"
+
+    cat_sync = await router.handle_text_command("/catalog sync CN,HK", sender_open_id="ou_admin")
+    assert cat_sync is not None and "26,000" in str(cat_sync)
+    assert build_catalog_sync_card(await _fake_catalog_sync())["schema"] == "2.0"
+
+    nt_card = await router.handle_text_command("/notify-test 700.HK", sender_open_id="ou_admin")
+    assert nt_card is not None and "700.HK" in nt_card["header"]["title"]["content"]
+
+    wl_list = await router.handle_text_command("/watchlist list HK", sender_open_id="ou_admin")
+    assert wl_list is not None and "700.HK" in str(wl_list)
+
+
+def test_cli_bot_subcommands_help() -> None:
+    runner = CliRunner()
+    res = runner.invoke(cli_app, ["bot", "--help"])
+    assert res.exit_code == 0
+    assert "sync-commands" in res.output
+    assert "list-commands" in res.output
+    assert "--duration" in res.output

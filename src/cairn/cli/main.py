@@ -51,6 +51,7 @@ from cairn.live.daemon import (
     remove_web_runtime,
     write_web_runtime,
 )
+from cairn.notify.slash_commands import CAIRN_SLASH_COMMANDS
 from cairn.service.ai_service import AiService
 from cairn.service.auth_service import AuthService
 from cairn.service.runtime_manager import RuntimeManager
@@ -76,6 +77,9 @@ app.add_typer(catalog_app, name="catalog")
 
 watchlist_app = typer.Typer(help="管理三地观察池 (universe.yaml)，与 Web 和飞书三端共享", no_args_is_help=True)
 app.add_typer(watchlist_app, name="watchlist")
+
+bot_app = typer.Typer(help="飞书自建应用 WebSocket 机器人与斜杠命令（/）补全同步")
+app.add_typer(bot_app, name="bot")
 
 console = Console()
 
@@ -519,16 +523,28 @@ def notify_test(
         console.print(f"[bold red]飞书自建应用发送失败详情：[/bold red]{res['feishu_error']}")
 
 
-@app.command("bot")
+@bot_app.callback(invoke_without_command=True)
 def bot_cmd(
+    ctx: typer.Context,
     duration: Optional[float] = typer.Option(None, help="可选运行时长（秒），留空常驻运行"),
+    sync_commands: Optional[bool] = typer.Option(
+        None,
+        "--sync-commands/--no-sync-commands",
+        help="启动时自动同步斜杠命令（/）到飞书开放平台（默认跟随 CAIRN_FEISHU_AUTO_SYNC_COMMANDS）",
+    ),
 ) -> None:
-    """独立启动飞书 WebSocket 长连接机器人（无须公网IP；支持 /ping /status /quota /cache /quote 等双向指令）。"""
+    """独立启动飞书 WebSocket 长连接机器人（无须公网IP；支持全部与 CLI 对齐的 / 斜杠指令）。"""
+    if ctx.invoked_subcommand is not None:
+        return
+
     _, _, _, _, rt_mgr = _load_runtime()
 
     async def _run() -> None:
         try:
-            await rt_mgr.start_feishu_bot(allow_interactive_oauth=True)
+            await rt_mgr.start_feishu_bot(
+                allow_interactive_oauth=True,
+                sync_slash_commands=sync_commands,
+            )
         except ValueError as exc:
             console.print(f"[bold red]{exc}[/bold red]")
             raise typer.Exit(code=1) from exc
@@ -541,7 +557,7 @@ def bot_cmd(
             except NotImplementedError:
                 pass
 
-        console.print("[cyan]请在飞书给机器人发 `/ping` 测试连通并获取你的 open_id / chat_id（Ctrl+C 停止）...[/cyan]")
+        console.print("[cyan]请在飞书给机器人发 `/ping` 测试连通，或在聊天框输入 `/` 唤起命令补全（Ctrl+C 停止）...[/cyan]")
         try:
             if duration and duration > 0:
                 await asyncio.wait_for(stop_event.wait(), timeout=duration)
@@ -554,6 +570,89 @@ def bot_cmd(
             console.print("[bold]飞书 WebSocket 机器人已停止。[/bold]")
 
     asyncio.run(_run())
+
+
+@bot_app.command("list-commands")
+def bot_list_commands_cmd() -> None:
+    """查看飞书开放平台已注册的斜杠命令（/）并与本地 CLI 对齐清单对比。"""
+    _, _, _, _, rt_mgr = _load_runtime()
+    try:
+        remote = asyncio.run(rt_mgr.list_feishu_slash_commands())
+    except Exception as exc:
+        console.print(f"[bold red]✗ 获取飞书斜杠命令列表失败：{exc}[/bold red]")
+        raise typer.Exit(code=1) from exc
+
+    remote_by_name = {r.command: r for r in remote}
+    local_names = {s.command for s in CAIRN_SLASH_COMMANDS}
+
+    tbl = Table(title=f"飞书机器人斜杠命令（/）对齐状态 · 远端 {len(remote)} / 本地 {len(CAIRN_SLASH_COMMANDS)}")
+    tbl.add_column("命令", style="bold cyan")
+    tbl.add_column("对应 CLI", style="dim")
+    tbl.add_column("同步状态")
+    tbl.add_column("command_id", style="dim")
+    tbl.add_column("中文说明")
+
+    for spec in CAIRN_SLASH_COMMANDS:
+        rem = remote_by_name.get(spec.command)
+        if rem is None:
+            st = "[yellow]未注册[/yellow]"
+            cid = "-"
+        elif rem.matches_spec(spec):
+            st = "[green]已同步[/green]"
+            cid = rem.command_id
+        else:
+            st = "[orange3]需更新[/orange3]"
+            cid = rem.command_id
+        tbl.add_row(f"/{spec.command}", spec.cli_equivalent or "-", st, cid, spec.description_zh)
+
+    for rem in remote:
+        if rem.command not in local_names:
+            tbl.add_row(
+                f"/{rem.command}",
+                "-",
+                "[magenta]远端多余[/magenta]",
+                rem.command_id,
+                rem.default_value or "-",
+            )
+
+    console.print(tbl)
+    console.print("[dim]提示：执行 `cairn bot sync-commands` 一键注册/更新全部斜杠命令（加 `--prune` 可清理远端多余命令）。[/dim]")
+
+
+@bot_app.command("sync-commands")
+def bot_sync_commands_cmd(
+    prune: bool = typer.Option(False, "--prune", help="删除飞书远端不在 Cairn 清单中的多余斜杠命令"),
+    dry_run: bool = typer.Option(False, "--dry-run", help="仅预览变更，不实际写入飞书"),
+) -> None:
+    """将全部与 CLI 对齐的斜杠命令（/）幂等同步到飞书开放平台，开启聊天框 / 自动补全。"""
+    _, _, _, _, rt_mgr = _load_runtime()
+    try:
+        rep = asyncio.run(rt_mgr.sync_feishu_slash_commands(prune=prune, dry_run=dry_run))
+    except Exception as exc:
+        console.print(f"[bold red]✗ 同步飞书斜杠命令失败：{exc}[/bold red]")
+        raise typer.Exit(code=1) from exc
+
+    prefix = "[DRY-RUN 预览] " if rep.dry_run else ""
+    tbl = Table(title=f"{prefix}飞书斜杠命令（/）同步结果")
+    tbl.add_column("变更项", style="bold cyan")
+    tbl.add_column("数量", justify="right")
+    tbl.add_column("命令列表")
+    tbl.add_row("新增创建", str(len(rep.created)), ", ".join(f"/{c}" for c in rep.created) or "-")
+    tbl.add_row("原地更新", str(len(rep.updated)), ", ".join(f"/{c}" for c in rep.updated) or "-")
+    tbl.add_row("已是最新", str(len(rep.unchanged)), ", ".join(f"/{c}" for c in rep.unchanged) or "-")
+    tbl.add_row("清理删除", str(len(rep.deleted)), ", ".join(f"/{c}" for c in rep.deleted) or "-")
+    console.print(tbl)
+
+    if rep.errors:
+        for cmd_name, err in rep.errors.items():
+            console.print(f"[bold red]✗ /{cmd_name}: {err}[/bold red]")
+        raise typer.Exit(code=1)
+
+    if not rep.dry_run:
+        console.print(
+            "[bold green]✓ 飞书斜杠命令已同步完成！[/bold green]"
+            "（飞书客户端存在约 3~5 分钟本地缓存，等待刷新或重启飞书客户端后，在聊天框敲 `/` 即可补全全部命令。）"
+        )
 
 
 @app.command("monitor")

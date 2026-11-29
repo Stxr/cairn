@@ -90,7 +90,7 @@ cairn/
 │   ├── data/                   # quota.py (SQLite WAL + 双限流 + symbol_catalog), catalog.py (三地目录同步/在线兜底), storage.py (Parquet+DuckDB), syncer.py
 │   ├── strategy/               # base.py + builtins/{vwap_reversion, vpa_breakout, mfi_flow, ai_fusion, ema_cross, rsi_reversion, orb_breakout}.py
 │   ├── backtest/               # market_rules.py, engine.py, metrics.py, grid.py (参数网格寻优)
-│   ├── notify/                 # cards.py (Card 2.0 卡片/原生表格), dispatcher.py, lark_bot.py (lark-oapi + WS)
+│   ├── notify/                 # cards.py (Card 2.0 卡片/原生表格), slash_commands.py (斜杠命令清单与 v7 同步器), dispatcher.py, lark_bot.py (lark-oapi + WS)
 │   ├── execution/              # risk.py (A股硬禁/美股合规), oms.py (幂等下单/TradePush)
 │   ├── live/                   # quote_hub.py (单 WS 预热/实盘落盘/A股延迟告警), daemon.py (后台 start/stop/restart)
 │   ├── service/                # auth_service.py, runtime_manager.py, news_service.py (长桥资讯/社区/市场温度), ai_service.py (LLMProvider 抽象 + GeminiProvider + AiService)
@@ -134,11 +134,12 @@ flowchart TB
 | 能力域 | 共享服务 / 内核 | CLI (`cairn ...`) | Web 工作台 (`cairn web`) | 飞书机器人 |
 | :--- | :--- | :--- | :--- | :--- |
 | **Longbridge 注册与授权** | `AuthService` | `cairn auth register` + 终端拉起浏览器授权 | 弹窗**一键自动注册 + 跳转浏览器授权 + 热生效**（亦支持 Token 模式） | `/status` 查看状态 |
-| **系统全链路体检** | `AuthService.run_doctor()` | `cairn doctor` (Rich 表格) | 「连接与体检」页一键运行，可视化呈现权限包与三地探针 | `/status` 摘要 |
-| **行情同步与配额管理** | `HistorySyncer` + `StateDatabase` | `cairn sync` / `cache` / `quota --seed` | 回测缺失自动 HTTP 同步 + 在线一键同步条 + 配额补登 | `/cache` `/quota` |
-| **历史回测与参数寻优** | `BacktestEngine` + `run_parameter_grid` | `cairn backtest` + HTML 报告 | 回测工作台（K 线/指标/买卖点联动）+ 2D 参数热力图 | — |
-| **实时监控与飞书 WS** | `RuntimeManager` | `cairn monitor` / `cairn bot` / `cairn daemon` | 实时监控看板**一键启停监控与飞书 WS**、查看实时事件流 | `/pause` `/resume` `/status` |
-| **通知通道联调** | `RuntimeManager.send_test_signal()` | `cairn notify-test` | 页面一键「测试通知」并实时展示终端 / macOS / 飞书回执 | 收到测试卡片 |
+| **系统全链路体检** | `AuthService.run_doctor()` | `cairn doctor` (Rich 表格) | 「连接与体检」页一键运行，可视化呈现权限包与三地探针 | `/doctor` 全链路体检卡片 + `/status` 摘要 |
+| **行情同步与配额管理** | `HistorySyncer` + `StateDatabase` | `cairn sync` / `cache` / `quota --seed` | 回测缺失自动 HTTP 同步 + 在线一键同步条 + 配额补登 | `/sync` / `/cache` / `/quota [seed]` |
+| **三地观察池与证券目录** | `WatchlistService` + `catalog.py` | `cairn watchlist` / `cairn catalog` | 页面管理三地观察池 + 在线证券代码检索 | `/watchlist`（兼容 `/watch`）+ `/catalog` |
+| **历史回测与参数寻优** | `BacktestEngine` + `run_parameter_grid` | `cairn backtest` + HTML 报告 | 回测工作台（K 线/指标/买卖点联动）+ 2D 参数热力图 | `/backtest <标的> [策略] [周期] [天数]` |
+| **实时监控与飞书 WS** | `RuntimeManager` | `cairn monitor` / `cairn bot [sync-commands]` / `cairn daemon` | 实时监控看板**一键启停监控与飞书 WS**、查看实时事件流 | `/` 原生斜杠补全 + `/pause` `/resume` `/status` `/quote` |
+| **通知通道联调** | `RuntimeManager.send_test_signal()` | `cairn notify-test` | 页面一键「测试通知」并实时展示终端 / macOS / 飞书回执 | `/notify-test [标的]` + 收到测试卡片 |
 | **AI 模型与推理档位配置** | `AuthService` + `AiService` (`LLMProvider`) | `cairn ai status` / `cairn ai config --model ... --thinking ...` | 「连接与体检」与「资讯与 AI」页可视化配置并热生效 | `/ai` Card 2.0 按钮一键切换并热生效 |
 
 ### 4.2 四项关键工程设计

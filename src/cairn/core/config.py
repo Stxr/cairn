@@ -111,6 +111,7 @@ CAIRN_FEISHU_RECEIVE_ID=
 CAIRN_FEISHU_RECEIVE_ID_TYPE=auto
 CAIRN_FEISHU_DOMAIN=feishu
 CAIRN_FEISHU_WS_ENABLED=true
+CAIRN_FEISHU_AUTO_SYNC_COMMANDS=true
 CAIRN_FEISHU_ALLOWED_OPEN_IDS=
 CAIRN_SIGNAL_COOLDOWN_SECONDS=300
 
@@ -242,6 +243,7 @@ class CairnSettings(BaseSettings):
     cairn_feishu_receive_id_type: str = Field(default="auto", alias="CAIRN_FEISHU_RECEIVE_ID_TYPE")
     cairn_feishu_domain: str = Field(default="feishu", alias="CAIRN_FEISHU_DOMAIN")
     cairn_feishu_ws_enabled: bool = Field(default=True, alias="CAIRN_FEISHU_WS_ENABLED")
+    cairn_feishu_auto_sync_commands: bool = Field(default=True, alias="CAIRN_FEISHU_AUTO_SYNC_COMMANDS")
     cairn_feishu_allowed_open_ids: str = Field(default="", alias="CAIRN_FEISHU_ALLOWED_OPEN_IDS")
     # Optional legacy custom group webhook fallback
     cairn_feishu_webhook_url: str = Field(default="", alias="CAIRN_FEISHU_WEBHOOK_URL")

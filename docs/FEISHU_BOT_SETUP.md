@@ -20,7 +20,9 @@
        "tenant": [
          "im:message:send_as_bot",
          "im:message.p2p_msg:readonly",
-         "im:message.group_at_msg:readonly"
+         "im:message.group_at_msg:readonly",
+         "application:app_slash_command:read",
+         "application:app_slash_command:write"
        ],
        "user": []
      }
@@ -29,6 +31,7 @@
    - `im:message:send_as_bot`（必须：以机器人身份发送消息与信号卡片）
    - `im:message.p2p_msg:readonly`（必须：接收你与机器人的单聊指令）
    - `im:message.group_at_msg:readonly`（可选：在群聊中 `@机器人` 触发指令）
+   - `application:app_slash_command:read` / `application:app_slash_command:write`（推荐：通过官方 OpenAPI `/open-apis/application/v7/app_slash_commands` 自动同步斜杠命令，在飞书聊天输入框敲 `/` 即可弹出与 CLI 对齐的原生命令补全面板）
 4. 在「事件与回调」中：
    - **事件配置**：订阅方式选择 **「使用长连接接收事件（WebSocket）」**，添加事件 `im.message.receive_v1`；
    - **回调配置**：订阅方式同样选择 **「使用长连接接收回调」**，添加回调 `card.action.trigger`（用于信号卡片上的「已知悉 / 静默 1 小时」按钮）。
@@ -67,24 +70,48 @@
 
 ---
 
-## 3. 支持的飞书双向指令与 Card 2.0 卡片交互
+## 3. 聊天框 `/` 斜杠命令自动补全同步
 
-全部指令回复与交易信号均采用 **飞书 Card 2.0 交互卡片**（KPI 指标栏、双列明细、原生多列表格 `table` 与交互按钮）：
+Cairn 接入飞书官方 **App Slash Commands OpenAPI**（`/open-apis/application/v7/app_slash_commands`），将全部与 `cairn` CLI 对齐的命令统一注册到飞书机器人：
 
-### 文本指令（私聊直接发，群聊 `@机器人` 后发）
+- **启动自动同步（默认开启）**：运行 `cairn bot`、`cairn monitor` 或 `cairn daemon start` 时，只要 `.env` 中 `CAIRN_FEISHU_AUTO_SYNC_COMMANDS=true`（默认），系统会自动以幂等方式补齐缺失命令、原地更新描述差异（未变动命令零写请求）。
+- **手动管理与预览**：
+  ```bash
+  cairn bot list-commands              # 对比飞书远端与本地 CLI 清单的同步状态
+  cairn bot sync-commands --dry-run    # 仅预览新增/更新/删除计划
+  cairn bot sync-commands              # 一键幂等注册/更新全部斜杠命令
+  cairn bot sync-commands --prune      # 同步并清理远端不在清单中的多余命令
+  ```
+- **客户端缓存说明**：飞书桌面端（7.70+）与移动端（7.71+）对 `/` 命令面板有约 **3~5 分钟本地缓存**，同步完成后等待缓存刷新或重启飞书客户端，即可在聊天框输入 `/` 看到全部命令补全与中英文说明。
 
-| 指令 | 回复样式与功能 |
-| :--- | :--- |
-| `/ping` | 状态卡片：连通性检测，回显你的 `open_id` 与当前 `chat_id` |
-| `/help` 或 `帮助` | 表格卡片：展示全部可用指令、说明与示例 |
-| `/status` 或 `状态` | KPI 仪表盘卡片：运行模式、配额、缓存体积、实时订阅数，附带 **暂停/恢复推送** 与 **刷新状态** 原地刷新按钮 |
-| `/quota` 或 `配额` | KPI + 原生表格卡片：展示本月免费独立标的配额余量与调用明细 |
-| `/cache` 或 `缓存` | KPI + 原生表格卡片：展示本地 Parquet 分钟线缓存标的、K 线数与覆盖区间 |
-| `/quote <标的>` 或 `行情 <标的>` | 涨跌配色 KPI 卡片：展示最新价、涨跌幅、OHLC、万/亿单位成交量额，附带 **刷新行情** 原地刷新按钮 |
-| `/pause` / `/resume` | 远程暂停或恢复实盘信号推送（本地缓存继续记录），返回最新状态卡片 |
+---
+
+## 4. 支持的飞书双向指令与 Card 2.0 卡片交互
+
+全部指令回复与交易信号均采用 **飞书 Card 2.0 交互卡片**（KPI 指标栏、双列明细、原生多列表格 `table` 与交互按钮），并与 `cairn` CLI 保持一致：
+
+### 文本 / 斜杠指令（聊天框输入 `/` 补全；私聊直接发，群聊 `@机器人` 后发）
+
+| 指令 | 对应 CLI | 回复样式与功能 |
+| :--- | :--- | :--- |
+| `/ping` | `cairn bot` | 状态卡片：连通性检测，回显你的 `open_id` 与当前 `chat_id` |
+| `/help` 或 `帮助` | `cairn --help` | 表格卡片：自动由斜杠命令清单生成，展示全部指令与示例 |
+| `/status` 或 `状态` | `cairn daemon status` | KPI 仪表盘卡片：运行模式、配额、缓存体积、订阅数与 AI 模型，附带 **暂停/恢复推送**、**刷新状态** 与 **AI 配置** 按钮 |
+| `/doctor` 或 `体检` | `cairn doctor` | 全链路体检卡片：Member ID、行情档位、账户资产、权限包与港/美/A 三地实时探针（零历史配额） |
+| `/quote <标的>` 或 `行情 <标的>` | — | 涨跌配色 KPI 卡片：最新价、涨跌幅、OHLC、万/亿单位成交量额，附带 **刷新行情** 原地刷新按钮 |
+| `/cache` 或 `缓存` | `cairn cache` | KPI + 原生表格卡片：展示本地 Parquet 分钟线缓存标的、K 线数与覆盖区间 |
+| `/quota [seed 标的]` 或 `配额` | `cairn quota` | KPI + 原生表格卡片：本月免费独立标的配额余量与明细；支持 `/quota seed 700.HK,AAPL.US` 补登外部标的 |
+| `/sync [标的] [周期] [天数]` 或 `同步` | `cairn sync` | 增量同步卡片：走 HTTP 拉取（绝不抢占单 WS 监控），默认同步观察池 `1m 15d`，如 `/sync 700.HK,AAPL.US 5m 30` |
+| `/backtest <标的> [策略] [周期] [天数]` 或 `回测` | `cairn backtest` | 回测报告卡片：纯本地 Parquet 缓存零未来函数回测（前复权），如 `/backtest 700.HK ema_cross 1m 15`；`/backtest list` 查看策略 |
+| `/watchlist [list\|HK\|US\|CN\|add\|rm]`（兼容 `/watch`） | `cairn watchlist` | 三地观察池卡片：按市场查看或增删观察池标的（原子写入 `universe.yaml`，与 CLI / Web 三端实时共享） |
+| `/catalog <关键词>` / `/catalog sync` | `cairn catalog` | 本地零配额检索 26,000+ 三地证券代码与中英文名，或在线同步全市场目录 |
+| `/ai [模型] [low\|medium\|high\|off]` | `cairn ai` | AI 模型配置卡片：查看或点击按钮一键切换模型与推理思考档位并热生效 |
+| `/notify-test [标的]` | `cairn notify-test` | 发送测试信号，联调终端 + macOS + 飞书交互卡片并返回通道回执 |
+| `/pause` / `/resume` | — | 远程暂停或恢复实盘信号推送（本地缓存继续记录），返回最新状态卡片 |
 
 ### 卡片交互按钮（`card.action.trigger`）
 
 - **信号卡片**：**已知悉**（`ack`）返回确认 Toast；**静默 `<标的>` 1 小时**（`mute_1h`）立即在内存 `SignalDispatcher` 中对该标的静默 3,600 秒。
-- **状态卡片**：**暂停/恢复信号推送**（`toggle_pause`）与 **刷新状态**（`refresh_status`）点击后原地刷新卡片。
+- **状态卡片**：**暂停/恢复信号推送**（`toggle_pause`）、**刷新状态**（`refresh_status`）与 **AI 模型配置**（`open_ai_config`）点击后原地刷新卡片。
+- **AI 配置卡片**：点击模型或推理思考档位按钮（`set_ai_config`）立即持久化至 `~/.cairn/.env` 并热生效。
 - **行情卡片**：**刷新 `<标的>` 行情**（`refresh_quote`）点击后走长桥 HTTP 拉取最新快照并原地刷新卡片。

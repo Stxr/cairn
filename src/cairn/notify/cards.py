@@ -14,6 +14,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from cairn.core.models import Market, Signal, SignalSide
+from cairn.notify.slash_commands import CAIRN_SLASH_COMMANDS
 
 SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 
@@ -262,9 +263,17 @@ def build_ping_card(open_id: str, chat_id: str) -> dict[str, Any]:
 
 
 def build_help_card() -> dict[str, Any]:
+    rows = [
+        {
+            "cmd": f"**/{spec.command}**",
+            "desc": spec.description_zh,
+            "example": spec.example,
+        }
+        for spec in CAIRN_SLASH_COMMANDS
+    ]
     table_el: dict[str, Any] = {
         "tag": "table",
-        "page_size": 10,
+        "page_size": max(len(rows), 10),
         "row_height": "low",
         "header_style": {
             "text_align": "left",
@@ -276,28 +285,18 @@ def build_help_card() -> dict[str, Any]:
         "columns": [
             {"name": "cmd", "display_name": "指令", "data_type": "lark_md", "width": "130px"},
             {"name": "desc", "display_name": "功能说明", "data_type": "text", "width": "auto"},
-            {"name": "example", "display_name": "示例", "data_type": "lark_md", "width": "150px"},
+            {"name": "example", "display_name": "示例", "data_type": "lark_md", "width": "180px"},
         ],
-        "rows": [
-            {"cmd": "**/ping**", "desc": "连通检测与身份 ID 查询", "example": "`/ping`"},
-            {"cmd": "**/status**", "desc": "运行模式、配额与缓存总览", "example": "`/status` 或 `状态`"},
-            {"cmd": "**/quote**", "desc": "港/美/A 三地实时行情卡片", "example": "`/quote AAPL.US`"},
-            {"cmd": "**/cache**", "desc": "本地 Parquet 分钟线缓存清单", "example": "`/cache` 或 `缓存`"},
-            {"cmd": "**/quota**", "desc": "当月免费独立标的配额账本", "example": "`/quota` 或 `配额`"},
-            {"cmd": "**/watch**", "desc": "查看或增删三地观察池 (HK/US/CN)", "example": "`/watch add NVDA.US` / `/watch rm 700.HK`"},
-            {"cmd": "**/ai**", "desc": "查看或一键切换 AI 模型与推理档位", "example": "`/ai` 或 `/ai gemini-4-neon medium`"},
-            {"cmd": "**/pause**", "desc": "暂停实时信号推送（缓存照常）", "example": "`/pause`"},
-            {"cmd": "**/resume**", "desc": "恢复实时信号推送", "example": "`/resume`"},
-        ],
+        "rows": rows,
     }
     return _card_shell(
-        title="Cairn（叠石量化）指令手册",
-        subtitle="私聊直接发送，群聊 @机器人 后发送",
+        title="Cairn（叠石量化）斜杠指令手册",
+        subtitle="聊天框敲 / 即可自动补全 · 与 cairn CLI 对齐 · 群聊请 @机器人 后发送",
         template="blue",
-        tags=[("HK · US · CN", "blue")],
+        tags=[("HK · US · CN", "blue"), (f"{len(rows)} 条指令", "turquoise")],
         elements=[table_el],
         width_mode="fill",
-        summary="Cairn 飞书指令手册",
+        summary="Cairn 飞书斜杠指令手册",
     )
 
 
@@ -469,7 +468,13 @@ def build_cache_card(rows: list[dict[str, Any]], cache_mb: float) -> dict[str, A
     )
 
 
-def build_quota_card(month: str, rows: list[dict[str, Any]], budget: int) -> dict[str, Any]:
+def build_quota_card(
+    month: str,
+    rows: list[dict[str, Any]],
+    budget: int,
+    *,
+    notice: str = "",
+) -> dict[str, Any]:
     used = len(rows)
     remaining = max(budget - used, 0)
     elements: list[dict[str, Any]] = [
@@ -481,6 +486,8 @@ def build_quota_card(month: str, rows: list[dict[str, Any]], budget: int) -> dic
             ]
         )
     ]
+    if notice:
+        elements.append({"tag": "markdown", "content": f"**{notice}**"})
     if rows:
         elements.append(
             {
@@ -670,7 +677,7 @@ def build_watchlist_card(
         elements.append(
             {
                 "tag": "markdown",
-                "content": f"<font color='grey'>仅展示前 {len(preview)} 只，当前观察池共 {total} 只标的。可发送 `/watch HK` / `/watch US` / `/watch CN` 按市场查看。</font>",
+                "content": f"<font color='grey'>仅展示前 {len(preview)} 只，当前观察池共 {total} 只标的。可发送 `/watchlist HK` / `/watchlist US` / `/watchlist CN` 按市场查看。</font>",
                 "text_size": "notation",
             }
         )
@@ -678,7 +685,7 @@ def build_watchlist_card(
     elements.append(
         {
             "tag": "markdown",
-            "content": "<font color='grey'>指令：`/watch add NVDA.US [英伟达]` 添加 · `/watch rm NVDA.US` 移除（与 Web 工作台和 CLI 共享 `universe.yaml`）</font>",
+            "content": "<font color='grey'>指令：`/watchlist add NVDA.US [英伟达]` 添加 · `/watchlist rm NVDA.US` 移除（兼容 `/watch` 简写，与 Web/CLI 共享 `universe.yaml`）</font>",
             "text_size": "notation",
         }
     )
@@ -691,6 +698,343 @@ def build_watchlist_card(
         elements=elements,
         width_mode="fill",
         summary=f"Cairn 观察池共 {total} 只 (HK {hk_cnt} / US {us_cnt} / CN {cn_cnt})",
+    )
+
+
+def build_doctor_card(report: dict[str, Any]) -> dict[str, Any]:
+    """Card 2.0 full system diagnostics report (aligned with `cairn doctor`)."""
+    member_id = str(report.get("member_id") or "-")
+    quote_level = str(report.get("quote_level") or "-")
+    auth_mode = str(report.get("auth_mode") or "-")
+    exec_mode = str(report.get("execution_mode") or "signal_only")
+    quota = report.get("quota") or {}
+    q_used = int(quota.get("used", 0))
+    q_budget = int(quota.get("budget", 380))
+    disk_mb = float(report.get("disk_usage_mb", 0.0) or 0.0)
+
+    fields: list[tuple[str, str]] = [
+        ("认证模式", f"`{auth_mode}`"),
+        ("执行模式", f"`{exec_mode}`（A 股硬锁定只读）"),
+        ("本地分钟线缓存", f"{disk_mb:.2f} MB"),
+        ("已激活行情包", f"{len(report.get('packages') or [])} 个"),
+    ]
+    balances = list(report.get("balances") or [])
+    if balances:
+        bal_parts = [f"{b.get('currency', '')} 净资产 {b.get('net_assets', '-')}" for b in balances[:3]]
+        fields.append(("账户净资产", " · ".join(bal_parts)))
+    elif report.get("balance_warning"):
+        fields.append(("账户资产", "未勾选资产权限或已跳过"))
+
+    elements: list[dict[str, Any]] = [
+        _kpi_row(
+            [
+                ("Member ID", member_id, "blue"),
+                ("行情档位", quote_level, "turquoise"),
+                ("本月免费配额", f"{q_used}/{q_budget}", "green" if q_used < q_budget else "orange"),
+            ]
+        ),
+        _fields_div(fields),
+    ]
+
+    probe_quotes = list(report.get("probe_quotes") or [])
+    if probe_quotes:
+        elements.append(
+            {
+                "tag": "table",
+                "page_size": 10,
+                "row_height": "low",
+                "header_style": {
+                    "text_align": "left",
+                    "text_size": "normal",
+                    "background_style": "grey",
+                    "bold": True,
+                    "lines": 1,
+                },
+                "columns": [
+                    {"name": "symbol", "display_name": "探针标的", "data_type": "lark_md", "width": "110px"},
+                    {"name": "last", "display_name": "最新价", "data_type": "text", "width": "95px"},
+                    {"name": "vol", "display_name": "成交量(原值)", "data_type": "text", "width": "110px"},
+                    {"name": "ts", "display_name": "最新时间", "data_type": "text", "width": "auto"},
+                ],
+                "rows": [
+                    {
+                        "symbol": f"**{q.get('symbol', '')}**",
+                        "last": str(q.get("last_done", "-")),
+                        "vol": f"{int(q.get('volume', 0)):,}",
+                        "ts": str(q.get("timestamp", "-"))[:19],
+                    }
+                    for q in probe_quotes[:10]
+                ],
+            }
+        )
+
+    packages = list(report.get("packages") or [])
+    if packages:
+        pkg_names = " · ".join(str(p.get("name") or p.get("key") or "") for p in packages[:8])
+        elements.append(
+            {
+                "tag": "markdown",
+                "content": f"<font color='grey'>已激活行情权限：{pkg_names}</font>",
+                "text_size": "notation",
+            }
+        )
+
+    return _card_shell(
+        title="Cairn 系统全链路体检报告",
+        subtitle="账户档位 · 免费行情权限 · 港/美/A 三地探针（零历史配额消耗）",
+        template="green",
+        tags=[("HEALTHY", "green"), (exec_mode.upper(), "neutral")],
+        elements=elements,
+        width_mode="fill",
+        summary=f"Cairn 体检通过 · Quote Level {quote_level} · 配额 {q_used}/{q_budget}",
+    )
+
+
+def build_sync_card(summary: dict[str, Any]) -> dict[str, Any]:
+    """Card 2.0 historical K-line sync result (aligned with `cairn sync`)."""
+    rows = list(summary.get("results") or [])
+    period = str(summary.get("period", "1m"))
+    span_label = str(summary.get("span_label", ""))
+    total_fetched = sum(int(r.get("fetched_bars", 0)) for r in rows)
+    total_calls = sum(int(r.get("api_calls", 0)) for r in rows)
+    new_quota = sum(1 for r in rows if r.get("new_quota_consumed"))
+    err_count = sum(1 for r in rows if r.get("error"))
+
+    elements: list[dict[str, Any]] = [
+        _kpi_row(
+            [
+                ("同步标的数", str(len(rows)), "blue"),
+                ("本次拉取 K 线", f"{total_fetched:,}", "turquoise"),
+                ("API 次数 / 新配额", f"{total_calls} / +{new_quota}", "orange" if err_count else "green"),
+            ]
+        )
+    ]
+    if rows:
+        elements.append(
+            {
+                "tag": "table",
+                "page_size": 15,
+                "row_height": "low",
+                "header_style": {
+                    "text_align": "left",
+                    "text_size": "normal",
+                    "background_style": "grey",
+                    "bold": True,
+                    "lines": 1,
+                },
+                "columns": [
+                    {"name": "symbol", "display_name": "标的", "data_type": "lark_md", "width": "105px"},
+                    {"name": "status", "display_name": "状态", "data_type": "text", "width": "65px"},
+                    {"name": "fetched", "display_name": "本次拉取", "data_type": "text", "width": "80px"},
+                    {"name": "total", "display_name": "本地总条", "data_type": "text", "width": "85px"},
+                    {"name": "note", "display_name": "备注", "data_type": "text", "width": "auto"},
+                ],
+                "rows": [
+                    {
+                        "symbol": f"**{r.get('symbol', '')}**",
+                        "status": "ERR" if r.get("error") else ("HIT" if r.get("cache_hit_only") else "SYNC"),
+                        "fetched": f"+{int(r.get('fetched_bars', 0)):,}",
+                        "total": f"{int(r.get('total_cached_bars', 0)):,}",
+                        "note": str(r.get("error") or r.get("note") or "-")[:80],
+                    }
+                    for r in rows[:20]
+                ],
+            }
+        )
+
+    return _card_shell(
+        title=f"Cairn 历史行情同步完成 · {period}",
+        subtitle=span_label or "HTTP 增量拉取 · 不占用实盘行情 WebSocket",
+        template="orange" if err_count else "blue",
+        tags=[(period, "blue"), ("HTTP PULL", "turquoise")],
+        elements=elements,
+        width_mode="fill",
+        summary=f"同步 {len(rows)} 标的 ({period}) · +{total_fetched:,} 根 K 线",
+    )
+
+
+def build_backtest_card(summary: dict[str, Any]) -> dict[str, Any]:
+    """Card 2.0 local-cache backtest report (aligned with `cairn backtest`)."""
+    results = list(summary.get("results") or [])
+    missing = list(summary.get("missing_symbols") or [])
+    strategy = str(summary.get("strategy", "ema_cross"))
+    period = str(summary.get("period", "1m"))
+    days = int(summary.get("days", 15))
+
+    if results:
+        avg_ret = sum(float(r.get("total_return_pct", 0.0)) for r in results) / len(results)
+        avg_sharpe = sum(float(r.get("sharpe_ratio", 0.0)) for r in results) / len(results)
+        worst_dd = max(float(r.get("max_drawdown_pct", 0.0)) for r in results)
+        ret_color = "green" if avg_ret >= 0 else "red"
+        elements: list[dict[str, Any]] = [
+            _kpi_row(
+                [
+                    ("平均策略收益" if len(results) > 1 else "策略收益", f"{avg_ret:+.2f}%", ret_color),
+                    ("平均夏普" if len(results) > 1 else "夏普比率", f"{avg_sharpe:.2f}", "blue"),
+                    ("最大回撤", f"-{worst_dd:.2f}%", "red" if worst_dd > 5 else "orange"),
+                ]
+            ),
+            {
+                "tag": "table",
+                "page_size": 12,
+                "row_height": "low",
+                "header_style": {
+                    "text_align": "left",
+                    "text_size": "normal",
+                    "background_style": "grey",
+                    "bold": True,
+                    "lines": 1,
+                },
+                "columns": [
+                    {"name": "symbol", "display_name": "标的", "data_type": "lark_md", "width": "100px"},
+                    {"name": "ret", "display_name": "策略收益", "data_type": "text", "width": "85px"},
+                    {"name": "bh", "display_name": "买入持有", "data_type": "text", "width": "85px"},
+                    {"name": "sharpe", "display_name": "夏普", "data_type": "text", "width": "60px"},
+                    {"name": "dd", "display_name": "最大回撤", "data_type": "text", "width": "80px"},
+                    {"name": "win", "display_name": "胜率(笔数)", "data_type": "text", "width": "auto"},
+                ],
+                "rows": [
+                    {
+                        "symbol": f"**{r['symbol']}**",
+                        "ret": f"{float(r['total_return_pct']):+.2f}%",
+                        "bh": f"{float(r['buy_hold_return_pct']):+.2f}%",
+                        "sharpe": f"{float(r['sharpe_ratio']):.2f}",
+                        "dd": f"-{float(r['max_drawdown_pct']):.2f}%",
+                        "win": f"{float(r['win_rate_pct']):.1f}% ({int(r['closed_round_trips'])})",
+                    }
+                    for r in results[:15]
+                ],
+            },
+        ]
+        template = "green" if avg_ret >= 0 else "red"
+    else:
+        elements = [
+            {
+                "tag": "markdown",
+                "content": "本地缓存中未找到对应 K 线数据，请先发送 `/sync <标的>` 增量拉取历史行情。",
+            }
+        ]
+        template = "orange"
+
+    if missing:
+        elements.append(
+            {
+                "tag": "markdown",
+                "content": f"<font color='grey'>无本地缓存已跳过：{', '.join(missing)}（可先执行 `/sync {','.join(missing)} {period} {days}`）</font>",
+                "text_size": "notation",
+            }
+        )
+
+    return _card_shell(
+        title=f"Cairn 本地缓存回测 · {strategy}",
+        subtitle=f"周期 {period} · 近 {days} 天 · 零未来函数 · 前复权",
+        template=template,
+        tags=[(strategy, "blue"), (f"{period} · {days}d", "turquoise")],
+        elements=elements,
+        width_mode="fill",
+        summary=f"回测 {strategy} ({len(results)} 标的)",
+    )
+
+
+def build_catalog_search_card(query: str, hits: list[dict[str, Any]]) -> dict[str, Any]:
+    """Card 2.0 local security catalog search results (aligned with `cairn catalog search`)."""
+    elements: list[dict[str, Any]] = []
+    if hits:
+        elements.append(
+            {
+                "tag": "table",
+                "page_size": 15,
+                "row_height": "low",
+                "header_style": {
+                    "text_align": "left",
+                    "text_size": "normal",
+                    "background_style": "grey",
+                    "bold": True,
+                    "lines": 1,
+                },
+                "columns": [
+                    {"name": "symbol", "display_name": "代码", "data_type": "lark_md", "width": "110px"},
+                    {"name": "market", "display_name": "市场", "data_type": "text", "width": "60px"},
+                    {"name": "name_zh", "display_name": "中文名", "data_type": "text", "width": "130px"},
+                    {"name": "name_en", "display_name": "英文名", "data_type": "text", "width": "auto"},
+                    {"name": "asset_type", "display_name": "类型", "data_type": "text", "width": "70px"},
+                ],
+                "rows": [
+                    {
+                        "symbol": f"**{h.get('symbol', '')}**",
+                        "market": str(h.get("market", "")),
+                        "name_zh": str(h.get("name_zh", "") or "—"),
+                        "name_en": str(h.get("name_en", "") or "—"),
+                        "asset_type": str(h.get("asset_type", "") or "-"),
+                    }
+                    for h in hits[:15]
+                ],
+            }
+        )
+        elements.append(
+            {
+                "tag": "markdown",
+                "content": "<font color='grey'>提示：发送 `/quote <代码>` 查实时行情，或 `/watchlist add <代码>` 加入观察池。</font>",
+                "text_size": "notation",
+            }
+        )
+    else:
+        elements.append(
+            {
+                "tag": "markdown",
+                "content": f"本地证券目录未命中 `{query}`，可先发送 `/catalog sync` 同步港/美/A 全市场目录（零配额）。",
+            }
+        )
+
+    return _card_shell(
+        title=f"Cairn 证券目录检索 · {query}",
+        subtitle=f"命中 {len(hits)} 条 · 港股 / 美股 / A 股本地零配额检索",
+        template="blue" if hits else "orange",
+        tags=[(f"{len(hits)} 条结果", "blue")],
+        elements=elements,
+        width_mode="fill",
+        summary=f"目录检索 '{query}' 命中 {len(hits)} 条",
+    )
+
+
+def build_catalog_sync_card(summary: dict[str, Any]) -> dict[str, Any]:
+    """Card 2.0 security catalog sync summary (aligned with `cairn catalog sync`)."""
+    by_mkt = summary.get("by_market") or {}
+    total = int(summary.get("total_catalog_size", 0))
+    warnings = list(summary.get("warnings") or [])
+
+    elements: list[dict[str, Any]] = [
+        _kpi_row(
+            [
+                ("A 股 CN", f"{int(by_mkt.get('CN', 0)):,}", "blue"),
+                ("港股 HK", f"{int(by_mkt.get('HK', 0)):,}", "turquoise"),
+                ("美股 US", f"{int(by_mkt.get('US', 0)):,}", "green"),
+            ]
+        )
+    ]
+    if warnings:
+        elements.append(
+            {
+                "tag": "markdown",
+                "content": "**警告**\n" + "\n".join(f"- {w}" for w in warnings[:5]),
+            }
+        )
+    elements.append(
+        {
+            "tag": "markdown",
+            "content": "<font color='grey'>本地全市场目录已更新（零 Longbridge 配额消耗），现在可用 `/catalog <名称或代码>` 快速检索。</font>",
+            "text_size": "notation",
+        }
+    )
+
+    return _card_shell(
+        title="Cairn 三地证券目录同步完成",
+        subtitle=f"本地累计收录 {total:,} 条证券代码与中英文名称",
+        template="orange" if warnings else "green",
+        tags=[(f"共 {total:,} 条", "green")],
+        elements=elements,
+        width_mode="default",
+        summary=f"证券目录同步完成，共 {total:,} 条",
     )
 
 
