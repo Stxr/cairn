@@ -585,7 +585,7 @@ export function GlobalMarketsView({
   }, [snapshot]);
 
   const hasMacroDashboardData =
-    (!asOfDate && orderedTemps.length > 0) ||
+    orderedTemps.length > 0 ||
     sentimentGauges.length > 0 ||
     macroRatios.length > 0;
 
@@ -1435,8 +1435,8 @@ export function GlobalMarketsView({
 
             return (
               <div className="space-y-3">
-                {/* Row 1: HK / US / CN Market Temperature Progress Cards (live mode, clickable for 3Y chart!) */}
-                {!asOfDate && orderedTemps.length > 0 && (
+                {/* Row 1: HK / US / CN Market Temperature Progress Cards (live & historical as_of, clickable for 3Y chart!) */}
+                {orderedTemps.length > 0 && (
                   <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
                     {orderedTemps.map((t) => {
                       const macroId = `TEMP_${t.market}`;

@@ -798,3 +798,43 @@ def test_ai_auto_backtest_verification_and_forward_accuracy_history(tmp_path: Pa
     assert by_id["bear_test_001"]["evaluation"]["status"] == "MISS"
     assert by_id["bear_test_001"]["evaluation"]["directional_return_pct"] == -5.0
     assert by_id["neut_test_001"]["evaluation"]["status"] == "NEUTRAL"
+
+
+async def test_market_temperatures_as_of_historical_lookup() -> None:
+    """Historical timeline snapshots (as_of) should populate HK/US/CN market temperatures from history."""
+    from cairn.service.news_service import NewsService
+
+    svc = NewsService(auth_service=None)  # type: ignore[arg-type]
+
+    history_by_market = {
+        Market.HK: [
+            {"date": "2026-11-25", "temperature": 52, "valuation": 34, "sentiment": 70, "description": ""},
+            {"date": "2026-11-26", "temperature": 57, "valuation": 36, "sentiment": 78, "description": "适中且保持稳定"},
+            {"date": "2026-11-27", "temperature": 61, "valuation": 39, "sentiment": 82, "description": "适中偏暖"},
+        ],
+        Market.US: [
+            {"date": "2026-11-24", "temperature": 49, "valuation": 30, "sentiment": 68, "description": ""},
+            {"date": "2026-11-27", "temperature": 54, "valuation": 31, "sentiment": 78, "description": "适中且逐渐上升"},
+        ],
+        Market.CN: [
+            {"date": "2026-11-26", "temperature": 76, "valuation": 60, "sentiment": 85, "description": ""},
+        ],
+    }
+
+    async def _fake_hist(market: Market, *, days: int = 1095, force_refresh: bool = False):
+        return history_by_market[market]
+
+    svc.get_market_temperature_history = _fake_hist  # type: ignore[method-assign]
+
+    snap = await svc.get_market_temperatures(as_of="2026-11-26")
+    assert set(snap.keys()) == {"HK", "US", "CN"}
+    assert snap["HK"]["temperature"] == 57
+    assert snap["HK"]["description"] == "适中且保持稳定"
+    assert snap["HK"]["timestamp"] == "2026-11-26T00:00:00+00:00"
+    # US has no 11-26 record -> falls back to latest <= 11-26 (11-24) with non-empty regime label
+    assert snap["US"]["temperature"] == 49
+    assert snap["US"]["timestamp"] == "2026-11-24T00:00:00+00:00"
+    assert snap["US"]["description"] == "适中区间"
+    # CN 76 -> fallback description "偏热区间"
+    assert snap["CN"]["temperature"] == 76
+    assert snap["CN"]["description"] == "偏热区间"

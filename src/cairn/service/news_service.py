@@ -61,6 +61,16 @@ def _serialize_content_item(item: Any, kind: str) -> dict[str, Any]:
     }
 
 
+def _temperature_fallback_desc(temp: int) -> str:
+    if temp >= 75:
+        return "偏热区间"
+    if temp >= 55:
+        return "适中偏暖"
+    if temp >= 35:
+        return "适中区间"
+    return "偏冷区间"
+
+
 def _serialize_market_temp(market: Market, temp: Any) -> dict[str, Any]:
     return {
         "market": market.value,
@@ -156,10 +166,40 @@ class NewsService:
         self,
         *,
         markets: tuple[Market, ...] = (Market.HK, Market.US, Market.CN),
+        as_of: str | None = None,
         force_refresh: bool = False,
     ) -> dict[str, dict[str, Any]]:
+        if as_of:
+            target_date = as_of.strip()[:10]
+            out: dict[str, dict[str, Any]] = {}
+            for m in markets:
+                try:
+                    hist = await self.get_market_temperature_history(
+                        m,
+                        days=1095,
+                        force_refresh=force_refresh,
+                    )
+                except Exception:
+                    continue
+                picked: dict[str, Any] | None = None
+                for rec in reversed(hist):
+                    if str(rec.get("date", "")) <= target_date:
+                        picked = rec
+                        break
+                if picked is not None:
+                    temp_val = int(picked.get("temperature", 0) or 0)
+                    out[m.value] = {
+                        "market": m.value,
+                        "temperature": temp_val,
+                        "valuation": int(picked.get("valuation", 0) or 0),
+                        "sentiment": int(picked.get("sentiment", 0) or 0),
+                        "description": str(picked.get("description") or _temperature_fallback_desc(temp_val)),
+                        "timestamp": f"{picked['date']}T00:00:00+00:00",
+                    }
+            return out
+
         now = time.monotonic()
-        out: dict[str, dict[str, Any]] = {}
+        out = {}
         missing: list[Market] = []
         for m in markets:
             cached = self._temp_cache.get(m.value)

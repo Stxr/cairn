@@ -1292,9 +1292,12 @@ def create_app(
         force_refresh: bool = Query(default=False),
     ) -> dict[str, Any]:
         temps: dict[str, Any] = {}
-        if not as_of and auth_svc.get_status().get("ready"):
+        if auth_svc.get_status().get("ready"):
             try:
-                temps = await news_svc.get_market_temperatures(force_refresh=force_refresh)
+                temps = await news_svc.get_market_temperatures(
+                    as_of=as_of,
+                    force_refresh=force_refresh,
+                )
             except Exception:
                 temps = {}
         try:
