@@ -1,3 +1,4 @@
+import { formatInTimeZone } from "./date";
 import type {
   AdjustMode,
   AiAnalysisResponse,
@@ -516,22 +517,7 @@ export const api = {
 };
 
 export function formatIsoShort(iso: string | null | undefined, tz?: string): string {
-  if (!iso) return "—";
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return iso;
-  try {
-    return new Intl.DateTimeFormat("zh-CN", {
-      timeZone: tz,
-      year: "numeric",
-      month: "2-digit",
-      day: "2-digit",
-      hour: "2-digit",
-      minute: "2-digit",
-      hour12: false,
-    }).format(d);
-  } catch {
-    return iso.slice(0, 16).replace("T", " ");
-  }
+  return formatInTimeZone(iso, tz, "YYYY/MM/DD HH:mm");
 }
 
 export function formatSignedPct(v: number, digits = 2): string {

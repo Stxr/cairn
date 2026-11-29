@@ -11,12 +11,16 @@ import {
 } from "lucide-react";
 import { EquityDrawdownChart } from "../components/charts/EquityDrawdownChart";
 import { KlineChart } from "../components/charts/KlineChart";
-import { DateRangePicker } from "../components/ui/DatePicker";
 import { HelpPopover } from "../components/ui/HelpPopover";
 import { KpiCard } from "../components/ui/KpiCard";
 import { NumberInput } from "../components/ui/NumberInput";
 import { Select, type SelectOption } from "../components/ui/Select";
 import { SymbolInput } from "../components/ui/SymbolInput";
+import {
+  CustomDateRangeRow,
+  TimeWindowSelect,
+  resolveTimeWindowQuery,
+} from "../components/ui/TimeWindowControls";
 import { toast } from "../components/ui/Toast";
 import { api, formatIsoShort, formatMoney, formatSignedPct } from "../lib/api";
 import {
@@ -248,7 +252,8 @@ export function PortfolioBacktestView({
       toast.error("请至少配置一个有效标的且权重 > 0");
       return;
     }
-    if (daysPreset === "custom" && !startDate) {
+    const windowQuery = resolveTimeWindowQuery(daysPreset, startDate, endDate);
+    if (!windowQuery.valid) {
       toast.warning("自定义区间请先选择起始日期");
       return;
     }
@@ -258,8 +263,6 @@ export function PortfolioBacktestView({
 
     setLoading(true);
     try {
-      const daysVal =
-        daysPreset === "all" || daysPreset === "custom" ? null : Number(daysPreset);
       const data = await api.runPortfolioBacktest({
         allocations: targetAllocs,
         period,
@@ -267,9 +270,9 @@ export function PortfolioBacktestView({
         params: effParams,
         rebalance_days: rebalanceDays,
         cash_yield_annual: cashYield,
-        start: daysPreset === "custom" && startDate ? startDate : null,
-        end: daysPreset === "custom" && endDate ? endDate : null,
-        days: daysVal,
+        start: windowQuery.start,
+        end: windowQuery.end,
+        days: windowQuery.days,
         capital,
         slippage_bps: slippageBps,
         adjust,
@@ -571,16 +574,14 @@ export function PortfolioBacktestView({
           {/* Portfolio Execution Params */}
           <div className="border-t border-slate-800/80 pt-3.5 space-y-2.5">
             <div className="grid grid-cols-2 gap-2">
-              <div>
-                <label className="block text-[11px] text-slate-400 mb-1">回测窗口</label>
-                <Select
-                  value={daysPreset}
-                  options={DAYS_OPTIONS}
-                  onChange={(v) => setPref("daysPreset", v)}
-                  buttonClassName="px-2.5 py-1.5"
-                  ariaLabel="回测窗口"
-                />
-              </div>
+              <TimeWindowSelect
+                label="回测窗口"
+                labelClassName="block text-[11px] text-slate-400 mb-1"
+                value={daysPreset}
+                options={DAYS_OPTIONS}
+                onChange={(v) => setPref("daysPreset", v)}
+                ariaLabel="回测窗口"
+              />
               <div>
                 <label className="block text-[11px] text-slate-400 mb-1">K 线周期</label>
                 <Select
@@ -593,16 +594,12 @@ export function PortfolioBacktestView({
               </div>
             </div>
 
-            {daysPreset === "custom" && (
-              <div>
-                <label className="block text-[11px] text-slate-400 mb-1">自定义起止区间</label>
-                <DateRangePicker
-                  startDate={startDate}
-                  endDate={endDate}
-                  onChange={(s, e) => updatePrefs({ startDate: s, endDate: e })}
-                />
-              </div>
-            )}
+            <CustomDateRangeRow
+              visible={daysPreset === "custom"}
+              startDate={startDate}
+              endDate={endDate}
+              onChange={(s, e) => updatePrefs({ startDate: s, endDate: e })}
+            />
 
             <div className="grid grid-cols-2 gap-2">
               <div>

@@ -14,11 +14,15 @@ import {
 import { EChartBox } from "../components/charts/EChartBox";
 import { EquityDrawdownChart } from "../components/charts/EquityDrawdownChart";
 import { KlineChart } from "../components/charts/KlineChart";
-import { DateRangePicker } from "../components/ui/DatePicker";
 import { HelpPopover } from "../components/ui/HelpPopover";
 import { NumberInput } from "../components/ui/NumberInput";
 import { Select, type SelectOption } from "../components/ui/Select";
 import { SymbolInput, SymbolMultiInput } from "../components/ui/SymbolInput";
+import {
+  CustomDateRangeRow,
+  TimeWindowSelect,
+  resolveTimeWindowQuery,
+} from "../components/ui/TimeWindowControls";
 import { api, formatMoney, formatSignedPct, marketBadgeStyle } from "../lib/api";
 import {
   BACKTEST_ADJUST_OPTIONS,
@@ -247,15 +251,15 @@ export function StrategyCompareView({
       const seq = ++inspectSeqRef.current;
       setInspectLoading(true);
       try {
-        const daysVal = daysPreset === "all" || daysPreset === "custom" ? null : Number(daysPreset);
+        const windowQuery = resolveTimeWindowQuery(daysPreset, startDate, endDate);
         const res = await api.runBacktest({
           symbol: target.symbol,
           period: target.period,
           strategy_type: target.strategyType,
           params: target.params,
-          start: daysPreset === "custom" && startDate ? startDate : null,
-          end: daysPreset === "custom" && endDate ? endDate : null,
-          days: daysVal,
+          start: windowQuery.start,
+          end: windowQuery.end,
+          days: windowQuery.days,
           capital,
           slippage_bps: slippageBps,
           adjust,
@@ -287,7 +291,8 @@ export function StrategyCompareView({
       setError("请至少勾选 1 个策略参与横向对比。");
       return;
     }
-    if (daysPreset === "custom" && !startDate) {
+    const windowQuery = resolveTimeWindowQuery(daysPreset, startDate, endDate);
+    if (!windowQuery.valid) {
       setError("自定义区间请先选择起始日期。");
       return;
     }
@@ -295,15 +300,14 @@ export function StrategyCompareView({
     setError(null);
     inspectCacheRef.current.clear();
     try {
-      const daysVal = daysPreset === "all" || daysPreset === "custom" ? null : Number(daysPreset);
       const res = await api.compareStrategies({
         symbol: sym,
         period,
         strategy_types: selectedStrategies,
         metric: compareMetric,
-        start: daysPreset === "custom" && startDate ? startDate : null,
-        end: daysPreset === "custom" && endDate ? endDate : null,
-        days: daysVal,
+        start: windowQuery.start,
+        end: windowQuery.end,
+        days: windowQuery.days,
         capital,
         slippage_bps: slippageBps,
         adjust,
@@ -351,7 +355,8 @@ export function StrategyCompareView({
       setError("请先添加至少 1 只待对比标的。");
       return;
     }
-    if (daysPreset === "custom" && !startDate) {
+    const windowQuery = resolveTimeWindowQuery(daysPreset, startDate, endDate);
+    if (!windowQuery.valid) {
       setError("自定义区间请先选择起始日期。");
       return;
     }
@@ -359,16 +364,15 @@ export function StrategyCompareView({
     setError(null);
     inspectCacheRef.current.clear();
     try {
-      const daysVal = daysPreset === "all" || daysPreset === "custom" ? null : Number(daysPreset);
       const res = await api.runBacktestBatch({
         symbols: targets,
         period,
         strategy_type: pickedStrategy,
         params: pickedParams,
         metric: compareMetric,
-        start: daysPreset === "custom" && startDate ? startDate : null,
-        end: daysPreset === "custom" && endDate ? endDate : null,
-        days: daysVal,
+        start: windowQuery.start,
+        end: windowQuery.end,
+        days: windowQuery.days,
         capital,
         slippage_bps: slippageBps,
         adjust,
@@ -583,16 +587,14 @@ export function StrategyCompareView({
               ariaLabel="K 线周期"
             />
           </div>
-          <div>
-            <label className="block text-[10px] text-slate-400 mb-1">回测窗口</label>
-            <Select
-              value={daysPreset}
-              options={DAYS_OPTIONS}
-              onChange={(v) => setPref("daysPreset", v)}
-              buttonClassName="px-2.5 py-1.5"
-              ariaLabel="回测窗口"
-            />
-          </div>
+          <TimeWindowSelect
+            label="回测窗口"
+            labelClassName="block text-[10px] text-slate-400 mb-1"
+            value={daysPreset}
+            options={DAYS_OPTIONS}
+            onChange={(v) => setPref("daysPreset", v)}
+            ariaLabel="回测窗口"
+          />
           <div>
             <label className="block text-[10px] text-slate-400 mb-1">复权口径</label>
             <Select
@@ -640,17 +642,14 @@ export function StrategyCompareView({
           </div>
         </div>
 
-        {daysPreset === "custom" && (
-          <div className="flex flex-wrap items-center gap-3 rounded-lg border border-slate-800 bg-slate-900/50 px-3 py-2">
-            <span className="text-[11px] font-medium text-slate-400">自定义回测区间</span>
-            <DateRangePicker
-              className="w-64"
-              startDate={startDate}
-              endDate={endDate}
-              onChange={(s, e) => updatePrefs({ startDate: s, endDate: e })}
-            />
-          </div>
-        )}
+        <CustomDateRangeRow
+          visible={daysPreset === "custom"}
+          layout="bar"
+          label="自定义回测区间"
+          startDate={startDate}
+          endDate={endDate}
+          onChange={(s, e) => updatePrefs({ startDate: s, endDate: e })}
+        />
 
         {/* Mode-Specific Control Panel */}
         {mode === "strategies" ? (

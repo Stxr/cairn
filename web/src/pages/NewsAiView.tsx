@@ -24,6 +24,7 @@ import { Alert } from "../components/ui/Alert";
 import { Select } from "../components/ui/Select";
 import { SymbolInput } from "../components/ui/SymbolInput";
 import { toast } from "../components/ui/Toast";
+import { usePersistedRecord } from "../hooks/usePersistedState";
 import {
   api,
   cleanLongbridgeText,
@@ -70,6 +71,39 @@ function tempBarColor(temp: number): string {
   return "bg-emerald-400";
 }
 
+const INTEL_PREFS_STORAGE_KEY = "cairn.intel.prefs.v1";
+
+interface IntelPrefs {
+  subView: "intel" | "macro_csi300";
+  feedTab: "news" | "topics";
+  aiPeriod: Period;
+  historyScope: "all" | "symbol";
+}
+
+const DEFAULT_INTEL_PREFS: IntelPrefs = {
+  subView: "intel",
+  feedTab: "news",
+  aiPeriod: "5m",
+  historyScope: "all",
+};
+
+const VALID_AI_PERIODS = new Set<Period>(["1m", "5m", "15m", "30m", "1h", "day"]);
+
+function sanitizeIntelPrefs(raw: unknown): Partial<IntelPrefs> {
+  if (!raw || typeof raw !== "object") return {};
+  const obj = raw as Record<string, unknown>;
+  const out: Partial<IntelPrefs> = {};
+  if (obj.subView === "intel" || obj.subView === "macro_csi300") out.subView = obj.subView;
+  if (obj.feedTab === "news" || obj.feedTab === "topics") out.feedTab = obj.feedTab;
+  if (typeof obj.aiPeriod === "string" && VALID_AI_PERIODS.has(obj.aiPeriod as Period)) {
+    out.aiPeriod = obj.aiPeriod as Period;
+  }
+  if (obj.historyScope === "all" || obj.historyScope === "symbol") {
+    out.historyScope = obj.historyScope;
+  }
+  return out;
+}
+
 export function NewsAiView({
   cacheItems,
   universeSymbols,
@@ -83,20 +117,27 @@ export function NewsAiView({
   const [symbol, setSymbol] = useState<string>(
     () => universeSymbols[0]?.symbol ?? cacheItems[0]?.symbol ?? "700.HK"
   );
-  const [subView, setSubView] = useState<"intel" | "macro_csi300">("intel");
-  const [feedTab, setFeedTab] = useState<"news" | "topics">("news");
+  const { prefs: intelPrefs, setPref: setIntelPref } = usePersistedRecord<IntelPrefs>(
+    INTEL_PREFS_STORAGE_KEY,
+    DEFAULT_INTEL_PREFS,
+    sanitizeIntelPrefs
+  );
+  const { subView, feedTab, aiPeriod, historyScope } = intelPrefs;
+  const setSubView = (v: "intel" | "macro_csi300") => setIntelPref("subView", v);
+  const setFeedTab = (v: "news" | "topics") => setIntelPref("feedTab", v);
+  const setAiPeriod = (v: Period) => setIntelPref("aiPeriod", v);
+  const setHistoryScope = (v: "all" | "symbol") => setIntelPref("historyScope", v);
+
   const [intel, setIntel] = useState<SymbolIntelResponse | null>(null);
   const [intelLoading, setIntelLoading] = useState(false);
   const [intelError, setIntelError] = useState<string | null>(null);
 
-  const [aiPeriod, setAiPeriod] = useState<Period>("5m");
   const [aiModel, setAiModel] = useState<string>(aiStatus?.model ?? "gemini-4-neon");
   const [aiThinking, setAiThinking] = useState<string>(aiStatus?.thinking_level ?? "medium");
   const [savingDefault, setSavingDefault] = useState(false);
   const [analysis, setAnalysis] = useState<AiAnalysisResponse | null>(null);
   const [aiLoading, setAiLoading] = useState(false);
 
-  const [historyScope, setHistoryScope] = useState<"all" | "symbol">("all");
   const [historyData, setHistoryData] = useState<AiHistoryResponse | null>(null);
   const [historyLoading, setHistoryLoading] = useState(false);
 

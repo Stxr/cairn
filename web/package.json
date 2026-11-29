@@ -10,7 +10,9 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
+    "ahooks": "^3.11.0",
     "clsx": "^2.1.1",
+    "dayjs": "^1.11.23",
     "echarts": "^5.6.0",
     "lightweight-charts": "^5.0.0",
     "lucide-react": "^0.511.0",

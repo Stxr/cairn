@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useInterval, useKeyPress, useResponsive } from "ahooks";
 import {
   AlertTriangle,
   ArrowUpRight,
@@ -22,7 +23,9 @@ import { KlineChart } from "../components/charts/KlineChart";
 import { MacroHistoryChart } from "../components/charts/MacroHistoryChart";
 import { DatePicker } from "../components/ui/DatePicker";
 import { HelpPopover } from "../components/ui/HelpPopover";
+import { usePersistedRecord } from "../hooks/usePersistedState";
 import { api, formatSignedPct, marketBadgeStyle } from "../lib/api";
+import { formatDateWithWeekday } from "../lib/date";
 import { COMMON_INDICATOR_OPTIONS, getGlobalAssetHelp, getIndicatorHelp } from "../lib/glossary";
 import type {
   BarPoint,
@@ -36,8 +39,62 @@ import type {
 } from "../types/api";
 
 const EMPTY_BARS: BarPoint[] = [];
-const WEEKDAY_CN = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
 const FAVORITES_STORAGE_KEY = "cairn.global.favorites.v1";
+const GLOBAL_PREFS_STORAGE_KEY = "cairn.global.prefs.v1";
+
+interface GlobalMarketPrefs {
+  klinePeriod: GlobalKlinePeriod;
+  selectedIndicators: string[];
+  activeGroup: string;
+  autoRefresh: boolean;
+  showMacroDashboard: boolean;
+  showMacroEconomy: boolean;
+}
+
+const DEFAULT_GLOBAL_PREFS: GlobalMarketPrefs = {
+  klinePeriod: "day",
+  selectedIndicators: ["ma", "vol", "macd"],
+  activeGroup: "all",
+  autoRefresh: true,
+  showMacroDashboard: true,
+  showMacroEconomy: true,
+};
+
+const VALID_GLOBAL_PERIODS = new Set<GlobalKlinePeriod>(["day", "1h", "5m", "1m"]);
+const VALID_QUICK_INDICATOR_IDS = new Set<string>([
+  "ma",
+  "ema",
+  "boll",
+  "vol",
+  "macd",
+  "rsi",
+  "kdj",
+]);
+
+function sanitizeGlobalPrefs(raw: unknown): Partial<GlobalMarketPrefs> {
+  if (!raw || typeof raw !== "object") return {};
+  const obj = raw as Record<string, unknown>;
+  const out: Partial<GlobalMarketPrefs> = {};
+  if (typeof obj.klinePeriod === "string" && VALID_GLOBAL_PERIODS.has(obj.klinePeriod as GlobalKlinePeriod)) {
+    out.klinePeriod = obj.klinePeriod as GlobalKlinePeriod;
+  }
+  if (Array.isArray(obj.selectedIndicators)) {
+    out.selectedIndicators = Array.from(
+      new Set(
+        obj.selectedIndicators.filter(
+          (id): id is string => typeof id === "string" && VALID_QUICK_INDICATOR_IDS.has(id)
+        )
+      )
+    );
+  }
+  if (typeof obj.activeGroup === "string" && obj.activeGroup.trim().length > 0) {
+    out.activeGroup = obj.activeGroup;
+  }
+  if (typeof obj.autoRefresh === "boolean") out.autoRefresh = obj.autoRefresh;
+  if (typeof obj.showMacroDashboard === "boolean") out.showMacroDashboard = obj.showMacroDashboard;
+  if (typeof obj.showMacroEconomy === "boolean") out.showMacroEconomy = obj.showMacroEconomy;
+  return out;
+}
 
 function loadFavoriteIds(): string[] {
   try {
@@ -94,24 +151,6 @@ function macroFallbackTitle(indicatorId: string): string {
   return map[indicatorId] ?? "宏观指标历史走势";
 }
 
-/** Match Tailwind `grid-cols-1 sm:grid-cols-2 lg:grid-cols-4` for the 8-card macro economy grid. */
-function useMacroGridCols(): number {
-  const compute = () => {
-    if (typeof window === "undefined") return 4;
-    const w = window.innerWidth;
-    if (w >= 1024) return 4;
-    if (w >= 640) return 2;
-    return 1;
-  };
-  const [cols, setCols] = useState<number>(compute);
-  useEffect(() => {
-    const onResize = () => setCols(compute());
-    window.addEventListener("resize", onResize);
-    return () => window.removeEventListener("resize", onResize);
-  }, []);
-  return cols;
-}
-
 const GLOBAL_PERIOD_TABS: {
   id: GlobalKlinePeriod;
   label: string;
@@ -127,34 +166,6 @@ const GLOBAL_PERIOD_TABS: {
 const QUICK_INDICATORS = COMMON_INDICATOR_OPTIONS.filter((o) =>
   ["ma", "ema", "boll", "vol", "macd", "rsi", "kdj"].includes(o.id)
 );
-
-/** Match Tailwind `grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5` exactly. */
-function useResponsiveGridCols(): number {
-  const compute = () => {
-    if (typeof window === "undefined") return 5;
-    const w = window.innerWidth;
-    if (w >= 1536) return 5; // 2xl
-    if (w >= 1280) return 4; // xl
-    if (w >= 1024) return 3; // lg
-    if (w >= 640) return 2; // sm
-    return 1;
-  };
-  const [cols, setCols] = useState<number>(compute);
-  useEffect(() => {
-    const onResize = () => setCols(compute());
-    window.addEventListener("resize", onResize);
-    return () => window.removeEventListener("resize", onResize);
-  }, []);
-  return cols;
-}
-
-function formatDateWithWeekday(iso: string): string {
-  if (!iso || iso.length < 10) return iso;
-  const parts = iso.slice(0, 10).split("-").map(Number);
-  if (parts.length !== 3 || parts.some(Number.isNaN)) return iso;
-  const d = new Date(parts[0], parts[1] - 1, parts[2]);
-  return `${iso.slice(0, 10)} ${WEEKDAY_CN[d.getDay()] ?? ""}`;
-}
 
 function formatPrice(val: number | null, decimals: number, unit?: string): string {
   if (val === null || !Number.isFinite(val)) return "—";
@@ -214,8 +225,9 @@ export function GlobalMarketsView({
   onJumpResearch,
   onJumpBacktest,
 }: GlobalMarketsViewProps) {
-  const gridCols = useResponsiveGridCols();
-  const macroGridCols = useMacroGridCols();
+  const responsive = useResponsive();
+  const gridCols = responsive["2xl"] ? 5 : responsive.xl ? 4 : responsive.lg ? 3 : responsive.sm ? 2 : 1;
+  const macroGridCols = responsive.lg ? 4 : responsive.sm ? 2 : 1;
 
   const [snapshot, setSnapshot] = useState<GlobalMarketSnapshotResponse | null>(null);
   const [loading, setLoading] = useState(false);
@@ -226,10 +238,28 @@ export function GlobalMarketsView({
   const [sliderIdx, setSliderIdx] = useState<number>(-1);
   const [isDraggingSlider, setIsDraggingSlider] = useState(false);
   const [hoverSliderIdx, setHoverSliderIdx] = useState<number | null>(null);
-  const [autoRefresh, setAutoRefresh] = useState(true);
-  const [activeGroup, setActiveGroup] = useState<string>("all");
-  const [showMacroDashboard, setShowMacroDashboard] = useState(true);
-  const [showMacroEconomy, setShowMacroEconomy] = useState(true);
+
+  const { prefs: globalPrefs, setPref: setGlobalPref } = usePersistedRecord<GlobalMarketPrefs>(
+    GLOBAL_PREFS_STORAGE_KEY,
+    DEFAULT_GLOBAL_PREFS,
+    sanitizeGlobalPrefs
+  );
+  const {
+    klinePeriod,
+    selectedIndicators,
+    activeGroup,
+    autoRefresh,
+    showMacroDashboard,
+    showMacroEconomy,
+  } = globalPrefs;
+  const setKlinePeriod = (v: GlobalKlinePeriod) => setGlobalPref("klinePeriod", v);
+  const setActiveGroup = (v: string) => setGlobalPref("activeGroup", v);
+  const setAutoRefresh = (v: boolean) => setGlobalPref("autoRefresh", v);
+  const setShowMacroDashboard = (v: boolean | ((prev: boolean) => boolean)) =>
+    setGlobalPref("showMacroDashboard", typeof v === "function" ? v(showMacroDashboard) : v);
+  const setShowMacroEconomy = (v: boolean | ((prev: boolean) => boolean)) =>
+    setGlobalPref("showMacroEconomy", typeof v === "function" ? v(showMacroEconomy) : v);
+
   const [favorites, setFavorites] = useState<string[]>(() => loadFavoriteIds());
   const favSaveSeqRef = useRef(0);
 
@@ -293,8 +323,6 @@ export function GlobalMarketsView({
 
   // Inline row-expanded K-line card state (click card to expand below its row; click again to collapse)
   const [expandedAssetId, setExpandedAssetId] = useState<string | null>(null);
-  const [klinePeriod, setKlinePeriod] = useState<GlobalKlinePeriod>("day");
-  const [selectedIndicators, setSelectedIndicators] = useState<string[]>(["ma", "vol", "macd"]);
   const [klineData, setKlineData] = useState<GlobalMarketKlineResponse | null>(null);
   const [klineLoading, setKlineLoading] = useState(false);
   const [klineError, setKlineError] = useState<string | null>(null);
@@ -338,26 +366,18 @@ export function GlobalMarketsView({
   }, [asOfDate, loadSnapshot]);
 
   // Auto-refresh every 30s ONLY when tab is active and in live mode
-  useEffect(() => {
-    if (!active || !autoRefresh || asOfDate !== null) return;
-    const timer = window.setInterval(() => {
+  useInterval(
+    () => {
       void loadSnapshot(null, true);
-    }, 30_000);
-    return () => window.clearInterval(timer);
-  }, [active, autoRefresh, asOfDate, loadSnapshot]);
+    },
+    active && autoRefresh && asOfDate === null ? 30_000 : undefined
+  );
 
   // Allow Esc key to collapse any currently expanded K-line or macro trend card cleanly
-  useEffect(() => {
-    if (!expandedAssetId && !expandedMacroId) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        setExpandedAssetId(null);
-        setExpandedMacroId(null);
-      }
-    };
-    document.addEventListener("keydown", onKey);
-    return () => document.removeEventListener("keydown", onKey);
-  }, [expandedAssetId, expandedMacroId]);
+  useKeyPress("esc", () => {
+    if (expandedAssetId) setExpandedAssetId(null);
+    if (expandedMacroId) setExpandedMacroId(null);
+  });
 
   const loadMacroHistory = useCallback(
     async (indicatorId: string, forceRefresh = false) => {
@@ -507,9 +527,10 @@ export function GlobalMarketsView({
     macroRatios.length > 0;
 
   const toggleIndicator = (id: string) => {
-    setSelectedIndicators((prev) =>
-      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
-    );
+    const next = selectedIndicators.includes(id)
+      ? selectedIndicators.filter((x) => x !== id)
+      : [...selectedIndicators, id];
+    setGlobalPref("selectedIndicators", next);
   };
 
   const handleToggleCard = (assetId: string) => {

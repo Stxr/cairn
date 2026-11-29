@@ -1,11 +1,15 @@
 import { useEffect, useMemo, useState } from "react";
 import { ArrowUpRight, Flame, Grid3X3, Loader2, Sparkles } from "lucide-react";
 import { GridHeatmapChart } from "../components/charts/GridHeatmapChart";
-import { DateRangePicker } from "../components/ui/DatePicker";
 import { HelpPopover } from "../components/ui/HelpPopover";
 import { NumberInput } from "../components/ui/NumberInput";
 import { Select, type SelectOption } from "../components/ui/Select";
 import { SymbolInput } from "../components/ui/SymbolInput";
+import {
+  CustomDateRangeRow,
+  TimeWindowSelect,
+  resolveTimeWindowQuery,
+} from "../components/ui/TimeWindowControls";
 import { toast } from "../components/ui/Toast";
 import { api, formatSignedPct } from "../lib/api";
 import {
@@ -157,13 +161,13 @@ export function GridOptimizer({
 
   const handleRunGrid = async () => {
     if (!symbol || !xParam || xVals.length === 0) return;
-    if (daysPreset === "custom" && !startDate) {
+    const windowQuery = resolveTimeWindowQuery(daysPreset, startDate, endDate);
+    if (!windowQuery.valid) {
       toast.warning("自定义区间请先选择起始日期");
       return;
     }
     setLoading(true);
     try {
-      const daysVal = daysPreset === "all" || daysPreset === "custom" ? null : Number(daysPreset);
       const res = await api.runGridSearch({
         symbol,
         period,
@@ -174,9 +178,9 @@ export function GridOptimizer({
         y_param: yParam || null,
         y_values: yParam ? yVals : null,
         metric,
-        start: daysPreset === "custom" && startDate ? startDate : null,
-        end: daysPreset === "custom" && endDate ? endDate : null,
-        days: daysVal,
+        start: windowQuery.start,
+        end: windowQuery.end,
+        days: windowQuery.days,
         capital,
         slippage_bps: slippageBps,
         adjust,
@@ -314,16 +318,14 @@ export function GridOptimizer({
           </div>
 
           <div className="grid grid-cols-2 gap-2">
-            <div>
-              <label className="block text-[11px] text-slate-400 mb-1">时间窗口</label>
-              <Select
-                value={daysPreset}
-                options={GRID_DAYS_OPTIONS}
-                onChange={(v) => setPref("daysPreset", v)}
-                buttonClassName="px-2.5 py-1.5"
-                ariaLabel="时间窗口"
-              />
-            </div>
+            <TimeWindowSelect
+              label="时间窗口"
+              labelClassName="block text-[11px] text-slate-400 mb-1"
+              value={daysPreset}
+              options={GRID_DAYS_OPTIONS}
+              onChange={(v) => setPref("daysPreset", v)}
+              ariaLabel="时间窗口"
+            />
             <div>
               <label className="block text-[11px] text-slate-400 mb-1">复权方式</label>
               <Select
@@ -336,16 +338,12 @@ export function GridOptimizer({
             </div>
           </div>
 
-          {daysPreset === "custom" && (
-            <div>
-              <label className="block text-[11px] text-slate-400 mb-1">自定义起止区间</label>
-              <DateRangePicker
-                startDate={startDate}
-                endDate={endDate}
-                onChange={(s, e) => updatePrefs({ startDate: s, endDate: e })}
-              />
-            </div>
-          )}
+          <CustomDateRangeRow
+            visible={daysPreset === "custom"}
+            startDate={startDate}
+            endDate={endDate}
+            onChange={(s, e) => updatePrefs({ startDate: s, endDate: e })}
+          />
 
           {/* X Axis */}
           {activeStrategy && (

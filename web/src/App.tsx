@@ -21,6 +21,7 @@ import {
 } from "lucide-react";
 import { AuthConnectModal } from "./components/AuthConnectModal";
 import { ToastViewport, toast } from "./components/ui/Toast";
+import { usePersistedRecord } from "./hooks/usePersistedState";
 import { api, setAuthRequiredHandler } from "./lib/api";
 import { BacktestWorkbench } from "./pages/BacktestWorkbench";
 import { CacheQuotaView } from "./pages/CacheQuotaView";
@@ -146,12 +147,48 @@ const NAV_GROUPS: NavGroup[] = [
 ];
 
 const ALL_NAV_ITEMS: NavItem[] = NAV_GROUPS.flatMap((g) => g.items);
+const VALID_TAB_IDS = new Set<TabId>(ALL_NAV_ITEMS.map((i) => i.id));
+const SHELL_PREFS_STORAGE_KEY = "cairn.ui.shell.v1";
+
+interface ShellPrefs {
+  activeTab: TabId;
+  sidebarCollapsed: boolean;
+}
+
+const DEFAULT_SHELL_PREFS: ShellPrefs = {
+  activeTab: "backtest",
+  sidebarCollapsed: false,
+};
+
+function sanitizeShellPrefs(raw: unknown): Partial<ShellPrefs> {
+  if (!raw || typeof raw !== "object") return {};
+  const obj = raw as Record<string, unknown>;
+  const out: Partial<ShellPrefs> = {};
+  if (typeof obj.activeTab === "string" && VALID_TAB_IDS.has(obj.activeTab as TabId)) {
+    out.activeTab = obj.activeTab as TabId;
+  }
+  if (typeof obj.sidebarCollapsed === "boolean") {
+    out.sidebarCollapsed = obj.sidebarCollapsed;
+  }
+  return out;
+}
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState<TabId>("backtest");
-  const [mountedTabs, setMountedTabs] = useState<TabId[]>(["backtest"]);
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const { prefs: shellPrefs, setPref: setShellPref } = usePersistedRecord<ShellPrefs>(
+    SHELL_PREFS_STORAGE_KEY,
+    DEFAULT_SHELL_PREFS,
+    sanitizeShellPrefs
+  );
+  const { activeTab, sidebarCollapsed } = shellPrefs;
+  const setSidebarCollapsed = (v: boolean | ((prev: boolean) => boolean)) =>
+    setShellPref("sidebarCollapsed", typeof v === "function" ? v(sidebarCollapsed) : v);
+
+  const [mountedTabs, setMountedTabs] = useState<TabId[]>(() => [activeTab]);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+
+  useEffect(() => {
+    setMountedTabs((prev) => (prev.includes(activeTab) ? prev : [...prev, activeTab]));
+  }, [activeTab]);
 
   const [overview, setOverview] = useState<OverviewResponse | null>(null);
   const [cacheData, setCacheData] = useState<CacheResponse | null>(null);
@@ -213,11 +250,14 @@ export default function App() {
     return () => setAuthRequiredHandler(null);
   }, []);
 
-  const switchTab = useCallback((nextTab: TabId) => {
-    setMountedTabs((prev) => (prev.includes(nextTab) ? prev : [...prev, nextTab]));
-    setActiveTab(nextTab);
-    setMobileMenuOpen(false);
-  }, []);
+  const switchTab = useCallback(
+    (nextTab: TabId) => {
+      setMountedTabs((prev) => (prev.includes(nextTab) ? prev : [...prev, nextTab]));
+      setShellPref("activeTab", nextTab);
+      setMobileMenuOpen(false);
+    },
+    [setShellPref]
+  );
 
   const handleOpenInWorkbench = useCallback(
     (nextPreset: WorkbenchPreset) => {

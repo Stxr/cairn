@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useId, useMemo, useState } from "react";
+import { useInterval } from "ahooks";
 import {
   Activity,
   AlertTriangle,
@@ -20,6 +21,7 @@ import { Alert } from "../components/ui/Alert";
 import { KpiCard } from "../components/ui/KpiCard";
 import { Select, type SelectOption } from "../components/ui/Select";
 import { toast } from "../components/ui/Toast";
+import { usePersistedRecord } from "../hooks/usePersistedState";
 import { api, formatIsoShort, marketBadgeStyle } from "../lib/api";
 import type {
   OpsErrorLogItem,
@@ -85,10 +87,50 @@ function scheduleJobKey(name: string): string {
   return name;
 }
 
+const OPS_PREFS_STORAGE_KEY = "cairn.ops.prefs.v1";
+
+interface OpsViewPrefs {
+  windowHours: string;
+  lookbackDays: string;
+  gapMarket: string;
+}
+
+const DEFAULT_OPS_PREFS: OpsViewPrefs = {
+  windowHours: "24",
+  lookbackDays: "14",
+  gapMarket: "ALL",
+};
+
+const VALID_HOURS = new Set<string>(HOURS_OPTIONS.map((o) => o.value));
+const VALID_LOOKBACKS = new Set<string>(LOOKBACK_OPTIONS.map((o) => o.value));
+const VALID_MARKETS = new Set<string>(MARKET_FILTER_OPTIONS.map((o) => o.value));
+
+function sanitizeOpsPrefs(raw: unknown): Partial<OpsViewPrefs> {
+  if (!raw || typeof raw !== "object") return {};
+  const obj = raw as Record<string, unknown>;
+  const out: Partial<OpsViewPrefs> = {};
+  if (typeof obj.windowHours === "string" && VALID_HOURS.has(obj.windowHours)) {
+    out.windowHours = obj.windowHours;
+  }
+  if (typeof obj.lookbackDays === "string" && VALID_LOOKBACKS.has(obj.lookbackDays)) {
+    out.lookbackDays = obj.lookbackDays;
+  }
+  if (typeof obj.gapMarket === "string" && VALID_MARKETS.has(obj.gapMarket)) {
+    out.gapMarket = obj.gapMarket;
+  }
+  return out;
+}
+
 export function OpsCenterView({ active, onDataChanged }: OpsCenterViewProps) {
-  const [windowHours, setWindowHours] = useState("24");
-  const [lookbackDays, setLookbackDays] = useState("14");
-  const [gapMarket, setGapMarket] = useState("ALL");
+  const { prefs: opsPrefs, setPref: setOpsPref } = usePersistedRecord<OpsViewPrefs>(
+    OPS_PREFS_STORAGE_KEY,
+    DEFAULT_OPS_PREFS,
+    sanitizeOpsPrefs
+  );
+  const { windowHours, lookbackDays, gapMarket } = opsPrefs;
+  const setWindowHours = (v: string) => setOpsPref("windowHours", v);
+  const setLookbackDays = (v: string) => setOpsPref("lookbackDays", v);
+  const setGapMarket = (v: string) => setOpsPref("gapMarket", v);
   const [sourceFilter, setSourceFilter] = useState("ALL");
 
   const [report, setReport] = useState<OpsReportResponse | null>(null);
@@ -166,14 +208,13 @@ export function OpsCenterView({ active, onDataChanged }: OpsCenterViewProps) {
   );
 
   // Light polling only while a background task is active and this tab is visible
-  useEffect(() => {
-    if (!active || !anyBgRunning) return;
-    const timer = window.setInterval(() => {
+  useInterval(
+    () => {
       void loadReport(true);
       void loadGaps(true);
-    }, 4500);
-    return () => window.clearInterval(timer);
-  }, [active, anyBgRunning, loadReport, loadGaps]);
+    },
+    active && anyBgRunning ? 4500 : undefined
+  );
 
   const latestJobMap = useMemo(() => {
     const map: Record<string, OpsJobRunItem> = {};

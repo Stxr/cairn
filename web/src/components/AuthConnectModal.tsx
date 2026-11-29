@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { useInterval } from "ahooks";
 import {
   CheckCircle2,
   Copy,
@@ -82,25 +83,24 @@ export function AuthConnectModal({
 
   // Poll OAuth completion while waiting_authorization
   const waiting = status?.oauth_flow.status === "waiting_authorization";
-  useEffect(() => {
-    if (!open || !waiting) return;
-    const timer = window.setInterval(async () => {
-      try {
-        const next = await api.getAuthStatus();
-        setStatus(next);
-        if (next.ready || next.oauth_flow.status === "authenticated") {
-          window.clearInterval(timer);
-          onAuthenticated(next);
-        } else if (next.oauth_flow.status === "failed") {
-          window.clearInterval(timer);
-          setError(next.oauth_flow.error || "授权失败，请重试");
+  useInterval(
+    () => {
+      void (async () => {
+        try {
+          const next = await api.getAuthStatus();
+          setStatus(next);
+          if (next.ready || next.oauth_flow.status === "authenticated") {
+            onAuthenticated(next);
+          } else if (next.oauth_flow.status === "failed") {
+            setError(next.oauth_flow.error || "授权失败，请重试");
+          }
+        } catch {
+          // ignore transient polling errors
         }
-      } catch {
-        // ignore transient polling errors
-      }
-    }, 1500);
-    return () => window.clearInterval(timer);
-  }, [open, waiting, onAuthenticated]);
+      })();
+    },
+    open && waiting ? 1500 : undefined
+  );
 
   const handleStartOAuth = async (forceReauth = false) => {
     setBusy(true);

@@ -1,13 +1,16 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { useInterval } from "ahooks";
 import { ArrowUpRight, Clock, CloudDownload, CloudUpload, Database, Gauge, HardDrive, Layers, Loader2, RefreshCw, Search } from "lucide-react";
 import { KlineChart } from "../components/charts/KlineChart";
 import { Alert } from "../components/ui/Alert";
-import { DateRangePicker } from "../components/ui/DatePicker";
 import { KpiCard } from "../components/ui/KpiCard";
 import { Select, type SelectOption } from "../components/ui/Select";
 import { SymbolMultiInput } from "../components/ui/SymbolInput";
+import { CustomDateRangeRow, resolveTimeWindowQuery } from "../components/ui/TimeWindowControls";
 import { toast } from "../components/ui/Toast";
+import { usePersistedRecord } from "../hooks/usePersistedState";
 import { api, formatIsoShort, marketBadgeStyle } from "../lib/api";
+import { isValidIsoDate } from "../lib/date";
 import type {
   AdjustMode,
   BackupStatusResponse,
@@ -76,6 +79,49 @@ interface CacheQuotaViewProps {
   onDataChanged?: () => void;
 }
 
+const CACHE_PREFS_STORAGE_KEY = "cairn.cache.prefs.v1";
+
+interface CacheViewPrefs {
+  syncPeriod: Period;
+  syncRange: SyncRangePreset;
+  syncStartDate: string;
+  syncEndDate: string;
+  adjust: AdjustMode;
+}
+
+const DEFAULT_CACHE_PREFS: CacheViewPrefs = {
+  syncPeriod: "1m",
+  syncRange: "15",
+  syncStartDate: "",
+  syncEndDate: "",
+  adjust: "forward",
+};
+
+const VALID_SYNC_PERIODS = new Set<Period>(SYNC_PERIOD_OPTIONS.map((o) => o.value));
+const VALID_SYNC_RANGES = new Set<SyncRangePreset>(SYNC_RANGE_OPTIONS.map((o) => o.value));
+
+function sanitizeCachePrefs(raw: unknown): Partial<CacheViewPrefs> {
+  if (!raw || typeof raw !== "object") return {};
+  const obj = raw as Record<string, unknown>;
+  const out: Partial<CacheViewPrefs> = {};
+  if (typeof obj.syncPeriod === "string" && VALID_SYNC_PERIODS.has(obj.syncPeriod as Period)) {
+    out.syncPeriod = obj.syncPeriod as Period;
+  }
+  if (typeof obj.syncRange === "string" && VALID_SYNC_RANGES.has(obj.syncRange as SyncRangePreset)) {
+    out.syncRange = obj.syncRange as SyncRangePreset;
+  }
+  if (obj.syncStartDate === "" || isValidIsoDate(obj.syncStartDate)) {
+    out.syncStartDate = obj.syncStartDate;
+  }
+  if (obj.syncEndDate === "" || isValidIsoDate(obj.syncEndDate)) {
+    out.syncEndDate = obj.syncEndDate;
+  }
+  if (obj.adjust === "forward" || obj.adjust === "none") {
+    out.adjust = obj.adjust;
+  }
+  return out;
+}
+
 export function CacheQuotaView({
   cacheData,
   quotaData,
@@ -87,16 +133,22 @@ export function CacheQuotaView({
 }: CacheQuotaViewProps) {
   const [search, setSearch] = useState("");
   const [selected, setSelected] = useState<CacheItem | null>(null);
-  const [adjust, setAdjust] = useState<AdjustMode>("forward");
+  const { prefs: cachePrefs, setPref: setCachePref, updatePrefs: updateCachePrefs } =
+    usePersistedRecord<CacheViewPrefs>(
+      CACHE_PREFS_STORAGE_KEY,
+      DEFAULT_CACHE_PREFS,
+      sanitizeCachePrefs
+    );
+  const { syncPeriod, syncRange, syncStartDate, syncEndDate, adjust } = cachePrefs;
+  const setAdjust = (v: AdjustMode) => setCachePref("adjust", v);
+  const setSyncPeriod = (v: Period) => setCachePref("syncPeriod", v);
+  const setSyncRange = (v: SyncRangePreset) => setCachePref("syncRange", v);
+
   const [barsResp, setBarsResp] = useState<BarsResponse | null>(null);
   const [loadingBars, setLoadingBars] = useState(false);
 
   // Online sync toolbar state
   const [syncSymbols, setSyncSymbols] = useState<string[]>([]);
-  const [syncPeriod, setSyncPeriod] = useState<Period>("1m");
-  const [syncRange, setSyncRange] = useState<SyncRangePreset>("15");
-  const [syncStartDate, setSyncStartDate] = useState<string>("");
-  const [syncEndDate, setSyncEndDate] = useState<string>("");
   const [syncing, setSyncing] = useState(false);
   const [catalogSyncing, setCatalogSyncing] = useState(false);
 
@@ -151,13 +203,12 @@ export function CacheQuotaView({
     void loadBackupStatus(false);
   }, []);
 
-  useEffect(() => {
-    if (!backupStatus?.running) return;
-    const timer = window.setInterval(() => {
+  useInterval(
+    () => {
       void loadBackupStatus(false);
-    }, 3000);
-    return () => window.clearInterval(timer);
-  }, [backupStatus?.running]);
+    },
+    backupStatus?.running ? 3000 : undefined
+  );
 
   const handleRunBackup = async () => {
     setBackupTriggering(true);
@@ -227,7 +278,8 @@ export function CacheQuotaView({
   };
 
   const handleSyncNow = async () => {
-    if (syncRange === "custom" && !syncStartDate) {
+    const windowQuery = resolveTimeWindowQuery(syncRange, syncStartDate, syncEndDate);
+    if (!windowQuery.valid) {
       toast.warning("自定义区间请先选择起始日期");
       return;
     }
@@ -236,9 +288,9 @@ export function CacheQuotaView({
       const res = await api.syncData({
         symbols: syncSymbols.length > 0 ? syncSymbols : null,
         period: syncPeriod,
-        days: syncRange === "custom" ? 15 : Number(syncRange),
-        start: syncRange === "custom" ? syncStartDate : null,
-        end: syncRange === "custom" && syncEndDate ? syncEndDate : null,
+        days: windowQuery.days ?? 15,
+        start: windowQuery.start,
+        end: windowQuery.end,
       });
       const floors = res.reports
         .filter((r) => r.history_floor_date)
@@ -430,22 +482,16 @@ export function CacheQuotaView({
           </button>
         </div>
 
-        {syncRange === "custom" && (
-          <div className="flex flex-wrap items-center gap-3 rounded-lg border border-slate-800 bg-slate-900/50 px-3 py-2 text-xs">
-            <span className="text-[11px] font-medium text-slate-400">自定义回补区间</span>
-            <DateRangePicker
-              className="w-64"
-              allowOpenEnd
-              startDate={syncStartDate}
-              endDate={syncEndDate}
-              onChange={(s, e) => {
-                setSyncStartDate(s);
-                setSyncEndDate(e);
-              }}
-            />
-            <span className="text-[11px] text-slate-500">（结束日期留空默认至最新）</span>
-          </div>
-        )}
+        <CustomDateRangeRow
+          visible={syncRange === "custom"}
+          layout="bar"
+          label="自定义回补区间"
+          allowOpenEnd
+          startDate={syncStartDate}
+          endDate={syncEndDate}
+          onChange={(s, e) => updateCachePrefs({ syncStartDate: s, syncEndDate: e })}
+          hint="（结束日期留空默认至最新）"
+        />
 
         {isMultiYearSync && (
           <Alert tone="info" compact>

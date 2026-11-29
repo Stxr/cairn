@@ -25,6 +25,7 @@ import { Alert } from "../components/ui/Alert";
 import { SymbolMultiInput } from "../components/ui/SymbolInput";
 import { toast } from "../components/ui/Toast";
 import { api, formatIsoShort, marketBadgeStyle } from "../lib/api";
+import { toUnixSeconds } from "../lib/date";
 import type { MonitorSnapshot, Period, WorkbenchPreset } from "../types/api";
 
 interface LiveMonitorViewProps {
@@ -1032,7 +1033,7 @@ export function LiveMonitorView({
                             onInspectSignal({
                               symbol: sig.symbol,
                               period: sig.period,
-                              focusTime: Math.floor(new Date(sig.bar_ts).getTime() / 1000),
+                              focusTime: toUnixSeconds(sig.bar_ts),
                             })
                           }
                           className="text-cyan-400 hover:text-cyan-300 font-medium cursor-pointer"

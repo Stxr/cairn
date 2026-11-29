@@ -1,5 +1,6 @@
-import { useCallback, useMemo, useSyncExternalStore } from "react";
 import type { SelectOption } from "../components/ui/Select";
+import { patchPersistedRecord, usePersistedRecord } from "../hooks/usePersistedState";
+import { isValidIsoDate } from "./date";
 import type { AdjustMode, Period, StrategyMeta, TradeSessionFilter } from "../types/api";
 
 export const BACKTEST_PREFS_STORAGE_KEY = "cairn.backtest.common_prefs.v1";
@@ -39,7 +40,6 @@ const VALID_DAYS_PRESETS = new Set<string>([
 ]);
 const VALID_REBALANCE_DAYS = new Set<number>([0, 20, 60, 120]);
 const VALID_CASH_YIELDS = new Set<number>([0, 0.015, 0.02]);
-const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
 const PERIOD_DISPLAY_LABELS: Record<Period, string> = {
   "1m": "1m",
@@ -114,10 +114,10 @@ function sanitizeStoredPrefs(raw: unknown): StoredBacktestPrefs {
   if (typeof obj.daysPreset === "string" && VALID_DAYS_PRESETS.has(obj.daysPreset)) {
     out.daysPreset = obj.daysPreset;
   }
-  if (typeof obj.startDate === "string" && (obj.startDate === "" || ISO_DATE_RE.test(obj.startDate))) {
+  if (obj.startDate === "" || isValidIsoDate(obj.startDate)) {
     out.startDate = obj.startDate;
   }
-  if (typeof obj.endDate === "string" && (obj.endDate === "" || ISO_DATE_RE.test(obj.endDate))) {
+  if (obj.endDate === "" || isValidIsoDate(obj.endDate)) {
     out.endDate = obj.endDate;
   }
   if (typeof obj.period === "string" && VALID_PERIODS.has(obj.period as Period)) {
@@ -153,96 +153,14 @@ function sanitizeStoredPrefs(raw: unknown): StoredBacktestPrefs {
   return out;
 }
 
-function readStoredPrefs(): StoredBacktestPrefs {
-  if (typeof window === "undefined") return {};
-  try {
-    const raw = window.localStorage.getItem(BACKTEST_PREFS_STORAGE_KEY);
-    if (!raw) return {};
-    return sanitizeStoredPrefs(JSON.parse(raw));
-  } catch {
-    return {};
-  }
-}
-
-const EMPTY_PREFS: StoredBacktestPrefs = {};
-let cachedSnapshot: StoredBacktestPrefs = readStoredPrefs();
-const listeners = new Set<() => void>();
-
-function notifyListeners(): void {
-  for (const listener of listeners) {
-    listener();
-  }
-}
-
-function handleStorageEvent(event: StorageEvent): void {
-  if (event.key !== null && event.key !== BACKTEST_PREFS_STORAGE_KEY) return;
-  cachedSnapshot = readStoredPrefs();
-  notifyListeners();
-}
-
-function subscribe(listener: () => void): () => void {
-  if (listeners.size === 0 && typeof window !== "undefined") {
-    window.addEventListener("storage", handleStorageEvent);
-  }
-  listeners.add(listener);
-  return () => {
-    listeners.delete(listener);
-    if (listeners.size === 0 && typeof window !== "undefined") {
-      window.removeEventListener("storage", handleStorageEvent);
-    }
-  };
-}
-
-function getSnapshot(): StoredBacktestPrefs {
-  return cachedSnapshot;
-}
-
 export function updateBacktestCommonPrefs(patch: StoredBacktestPrefs): void {
-  const cleanPatch = sanitizeStoredPrefs(patch);
-  const keys = Object.keys(cleanPatch) as (keyof BacktestCommonPrefs)[];
-  if (keys.length === 0) return;
-
-  let changed = false;
-  for (const key of keys) {
-    if (!Object.is(cachedSnapshot[key], cleanPatch[key])) {
-      changed = true;
-      break;
-    }
-  }
-  if (!changed) return;
-
-  cachedSnapshot = { ...cachedSnapshot, ...cleanPatch };
-  if (typeof window !== "undefined") {
-    try {
-      window.localStorage.setItem(BACKTEST_PREFS_STORAGE_KEY, JSON.stringify(cachedSnapshot));
-    } catch {
-      // ignore quota / privacy mode storage errors
-    }
-  }
-  notifyListeners();
+  patchPersistedRecord<BacktestCommonPrefs>(BACKTEST_PREFS_STORAGE_KEY, patch, sanitizeStoredPrefs);
 }
 
 export function useBacktestCommonPrefs(defaults: BacktestCommonPrefs) {
-  const stored = useSyncExternalStore(subscribe, getSnapshot, () => EMPTY_PREFS);
-
-  const prefs = useMemo<BacktestCommonPrefs>(
-    () => ({
-      ...defaults,
-      ...stored,
-    }),
-    [defaults, stored]
+  return usePersistedRecord<BacktestCommonPrefs>(
+    BACKTEST_PREFS_STORAGE_KEY,
+    defaults,
+    sanitizeStoredPrefs
   );
-
-  const setPref = useCallback(
-    <K extends keyof BacktestCommonPrefs>(key: K, value: BacktestCommonPrefs[K]) => {
-      updateBacktestCommonPrefs({ [key]: value });
-    },
-    []
-  );
-
-  const updatePrefs = useCallback((patch: StoredBacktestPrefs) => {
-    updateBacktestCommonPrefs(patch);
-  }, []);
-
-  return { prefs, stored, setPref, updatePrefs };
 }

@@ -15,6 +15,7 @@ import {
   type UTCTimestamp,
 } from "lightweight-charts";
 import { Eye, EyeOff, Maximize2 } from "lucide-react";
+import { formatInTimeZone } from "../../lib/date";
 import { getIndicatorHelp } from "../../lib/glossary";
 import type { BarPoint, FillRecord, IndicatorSeriesData } from "../../types/api";
 import { HelpPopover } from "../ui/HelpPopover";
@@ -82,20 +83,7 @@ function subGroupLabel(group: string): string {
 }
 
 function formatBarTime(epochSec: number, tz?: string): string {
-  const d = new Date(epochSec * 1000);
-  try {
-    return new Intl.DateTimeFormat("zh-CN", {
-      timeZone: tz,
-      year: "numeric",
-      month: "2-digit",
-      day: "2-digit",
-      hour: "2-digit",
-      minute: "2-digit",
-      hour12: false,
-    }).format(d);
-  } catch {
-    return d.toISOString().slice(0, 16).replace("T", " ");
-  }
+  return formatInTimeZone(epochSec, tz, "YYYY/MM/DD HH:mm");
 }
 
 function formatIndicatorVal(name: string, val: number): string {

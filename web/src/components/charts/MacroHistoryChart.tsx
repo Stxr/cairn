@@ -1,5 +1,7 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef } from "react";
 import * as echarts from "echarts";
+import { usePersistedState } from "../../hooks/usePersistedState";
+import { subtractCalendarDays } from "../../lib/date";
 import type { MacroHistoryResponse } from "../../types/api";
 
 interface MacroHistoryChartProps {
@@ -9,6 +11,8 @@ interface MacroHistoryChartProps {
 
 type RangePreset = "1m" | "3m" | "6m" | "1y" | "3y";
 
+const MACRO_RANGE_STORAGE_KEY = "cairn.global.macro_range.v1";
+
 const RANGE_OPTIONS: { id: RangePreset; label: string; calendarDays: number | null }[] = [
   { id: "1m", label: "近 1 月", calendarDays: 31 },
   { id: "3m", label: "近 3 月", calendarDays: 92 },
@@ -17,11 +21,12 @@ const RANGE_OPTIONS: { id: RangePreset; label: string; calendarDays: number | nu
   { id: "3y", label: "近 3 年", calendarDays: null },
 ];
 
-function subtractCalendarDays(isoDate: string, days: number): string {
-  const parts = isoDate.slice(0, 10).split("-").map(Number);
-  if (parts.length !== 3 || parts.some(Number.isNaN)) return "";
-  const dt = new Date(Date.UTC(parts[0], parts[1] - 1, parts[2] - days));
-  return dt.toISOString().slice(0, 10);
+const VALID_MACRO_RANGES = new Set<RangePreset>(RANGE_OPTIONS.map((o) => o.id));
+
+function sanitizeMacroRange(raw: unknown): RangePreset | undefined {
+  return typeof raw === "string" && VALID_MACRO_RANGES.has(raw as RangePreset)
+    ? (raw as RangePreset)
+    : undefined;
 }
 
 function formatUnitVal(val: number | null | undefined, unit: string): string {
@@ -32,7 +37,11 @@ function formatUnitVal(val: number | null | undefined, unit: string): string {
 export function MacroHistoryChart({ data, height = 300 }: MacroHistoryChartProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const chartRef = useRef<echarts.ECharts | null>(null);
-  const [range, setRange] = useState<RangePreset>("1y");
+  const [range, setRange] = usePersistedState<RangePreset>(
+    MACRO_RANGE_STORAGE_KEY,
+    "1y",
+    sanitizeMacroRange
+  );
 
   const visiblePoints = useMemo(() => {
     const pts = data.points ?? [];

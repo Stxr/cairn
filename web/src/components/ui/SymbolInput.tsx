@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import { useDebounce } from "ahooks";
 import { Database, RefreshCw, Search, X } from "lucide-react";
 import { api, marketBadgeStyle } from "../../lib/api";
 import { toast } from "./Toast";
@@ -86,28 +87,30 @@ function useSymbolSearch(open: boolean, query: string) {
   const nextOffsetRef = useRef(0);
   const loadingMoreRef = useRef(false);
   const hasMoreRef = useRef(false);
-  const queryRef = useRef(query.trim());
+  const trimmedQuery = query.trim();
+  const debouncedQuery = useDebounce(trimmedQuery, { wait: 140 });
+  const effectiveQuery = trimmedQuery.length === 0 ? "" : debouncedQuery;
+  const queryRef = useRef(effectiveQuery);
 
-  // First-page load whenever dropdown opens or query changes
+  // First-page load whenever dropdown opens or debounced query changes
   useEffect(() => {
     if (!open) return;
-    const trimmed = query.trim();
-    queryRef.current = trimmed;
-    const delay = trimmed.length === 0 ? 0 : 140;
+    queryRef.current = effectiveQuery;
     const currentSeq = ++seqRef.current;
     loadingMoreRef.current = false;
     setLoadingMore(false);
 
-    const timer = window.setTimeout(async () => {
+    let cancelled = false;
+    void (async () => {
       setLoading(true);
       try {
         const res = await api.searchSymbols({
-          q: trimmed,
+          q: effectiveQuery,
           limit: PAGE_SIZE,
           offset: 0,
           allowOnline: true,
         });
-        if (seqRef.current === currentSeq) {
+        if (!cancelled && seqRef.current === currentSeq) {
           setItems(res.items);
           setCatalogTotal(res.catalog_total);
           const more = Boolean(res.has_more);
@@ -116,21 +119,23 @@ function useSymbolSearch(open: boolean, query: string) {
           nextOffsetRef.current = res.next_offset ?? res.items.length;
         }
       } catch {
-        if (seqRef.current === currentSeq) {
+        if (!cancelled && seqRef.current === currentSeq) {
           setItems([]);
           setHasMore(false);
           hasMoreRef.current = false;
           nextOffsetRef.current = 0;
         }
       } finally {
-        if (seqRef.current === currentSeq) {
+        if (!cancelled && seqRef.current === currentSeq) {
           setLoading(false);
         }
       }
-    }, delay);
+    })();
 
-    return () => window.clearTimeout(timer);
-  }, [open, query]);
+    return () => {
+      cancelled = true;
+    };
+  }, [open, effectiveQuery]);
 
   // Segmented pagination loader triggered when scrolling near the bottom
   const loadMore = useCallback(async () => {

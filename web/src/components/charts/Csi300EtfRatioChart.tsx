@@ -1,12 +1,23 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import * as echarts from "echarts";
 import { Layers, Loader2, RefreshCw } from "lucide-react";
+import { usePersistedState } from "../../hooks/usePersistedState";
 import { api, formatSignedPct } from "../../lib/api";
+import { subtractCalendarYears } from "../../lib/date";
 import type { Csi300EtfRatioResponse } from "../../types/api";
 import { Alert } from "../ui/Alert";
 import { EChartBox } from "./EChartBox";
 
 type RangeKey = "1Y" | "3Y" | "5Y" | "10Y" | "ALL";
+
+const CSI300_RANGE_STORAGE_KEY = "cairn.macro.csi300_range.v1";
+const VALID_CSI300_RANGES = new Set<RangeKey>(["1Y", "3Y", "5Y", "10Y", "ALL"]);
+
+function sanitizeCsi300Range(raw: unknown): RangeKey | undefined {
+  return typeof raw === "string" && VALID_CSI300_RANGES.has(raw as RangeKey)
+    ? (raw as RangeKey)
+    : undefined;
+}
 
 const ETF_COLORS: Record<string, string> = {
   "510300.SH": "#38bdf8",
@@ -17,18 +28,19 @@ const ETF_COLORS: Record<string, string> = {
 
 function computeStartDate(range: RangeKey, latestIso?: string | null): string | undefined {
   if (range === "ALL") return undefined;
-  const anchor = latestIso ? new Date(`${latestIso}T00:00:00Z`) : new Date();
-  if (Number.isNaN(anchor.getTime())) return undefined;
   const years = range === "1Y" ? 1 : range === "3Y" ? 3 : range === "5Y" ? 5 : 10;
-  const d = new Date(Date.UTC(anchor.getUTCFullYear() - years, anchor.getUTCMonth(), anchor.getUTCDate()));
-  return d.toISOString().slice(0, 10);
+  return subtractCalendarYears(latestIso, years);
 }
 
 export function Csi300EtfRatioChart() {
   const [data, setData] = useState<Csi300EtfRatioResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [range, setRange] = useState<RangeKey>("5Y");
+  const [range, setRange] = usePersistedState<RangeKey>(
+    CSI300_RANGE_STORAGE_KEY,
+    "5Y",
+    sanitizeCsi300Range
+  );
 
   const loadData = useCallback(async () => {
     setLoading(true);

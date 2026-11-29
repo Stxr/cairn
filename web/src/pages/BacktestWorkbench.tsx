@@ -17,12 +17,16 @@ import {
 import { EquityDrawdownChart } from "../components/charts/EquityDrawdownChart";
 import { KlineChart } from "../components/charts/KlineChart";
 import { PnlDistributionChart } from "../components/charts/PnlDistributionChart";
-import { DateRangePicker } from "../components/ui/DatePicker";
 import { HelpPopover } from "../components/ui/HelpPopover";
 import { KpiCard } from "../components/ui/KpiCard";
 import { NumberInput } from "../components/ui/NumberInput";
 import { Select, type SelectOption } from "../components/ui/Select";
 import { SymbolInput } from "../components/ui/SymbolInput";
+import {
+  CustomDateRangeRow,
+  TimeWindowSelect,
+  resolveTimeWindowQuery,
+} from "../components/ui/TimeWindowControls";
 import { toast } from "../components/ui/Toast";
 import {
   api,
@@ -227,23 +231,22 @@ export function BacktestWorkbench({
     const stParams = override?.params ?? params;
 
     if (!sym) return;
-    if (daysPreset === "custom" && !startDate) {
+    const windowQuery = resolveTimeWindowQuery(daysPreset, startDate, endDate);
+    if (!windowQuery.valid) {
       toast.warning("自定义区间请先选择起始日期");
       return;
     }
     const seq = ++runSeqRef.current;
     setLoading(true);
     try {
-      const daysVal =
-        daysPreset === "all" || daysPreset === "custom" ? null : Number(daysPreset);
       const data = await api.runBacktest({
         symbol: sym,
         period: per,
         strategy_type: stType,
         params: stParams,
-        start: daysPreset === "custom" && startDate ? startDate : null,
-        end: daysPreset === "custom" && endDate ? endDate : null,
-        days: daysVal,
+        start: windowQuery.start,
+        end: windowQuery.end,
+        days: windowQuery.days,
         capital,
         slippage_bps: slippageBps,
         adjust,
@@ -423,16 +426,13 @@ export function BacktestWorkbench({
           </div>
 
           <div className="grid grid-cols-2 gap-2">
-            <div>
-              <label className="block text-[11px] font-medium text-slate-400 mb-1">回测窗口</label>
-              <Select
-                value={daysPreset}
-                options={DAYS_PRESET_OPTIONS}
-                onChange={(v) => setPref("daysPreset", v)}
-                buttonClassName="px-2.5 py-1.5"
-                ariaLabel="回测窗口"
-              />
-            </div>
+            <TimeWindowSelect
+              label="回测窗口"
+              value={daysPreset}
+              options={DAYS_PRESET_OPTIONS}
+              onChange={(v) => setPref("daysPreset", v)}
+              ariaLabel="回测窗口"
+            />
             <div>
               <label className="block text-[11px] font-medium text-slate-400 mb-1">交易时段</label>
               <Select
@@ -445,16 +445,12 @@ export function BacktestWorkbench({
             </div>
           </div>
 
-          {daysPreset === "custom" && (
-            <div>
-              <label className="block text-[11px] text-slate-400 mb-1">自定义起止区间</label>
-              <DateRangePicker
-                startDate={startDate}
-                endDate={endDate}
-                onChange={(s, e) => updatePrefs({ startDate: s, endDate: e })}
-              />
-            </div>
-          )}
+          <CustomDateRangeRow
+            visible={daysPreset === "custom"}
+            startDate={startDate}
+            endDate={endDate}
+            onChange={(s, e) => updatePrefs({ startDate: s, endDate: e })}
+          />
         </div>
 
         {/* Strategy & Dynamic Params (Every option has `?` beginner guide!) */}

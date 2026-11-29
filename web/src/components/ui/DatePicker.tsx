@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import { useClickAway, useKeyPress } from "ahooks";
 import {
   Calendar,
   ChevronLeft,
@@ -8,51 +9,29 @@ import {
   ChevronsRight,
   X,
 } from "lucide-react";
+import {
+  ISO_DATE_FORMAT,
+  dayjs,
+  daysAgoIso,
+  parseIsoDate,
+  todayIso,
+  ytdStartIso,
+} from "../../lib/date";
 
 const WEEKDAYS = ["一", "二", "三", "四", "五", "六", "日"];
 
-function pad2(n: number): string {
-  return n < 10 ? `0${n}` : String(n);
-}
-
-function toIsoDate(d: Date): string {
-  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
-}
-
-function parseIsoDate(raw: string): Date | null {
-  if (!raw || raw.length < 10) return null;
-  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(raw.slice(0, 10));
-  if (!m) return null;
-  const y = Number(m[1]);
-  const mo = Number(m[2]) - 1;
-  const day = Number(m[3]);
-  const d = new Date(y, mo, day);
-  if (d.getFullYear() !== y || d.getMonth() !== mo || d.getDate() !== day) return null;
-  return d;
-}
-
-function todayIso(): string {
-  return toIsoDate(new Date());
-}
-
-function daysAgoIso(days: number): string {
-  const d = new Date();
-  d.setDate(d.getDate() - days);
-  return toIsoDate(d);
-}
-
 function buildMonthGrid(year: number, monthIdx: number): { iso: string; day: number; inMonth: boolean }[] {
-  const firstOfMonth = new Date(year, monthIdx, 1);
+  const firstOfMonth = dayjs(new Date(year, monthIdx, 1));
   // Monday = 0 .. Sunday = 6
-  const startDow = (firstOfMonth.getDay() + 6) % 7;
-  const startDate = new Date(year, monthIdx, 1 - startDow);
+  const startDow = (firstOfMonth.day() + 6) % 7;
+  const startDate = firstOfMonth.subtract(startDow, "day");
   const cells: { iso: string; day: number; inMonth: boolean }[] = [];
   for (let i = 0; i < 42; i++) {
-    const cur = new Date(startDate.getFullYear(), startDate.getMonth(), startDate.getDate() + i);
+    const cur = startDate.add(i, "day");
     cells.push({
-      iso: toIsoDate(cur),
-      day: cur.getDate(),
-      inMonth: cur.getMonth() === monthIdx,
+      iso: cur.format(ISO_DATE_FORMAT),
+      day: cur.date(),
+      inMonth: cur.month() === monthIdx,
     });
   }
   return cells;
@@ -146,8 +125,8 @@ function CalendarGrid({
   const today = todayIso();
 
   const shiftMonth = (delta: number) => {
-    const d = new Date(viewYear, viewMonth + delta, 1);
-    onChangeView(d.getFullYear(), d.getMonth());
+    const d = dayjs(new Date(viewYear, viewMonth, 1)).add(delta, "month");
+    onChangeView(d.year(), d.month());
   };
 
   // Compute visual preview range when user picked start and is hovering end
@@ -189,7 +168,7 @@ function CalendarGrid({
           className="px-2.5 py-1 rounded-md text-xs font-semibold text-slate-100 hover:bg-slate-800/80 transition cursor-pointer font-mono-num"
           title="点击快速切换月份"
         >
-          {viewYear} 年 {pad2(viewMonth + 1)} 月
+          {viewYear} 年 {String(viewMonth + 1).padStart(2, "0")} 月
         </button>
 
         <div className="flex items-center gap-0.5">
@@ -315,9 +294,9 @@ export function DatePicker({
   buttonClassName = "",
 }: DatePickerProps) {
   const [open, setOpen] = useState(false);
-  const anchorDate = parseIsoDate(value) ?? parseIsoDate(max ?? "") ?? new Date();
-  const [viewYear, setViewYear] = useState(anchorDate.getFullYear());
-  const [viewMonth, setViewMonth] = useState(anchorDate.getMonth());
+  const anchorDate = parseIsoDate(value) ?? parseIsoDate(max ?? "") ?? dayjs();
+  const [viewYear, setViewYear] = useState(anchorDate.year());
+  const [viewMonth, setViewMonth] = useState(anchorDate.month());
 
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const popRef = useRef<HTMLDivElement | null>(null);
@@ -325,28 +304,19 @@ export function DatePicker({
 
   useEffect(() => {
     if (!open) return;
-    const d = parseIsoDate(value) ?? parseIsoDate(max ?? "") ?? new Date();
-    setViewYear(d.getFullYear());
-    setViewMonth(d.getMonth());
+    const d = parseIsoDate(value) ?? parseIsoDate(max ?? "") ?? dayjs();
+    setViewYear(d.year());
+    setViewMonth(d.month());
   }, [open, value, max]);
 
-  useEffect(() => {
-    if (!open) return;
-    const onDown = (e: MouseEvent) => {
-      const t = e.target as Node;
-      if (triggerRef.current?.contains(t) || popRef.current?.contains(t)) return;
-      setOpen(false);
-    };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setOpen(false);
-    };
-    document.addEventListener("mousedown", onDown);
-    document.addEventListener("keydown", onKey);
-    return () => {
-      document.removeEventListener("mousedown", onDown);
-      document.removeEventListener("keydown", onKey);
-    };
-  }, [open]);
+  useClickAway(() => setOpen(false), [triggerRef, popRef], {
+    eventName: "mousedown",
+    enabled: open,
+  });
+
+  useKeyPress("esc", () => {
+    if (open) setOpen(false);
+  });
 
   return (
     <div className={`relative inline-block ${className}`}>
@@ -472,9 +442,9 @@ export function DateRangePicker({
   const [pickingEnd, setPickingEnd] = useState(false);
   const [hoverIso, setHoverIso] = useState<string | null>(null);
 
-  const initDate = parseIsoDate(startDate) ?? parseIsoDate(endDate) ?? new Date();
-  const [viewYear, setViewYear] = useState(initDate.getFullYear());
-  const [viewMonth, setViewMonth] = useState(initDate.getMonth());
+  const initDate = parseIsoDate(startDate) ?? parseIsoDate(endDate) ?? dayjs();
+  const [viewYear, setViewYear] = useState(initDate.year());
+  const [viewMonth, setViewMonth] = useState(initDate.month());
 
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const popRef = useRef<HTMLDivElement | null>(null);
@@ -486,28 +456,19 @@ export function DateRangePicker({
     setDraftEnd(endDate);
     setPickingEnd(false);
     setHoverIso(null);
-    const anchor = parseIsoDate(endDate) ?? parseIsoDate(startDate) ?? new Date();
-    setViewYear(anchor.getFullYear());
-    setViewMonth(anchor.getMonth());
+    const anchor = parseIsoDate(endDate) ?? parseIsoDate(startDate) ?? dayjs();
+    setViewYear(anchor.year());
+    setViewMonth(anchor.month());
   }, [open, startDate, endDate]);
 
-  useEffect(() => {
-    if (!open) return;
-    const onDown = (e: MouseEvent) => {
-      const t = e.target as Node;
-      if (triggerRef.current?.contains(t) || popRef.current?.contains(t)) return;
-      setOpen(false);
-    };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setOpen(false);
-    };
-    document.addEventListener("mousedown", onDown);
-    document.addEventListener("keydown", onKey);
-    return () => {
-      document.removeEventListener("mousedown", onDown);
-      document.removeEventListener("keydown", onKey);
-    };
-  }, [open]);
+  useClickAway(() => setOpen(false), [triggerRef, popRef], {
+    eventName: "mousedown",
+    enabled: open,
+  });
+
+  useKeyPress("esc", () => {
+    if (open) setOpen(false);
+  });
 
   const applyQuick = (s: string, e: string) => {
     setDraftStart(s);
@@ -535,7 +496,7 @@ export function DateRangePicker({
     }
   };
 
-  const ytdStart = `${new Date().getFullYear()}-01-01`;
+  const ytdStart = ytdStartIso();
   const today = todayIso();
 
   return (

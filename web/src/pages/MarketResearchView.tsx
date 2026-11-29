@@ -13,10 +13,15 @@ import {
   SlidersHorizontal,
 } from "lucide-react";
 import { KlineChart } from "../components/charts/KlineChart";
-import { DateRangePicker } from "../components/ui/DatePicker";
 import { HelpPopover } from "../components/ui/HelpPopover";
 import { Select, type SelectOption } from "../components/ui/Select";
 import { SymbolInput } from "../components/ui/SymbolInput";
+import {
+  CustomDateRangeRow,
+  TimeWindowSelect,
+  resolveTimeWindowQuery,
+} from "../components/ui/TimeWindowControls";
+import { usePersistedRecord } from "../hooks/usePersistedState";
 import {
   api,
   cleanLongbridgeText,
@@ -25,6 +30,13 @@ import {
   marketBadgeStyle,
   safeExternalUrl,
 } from "../lib/api";
+import {
+  BACKTEST_ADJUST_OPTIONS,
+  BACKTEST_PERIOD_OPTIONS,
+  BACKTEST_SESSION_OPTIONS,
+  buildBacktestDaysOptions,
+} from "../lib/backtestPrefs";
+import { isValidIsoDate } from "../lib/date";
 import { COMMON_INDICATOR_OPTIONS, getIndicatorHelp } from "../lib/glossary";
 import type {
   AdjustMode,
@@ -40,39 +52,87 @@ import type {
 
 const EMPTY_BARS: BarPoint[] = [];
 
-const PERIOD_OPTIONS: SelectOption<Period>[] = (
-  ["1m", "5m", "15m", "30m", "1h", "day", "week", "month"] as Period[]
-).map((p) => ({ value: p, label: p }));
+const RESEARCH_PREFS_STORAGE_KEY = "cairn.research.prefs.v1";
+const DEFAULT_RESEARCH_SYMBOL = "399006.SZ";
 
-const ADJUST_OPTIONS: SelectOption<AdjustMode>[] = [
-  { value: "forward", label: "动态前复权" },
-  { value: "none", label: "原始不复权" },
-];
-
-const DAYS_OPTIONS: SelectOption<string>[] = [
-  { value: "all", label: "全部本地缓存" },
-  { value: "7", label: "最近 7 天" },
-  { value: "15", label: "最近 15 天" },
-  { value: "30", label: "最近 30 天" },
-  { value: "90", label: "最近 90 天" },
-  { value: "365", label: "最近 1 年", hint: "365 天" },
-  { value: "1095", label: "最近 3 年", hint: "1095 天" },
-  { value: "2920", label: "最近 8 年", hint: "2920 天" },
-  { value: "custom", label: "自定义区间" },
-];
-
-const SESSION_OPTIONS: SelectOption<TradeSessionFilter>[] = [
-  { value: "intraday", label: "常规盘 (Intraday)" },
-  { value: "all", label: "全时段 (含盘前盘后)" },
-];
+const DAYS_OPTIONS: SelectOption<string>[] = buildBacktestDaysOptions("全部本地缓存");
 
 const DEFAULT_INDICES: { symbol: string; name: string }[] = [
-  { symbol: ".DJI.US", name: "道琼斯指数" },
+  { symbol: "399006.SZ", name: "创业板指" },
+  { symbol: "000001.SH", name: "上证指数" },
+  { symbol: "000300.SH", name: "沪深300" },
+  { symbol: "HSI.HK", name: "恒生指数" },
   { symbol: ".IXIC.US", name: "纳斯达克" },
   { symbol: ".SPX.US", name: "标普500" },
-  { symbol: "HSI.HK", name: "恒生指数" },
-  { symbol: "000001.SH", name: "上证指数" },
+  { symbol: ".DJI.US", name: "道琼斯指数" },
 ];
+
+interface ResearchPrefs {
+  period: Period;
+  daysPreset: string;
+  startDate: string;
+  endDate: string;
+  adjust: AdjustMode;
+  session: TradeSessionFilter;
+  autoSync: boolean;
+  selectedIndicators: string[];
+}
+
+const DEFAULT_RESEARCH_PREFS: ResearchPrefs = {
+  period: "day",
+  daysPreset: "365",
+  startDate: "",
+  endDate: "",
+  adjust: "forward",
+  session: "intraday",
+  autoSync: true,
+  selectedIndicators: ["ma", "vol", "macd"],
+};
+
+const VALID_PERIODS = new Set<Period>(BACKTEST_PERIOD_OPTIONS.map((o) => o.value));
+const VALID_ADJUSTS = new Set<AdjustMode>(BACKTEST_ADJUST_OPTIONS.map((o) => o.value));
+const VALID_SESSIONS = new Set<TradeSessionFilter>(BACKTEST_SESSION_OPTIONS.map((o) => o.value));
+const VALID_DAYS_PRESETS = new Set<string>(DAYS_OPTIONS.map((o) => o.value));
+const VALID_INDICATORS = new Set<string>(COMMON_INDICATOR_OPTIONS.map((o) => o.id));
+
+function sanitizeResearchPrefs(raw: unknown): Partial<ResearchPrefs> {
+  if (!raw || typeof raw !== "object") return {};
+  const obj = raw as Record<string, unknown>;
+  const out: Partial<ResearchPrefs> = {};
+
+  if (typeof obj.period === "string" && VALID_PERIODS.has(obj.period as Period)) {
+    out.period = obj.period as Period;
+  }
+  if (typeof obj.daysPreset === "string" && VALID_DAYS_PRESETS.has(obj.daysPreset)) {
+    out.daysPreset = obj.daysPreset;
+  }
+  if (obj.startDate === "" || isValidIsoDate(obj.startDate)) {
+    out.startDate = obj.startDate;
+  }
+  if (obj.endDate === "" || isValidIsoDate(obj.endDate)) {
+    out.endDate = obj.endDate;
+  }
+  if (typeof obj.adjust === "string" && VALID_ADJUSTS.has(obj.adjust as AdjustMode)) {
+    out.adjust = obj.adjust as AdjustMode;
+  }
+  if (typeof obj.session === "string" && VALID_SESSIONS.has(obj.session as TradeSessionFilter)) {
+    out.session = obj.session as TradeSessionFilter;
+  }
+  if (typeof obj.autoSync === "boolean") {
+    out.autoSync = obj.autoSync;
+  }
+  if (Array.isArray(obj.selectedIndicators)) {
+    out.selectedIndicators = Array.from(
+      new Set(
+        obj.selectedIndicators.filter(
+          (id): id is string => typeof id === "string" && VALID_INDICATORS.has(id)
+        )
+      )
+    );
+  }
+
+  return out;
+}
 
 interface MarketResearchViewProps {
   cacheItems: CacheItem[];
@@ -96,16 +156,15 @@ export function MarketResearchView({
   onDataChanged,
 }: MarketResearchViewProps) {
   const [symbol, setSymbol] = useState<string>(
-    () => preset?.symbol ?? cacheItems[0]?.symbol ?? universeSymbols[0]?.symbol ?? ".DJI.US"
+    () => preset?.symbol?.trim().toUpperCase() || DEFAULT_RESEARCH_SYMBOL
   );
-  const [period, setPeriod] = useState<Period>(() => preset?.period ?? "1h");
-  const [adjust, setAdjust] = useState<AdjustMode>("forward");
-  const [session, setSession] = useState<TradeSessionFilter>("intraday");
-  const [daysPreset, setDaysPreset] = useState<string>("365");
-  const [startDate, setStartDate] = useState<string>("");
-  const [endDate, setEndDate] = useState<string>("");
-  const [autoSync, setAutoSync] = useState<boolean>(true);
-  const [selectedIndicators, setSelectedIndicators] = useState<string[]>(["ma", "vol", "macd"]);
+  const { prefs, updatePrefs } = usePersistedRecord<ResearchPrefs>(
+    RESEARCH_PREFS_STORAGE_KEY,
+    DEFAULT_RESEARCH_PREFS,
+    sanitizeResearchPrefs
+  );
+  const { period, daysPreset, startDate, endDate, adjust, session, autoSync, selectedIndicators } =
+    prefs;
 
   const [barsResp, setBarsResp] = useState<BarsResponse | null>(null);
   const [loading, setLoading] = useState(false);
@@ -118,7 +177,7 @@ export function MarketResearchView({
   const [newsError, setNewsError] = useState<string | null>(null);
 
   const seqRef = useRef(0);
-  const initPickedRef = useRef(Boolean(preset));
+  const lastPresetRef = useRef<{ symbol: string; period?: Period } | null>(null);
 
   const mainIndOptions = useMemo(
     () => COMMON_INDICATOR_OPTIONS.filter((o) => o.pane === "main"),
@@ -130,14 +189,19 @@ export function MarketResearchView({
   );
 
   const quickChoices = useMemo(() => {
-    const map = new Map<string, { symbol: string; name: string; period?: Period; cached: boolean }>();
+    const map = new Map<string, { symbol: string; name: string; cached: boolean }>();
+    const defaultIdx = DEFAULT_INDICES[0];
+    map.set(defaultIdx.symbol, {
+      symbol: defaultIdx.symbol,
+      name: symbolNames?.[defaultIdx.symbol] || defaultIdx.name,
+      cached: cacheItems.some((c) => c.symbol.toUpperCase() === defaultIdx.symbol),
+    });
     for (const c of cacheItems) {
       const key = c.symbol.toUpperCase();
-      if (!map.has(key) || c.period === period) {
+      if (!map.has(key)) {
         map.set(key, {
           symbol: key,
           name: c.name || symbolNames?.[key] || "",
-          period: c.period,
           cached: true,
         });
       }
@@ -154,29 +218,28 @@ export function MarketResearchView({
       }
     }
     return Array.from(map.values()).slice(0, 12);
-  }, [cacheItems, universeSymbols, symbolNames, period]);
+  }, [cacheItems, universeSymbols, symbolNames]);
 
   const loadBars = useCallback(
     async (override?: { symbol?: string; period?: Period }) => {
       const targetSym = (override?.symbol ?? symbol).trim().toUpperCase();
       const targetPeriod = override?.period ?? period;
       if (!targetSym) return;
-      if (daysPreset === "custom" && !startDate) return;
+      const windowQuery = resolveTimeWindowQuery(daysPreset, startDate, endDate);
+      if (!windowQuery.valid) return;
 
       const seq = ++seqRef.current;
       setLoading(true);
       setError(null);
       try {
-        const daysVal =
-          daysPreset === "all" || daysPreset === "custom" ? undefined : Number(daysPreset);
         const res = await api.getBars({
           symbol: targetSym,
           period: targetPeriod,
           session,
           adjust,
-          start: daysPreset === "custom" && startDate ? startDate : undefined,
-          end: daysPreset === "custom" && endDate ? endDate : undefined,
-          days: daysVal,
+          start: windowQuery.start ?? undefined,
+          end: windowQuery.end ?? undefined,
+          days: windowQuery.days ?? undefined,
           limit: 12000,
           indicators: selectedIndicators,
           autoSync,
@@ -208,23 +271,16 @@ export function MarketResearchView({
     ]
   );
 
-  // Sync first cached item symbol once bootstrap finishes if no preset was provided (keep default 1h period)
+  // Consume external preset (e.g. from Cache / Global Markets / Backtest page)
   useEffect(() => {
-    if (!initPickedRef.current && cacheItems.length > 0) {
-      initPickedRef.current = true;
-      const first = cacheItems.find((c) => c.period === "1h") ?? cacheItems[0];
-      setSymbol(first.symbol);
+    if (!preset || lastPresetRef.current === preset) return;
+    lastPresetRef.current = preset;
+    setSymbol(preset.symbol.trim().toUpperCase());
+    if (preset.period) {
+      updatePrefs({ period: preset.period });
     }
-  }, [cacheItems]);
-
-  // Consume external preset (e.g. from Cache page)
-  useEffect(() => {
-    if (!preset) return;
-    initPickedRef.current = true;
-    setSymbol(preset.symbol.toUpperCase());
-    if (preset.period) setPeriod(preset.period);
     onPresetConsumed?.();
-  }, [preset, onPresetConsumed]);
+  }, [preset, onPresetConsumed, updatePrefs]);
 
   // Reload whenever query inputs or indicator toggles change
   useEffect(() => {
@@ -232,9 +288,10 @@ export function MarketResearchView({
   }, [loadBars]);
 
   const toggleIndicator = (id: string) => {
-    setSelectedIndicators((prev) =>
-      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
-    );
+    const nextIndicators = selectedIndicators.includes(id)
+      ? selectedIndicators.filter((x) => x !== id)
+      : [...selectedIndicators, id];
+    updatePrefs({ selectedIndicators: nextIndicators });
   };
 
   const loadNews = async () => {
@@ -338,38 +395,36 @@ export function MarketResearchView({
               onChange={setSymbol}
               onSelectItem={(item) => {
                 if (item.name) onResolveSymbolName?.(item.symbol, item.name);
-                if (item.cached && item.cached_period) setPeriod(item.cached_period);
               }}
               onCatalogSynced={onDataChanged}
-              placeholder="输入代码或名称，如 道琼斯 / 纳斯达克 / 腾讯 / 茅台"
+              placeholder="输入代码或名称，如 创业板指 / 道琼斯 / 纳斯达克 / 腾讯 / 茅台"
             />
           </div>
           <div className="md:col-span-2">
             <label className="block text-[11px] font-medium text-slate-400 mb-1">K 线周期</label>
             <Select
               value={period}
-              options={PERIOD_OPTIONS}
-              onChange={setPeriod}
+              options={BACKTEST_PERIOD_OPTIONS}
+              onChange={(v) => updatePrefs({ period: v })}
               buttonClassName="px-2.5 py-2 font-mono-num"
               ariaLabel="K 线周期"
             />
           </div>
-          <div className="md:col-span-2">
-            <label className="block text-[11px] font-medium text-slate-400 mb-1">时间窗口</label>
-            <Select
-              value={daysPreset}
-              options={DAYS_OPTIONS}
-              onChange={setDaysPreset}
-              buttonClassName="px-2.5 py-2"
-              ariaLabel="时间窗口"
-            />
-          </div>
+          <TimeWindowSelect
+            className="md:col-span-2"
+            label="时间窗口"
+            value={daysPreset}
+            options={DAYS_OPTIONS}
+            onChange={(v) => updatePrefs({ daysPreset: v })}
+            buttonClassName="px-2.5 py-2"
+            ariaLabel="时间窗口"
+          />
           <div className="md:col-span-2">
             <label className="block text-[11px] font-medium text-slate-400 mb-1">复权口径</label>
             <Select
               value={adjust}
-              options={ADJUST_OPTIONS}
-              onChange={setAdjust}
+              options={BACKTEST_ADJUST_OPTIONS}
+              onChange={(v) => updatePrefs({ adjust: v })}
               buttonClassName="px-2.5 py-2"
               ariaLabel="复权口径"
             />
@@ -378,28 +433,22 @@ export function MarketResearchView({
             <label className="block text-[11px] font-medium text-slate-400 mb-1">交易时段</label>
             <Select
               value={session}
-              options={SESSION_OPTIONS}
-              onChange={setSession}
+              options={BACKTEST_SESSION_OPTIONS}
+              onChange={(v) => updatePrefs({ session: v })}
               buttonClassName="px-2.5 py-2"
               ariaLabel="交易时段"
             />
           </div>
         </div>
 
-        {daysPreset === "custom" && (
-          <div className="flex flex-wrap items-center gap-3 rounded-lg border border-slate-800 bg-slate-900/50 px-3 py-2 text-xs">
-            <span className="text-[11px] font-medium text-slate-400">自定义研究区间</span>
-            <DateRangePicker
-              className="w-64"
-              startDate={startDate}
-              endDate={endDate}
-              onChange={(s, e) => {
-                setStartDate(s);
-                setEndDate(e);
-              }}
-            />
-          </div>
-        )}
+        <CustomDateRangeRow
+          visible={daysPreset === "custom"}
+          layout="bar"
+          label="自定义研究区间"
+          startDate={startDate}
+          endDate={endDate}
+          onChange={(s, e) => updatePrefs({ startDate: s, endDate: e })}
+        />
 
         {/* Quick Symbol Chips + Auto-Sync Toggle */}
         <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
@@ -411,10 +460,7 @@ export function MarketResearchView({
                 <button
                   key={item.symbol}
                   type="button"
-                  onClick={() => {
-                    setSymbol(item.symbol);
-                    if (item.period) setPeriod(item.period);
-                  }}
+                  onClick={() => setSymbol(item.symbol)}
                   className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-mono-num border transition cursor-pointer ${
                     active
                       ? "bg-cyan-500/20 text-cyan-200 border-cyan-500/45"
@@ -436,7 +482,7 @@ export function MarketResearchView({
             <input
               type="checkbox"
               checked={autoSync}
-              onChange={(e) => setAutoSync(e.target.checked)}
+              onChange={(e) => updatePrefs({ autoSync: e.target.checked })}
               className="h-3.5 w-3.5 accent-cyan-400 rounded cursor-pointer"
             />
             <span>缓存缺失自动拉取</span>
@@ -450,14 +496,11 @@ export function MarketResearchView({
           <div className="flex items-center gap-2 text-xs">
             <SlidersHorizontal className="w-3.5 h-3.5 text-cyan-400" />
             <span className="font-semibold text-slate-200">常用技术指标叠加</span>
-            <span className="text-[11px] text-slate-500">
-              点击指标名自由开关，点击旁边 <strong className="text-cyan-400">?</strong> 查看新手白话解读
-            </span>
           </div>
           <div className="flex items-center gap-2 text-[11px]">
             <button
               type="button"
-              onClick={() => setSelectedIndicators(["ma", "vol", "macd"])}
+              onClick={() => updatePrefs({ selectedIndicators: ["ma", "vol", "macd"] })}
               className="text-cyan-400 hover:text-cyan-300 cursor-pointer"
             >
               经典默认
@@ -465,7 +508,9 @@ export function MarketResearchView({
             <span className="text-slate-700">·</span>
             <button
               type="button"
-              onClick={() => setSelectedIndicators(["ma", "boll", "vol", "macd", "rsi"])}
+              onClick={() =>
+                updatePrefs({ selectedIndicators: ["ma", "boll", "vol", "macd", "rsi"] })
+              }
               className="text-emerald-400 hover:text-emerald-300 cursor-pointer"
             >
               全能看盘
@@ -473,7 +518,7 @@ export function MarketResearchView({
             <span className="text-slate-700">·</span>
             <button
               type="button"
-              onClick={() => setSelectedIndicators(["vol"])}
+              onClick={() => updatePrefs({ selectedIndicators: ["vol"] })}
               className="text-slate-400 hover:text-slate-200 cursor-pointer"
             >
               仅裸 K + 成交量
