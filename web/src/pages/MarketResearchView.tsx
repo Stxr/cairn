@@ -74,6 +74,7 @@ const DEFAULT_INDICES: { symbol: string; name: string }[] = [
 ];
 
 interface ResearchPrefs {
+  symbol: string;
   period: Period;
   daysPreset: string;
   startDate: string;
@@ -87,6 +88,7 @@ interface ResearchPrefs {
 const DEFAULT_RESEARCH_INDICATORS = ["ma", "vol", "macd"];
 
 const DEFAULT_RESEARCH_PREFS: ResearchPrefs = {
+  symbol: DEFAULT_RESEARCH_SYMBOL,
   period: "day",
   daysPreset: "365",
   startDate: "",
@@ -110,6 +112,12 @@ function sanitizeResearchPrefs(raw: unknown): Partial<ResearchPrefs> {
   const obj = raw as Record<string, unknown>;
   const out: Partial<ResearchPrefs> = {};
 
+  if (typeof obj.symbol === "string") {
+    const cleanSym = obj.symbol.trim().toUpperCase();
+    if (cleanSym && cleanSym.length <= 32) {
+      out.symbol = cleanSym;
+    }
+  }
   if (typeof obj.period === "string" && VALID_PERIODS.has(obj.period as Period)) {
     out.period = obj.period as Period;
   }
@@ -162,6 +170,10 @@ function indicatorsDifferFromDefault(list: string[]): boolean {
 
 function extractResearchPrefsFromQuery(params: URLSearchParams): Partial<ResearchPrefs> {
   const patch: Partial<ResearchPrefs> = {};
+  const urlSym = params.get("symbol")?.trim().toUpperCase();
+  if (urlSym) {
+    patch.symbol = urlSym;
+  }
   if (params.has("period")) {
     patch.period = readEnumParam<Period>(params, "period", VALID_PERIOD_LIST, "day");
   }
@@ -208,18 +220,31 @@ export function MarketResearchView({
   onDataChanged,
 }: MarketResearchViewProps) {
   const initialQuery = useMemo(() => getInitialTabParams("research"), []);
-  const urlSymbolInit = initialQuery.get("symbol")?.trim().toUpperCase() || "";
 
-  const [symbol, setSymbol] = useState<string>(
-    () => urlSymbolInit || DEFAULT_RESEARCH_SYMBOL
-  );
   const { prefs, updatePrefs } = usePersistedRecord<ResearchPrefs>(
     RESEARCH_PREFS_STORAGE_KEY,
     DEFAULT_RESEARCH_PREFS,
     sanitizeResearchPrefs
   );
-  const { period, daysPreset, startDate, endDate, adjust, session, autoSync, selectedIndicators } =
-    prefs;
+  const {
+    symbol,
+    period,
+    daysPreset,
+    startDate,
+    endDate,
+    adjust,
+    session,
+    autoSync,
+    selectedIndicators,
+  } = prefs;
+
+  const setSymbol = useCallback(
+    (next: string) => {
+      const clean = next.trim().toUpperCase();
+      if (clean) updatePrefs({ symbol: clean });
+    },
+    [updatePrefs]
+  );
 
   useEffect(() => {
     const patch = extractResearchPrefsFromQuery(initialQuery);
@@ -254,10 +279,6 @@ export function MarketResearchView({
         : undefined,
     },
     (params) => {
-      const nextSym = params.get("symbol")?.trim().toUpperCase();
-      if (nextSym) {
-        setSymbol(nextSym);
-      }
       const patch = extractResearchPrefsFromQuery(params);
       if (Object.keys(patch).length > 0) {
         updatePrefs(patch);
