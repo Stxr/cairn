@@ -116,10 +116,10 @@ web/
     │   ├── api.ts                    # 统一 HTTP 客户端、ApiError、AUTH_REQUIRED 拦截与格式化工具
     │   └── glossary.ts               # 新手友好 ? 知识浮层文案（指标 / 策略 / KPI / 宏观资产）
     ├── pages/                        # 11 个独立业务工作区（均接入 URL 路由与查询参数同步）
-    │   ├── GlobalMarketsView.tsx     # /markets   全球 6 大资产板块 + 时间轴回溯 + 宏观/情绪 + 收藏
+    │   ├── GlobalMarketsView.tsx     # /markets   全球 6 大资产板块 + 时间轴回溯 + 宏观/情绪 + 收藏（默认首页）
     │   ├── MarketResearchView.tsx    # /research  大盘与个股纯看盘复盘 + 多指标自由叠加
     │   ├── NewsAiView.tsx            # /intel     长桥资讯/热议 + AI 研判台账 + 沪深300 ETF 占比
-    │   ├── BacktestWorkbench.tsx     # /backtest  单标的回测工作台（默认首页）
+    │   ├── BacktestWorkbench.tsx     # /backtest  单标的回测工作台
     │   ├── PortfolioBacktestView.tsx # /portfolio 多标的共享资金池组合回测与周期再平衡
     │   ├── StrategyCompareView.tsx   # /compare   同股比策略 / 同策略比标的横评 + 页内预览
     │   ├── GridOptimizer.tsx         # /grid      1D/2D 参数网格寻优与热力图
@@ -157,7 +157,7 @@ Cairn Web 是典型的**多工作区 Keep-Alive 金融终端**：用户频繁在
 
 直接引入重型路由库往往与 Keep-Alive 保活、页内选项免污染后退栈、跨页深链接水合产生额外胶水代码。因此 `web/src/lib/router.ts` 基于浏览器原生 History API + React 19 `useSyncExternalStore` 封装了约 400 行零依赖核心路由层：
 
-- **单一路由表 `ROUTES`**：集中定义每个 `TabId` 的规范路径（如 `/markets`、`/backtest`）、页面标题与兼容别名（如 `/global` → `/markets`、`/news` → `/intel`）；访问 `/` 或未知路径时无刷新规范化至默认页 `/backtest`。
+- **单一路由表 `ROUTES`**：集中定义每个 `TabId` 的规范路径（如 `/markets`、`/backtest`）、页面标题与兼容别名（如 `/global` → `/markets`、`/news` → `/intel`）；访问 `/` 或未知路径时无刷新规范化至首个 Tab 默认页 `/markets`。
 - **双轨历史记录策略**：
   - 侧边栏切换（`navigateToTab`）与跨页深链接跳转（`navigateDeepLink`）调用 **`history.pushState`**，完整支持浏览器前进/后退；侧边栏渲染标准 `<a href>`，原生支持 `Cmd/Ctrl + 点击` 新标签页打开与右键复制链接。
   - 页内核心选项变更（切换标的、周期、策略、分组、时间区间等）通过 `useTabQuerySync` 调用 **`history.replaceState`**，实时更新可分享 URL 且不污染后退历史；**默认值自动省略**以保持链接干净。

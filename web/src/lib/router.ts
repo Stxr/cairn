@@ -26,7 +26,7 @@ export const ROUTES: readonly RouteDefinition[] = [
   { id: "system", path: "/system", title: "连接与体检", aliases: ["/doctor", "/connect"] },
 ] as const;
 
-export const DEFAULT_TAB: TabId = "backtest";
+export const DEFAULT_TAB: TabId = "global";
 export const APP_TITLE_SUFFIX = "Cairn 叠石量化";
 
 const ROUTE_BY_ID = new Map<TabId, RouteDefinition>();

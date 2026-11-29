@@ -58,7 +58,7 @@ import type {
 
 const EMPTY_BARS: BarPoint[] = [];
 
-const RESEARCH_PREFS_STORAGE_KEY = "cairn.research.prefs.v1";
+const RESEARCH_PREFS_STORAGE_KEY = "cairn.research.prefs.v2";
 const DEFAULT_RESEARCH_SYMBOL = "399006.SZ";
 
 const DAYS_OPTIONS: SelectOption<string>[] = buildBacktestDaysOptions("全部本地缓存");
@@ -221,10 +221,18 @@ export function MarketResearchView({
 }: MarketResearchViewProps) {
   const initialQuery = useMemo(() => getInitialTabParams("research"), []);
 
-  const { prefs, updatePrefs } = usePersistedRecord<ResearchPrefs>(
+  const { prefs: storedPrefs, updatePrefs: savePrefs } = usePersistedRecord<ResearchPrefs>(
     RESEARCH_PREFS_STORAGE_KEY,
     DEFAULT_RESEARCH_PREFS,
     sanitizeResearchPrefs
+  );
+  const [urlOverride, setUrlOverride] = useState<Partial<ResearchPrefs>>(() =>
+    extractResearchPrefsFromQuery(initialQuery)
+  );
+
+  const effectivePrefs = useMemo<ResearchPrefs>(
+    () => ({ ...storedPrefs, ...urlOverride }),
+    [storedPrefs, urlOverride]
   );
   const {
     symbol,
@@ -236,7 +244,21 @@ export function MarketResearchView({
     session,
     autoSync,
     selectedIndicators,
-  } = prefs;
+  } = effectivePrefs;
+
+  const updatePrefs = useCallback(
+    (patch: Partial<ResearchPrefs>) => {
+      savePrefs(patch);
+      setUrlOverride((prev) => {
+        const keys = Object.keys(patch) as (keyof ResearchPrefs)[];
+        if (keys.every((k) => prev[k] === undefined)) return prev;
+        const next = { ...prev };
+        for (const k of keys) delete next[k];
+        return next;
+      });
+    },
+    [savePrefs]
+  );
 
   const setSymbol = useCallback(
     (next: string) => {
@@ -245,11 +267,6 @@ export function MarketResearchView({
     },
     [updatePrefs]
   );
-
-  useEffect(() => {
-    const patch = extractResearchPrefsFromQuery(initialQuery);
-    if (Object.keys(patch).length > 0) updatePrefs(patch);
-  }, [initialQuery, updatePrefs]);
 
   const [barsResp, setBarsResp] = useState<BarsResponse | null>(null);
   const [loading, setLoading] = useState(false);
@@ -263,11 +280,15 @@ export function MarketResearchView({
 
   const seqRef = useRef(0);
 
+  const normalizedSymbol = symbol.trim().toUpperCase();
   useTabQuerySync(
     "research",
     active,
     {
-      symbol: symbol.trim().toUpperCase() || undefined,
+      symbol:
+        normalizedSymbol && normalizedSymbol !== DEFAULT_RESEARCH_SYMBOL
+          ? normalizedSymbol
+          : undefined,
       period: period !== "day" ? period : undefined,
       days: daysPreset !== "365" ? daysPreset : undefined,
       start: daysPreset === "custom" && startDate ? startDate : undefined,
@@ -279,10 +300,7 @@ export function MarketResearchView({
         : undefined,
     },
     (params) => {
-      const patch = extractResearchPrefsFromQuery(params);
-      if (Object.keys(patch).length > 0) {
-        updatePrefs(patch);
-      }
+      setUrlOverride(extractResearchPrefsFromQuery(params));
     }
   );
 
