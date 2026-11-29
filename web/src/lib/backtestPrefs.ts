@@ -153,6 +153,34 @@ function sanitizeStoredPrefs(raw: unknown): StoredBacktestPrefs {
   return out;
 }
 
+/**
+ * Extract validated BacktestCommonPrefs overrides from URL query parameters.
+ * Explicit URL params take precedence over persisted localStorage prefs when opening a shared link.
+ */
+export function extractBacktestPrefsFromQuery(params: URLSearchParams): StoredBacktestPrefs {
+  const raw: Record<string, unknown> = {};
+  const period = params.get("period")?.trim();
+  if (period) raw.period = period;
+  const days = params.get("days")?.trim();
+  if (days) raw.daysPreset = days;
+  const start = params.get("start")?.trim();
+  if (start) raw.startDate = start;
+  const end = params.get("end")?.trim();
+  if (end) raw.endDate = end;
+  const adjust = params.get("adjust")?.trim();
+  if (adjust) raw.adjust = adjust;
+  const session = params.get("session")?.trim();
+  if (session) raw.session = session;
+  const capital = params.get("capital")?.trim();
+  if (capital) raw.capital = Number(capital);
+  const slippage = params.get("slippage")?.trim();
+  if (slippage) raw.slippageBps = Number(slippage);
+  const rebalance = params.get("rebalance")?.trim();
+  if (rebalance) raw.rebalanceDays = Number(rebalance);
+  const cashYield = params.get("yield")?.trim();
+  if (cashYield) raw.cashYield = Number(cashYield);
+  return sanitizeStoredPrefs(raw);
+}
 export function updateBacktestCommonPrefs(patch: StoredBacktestPrefs): void {
   patchPersistedRecord<BacktestCommonPrefs>(BACKTEST_PREFS_STORAGE_KEY, patch, sanitizeStoredPrefs);
 }

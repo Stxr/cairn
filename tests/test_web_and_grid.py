@@ -1206,3 +1206,54 @@ async def test_monitor_sse_stream_exits_immediately_on_shutdown(tmp_path: Path) 
     assert resp.status_code == 200
     assert "event: snapshot" in resp.text
     assert elapsed < 3.0, f"SSE stream hung on shutdown ({elapsed:.2f}s)"
+
+
+def test_spa_deep_routes_fallback_and_api_404(tmp_path: Path) -> None:
+    """All workspace client routes return index.html while unknown /api paths still 404."""
+    dist = tmp_path / "dist"
+    assets = dist / "assets"
+    assets.mkdir(parents=True)
+    (dist / "index.html").write_text("<!doctype html><div id='root'>cairn-spa</div>", encoding="utf-8")
+    (assets / "app.js").write_text("console.log('ok');", encoding="utf-8")
+
+    cfg = CairnSettings(data_dir=tmp_path / "data")
+    state_db = StateDatabase(tmp_path / "state.sqlite")
+    store = MarketDataStore(tmp_path / "data", state_db)
+    uni_path = tmp_path / "universe.yaml"
+    strat_path = tmp_path / "strategies.yaml"
+    uni_path.write_text("markets: {}\n", encoding="utf-8")
+    strat_path.write_text("strategies: []\n", encoding="utf-8")
+
+    web_app = create_app(
+        settings=cfg,
+        state_db=state_db,
+        store=store,
+        universe_path=uni_path,
+        strategies_path=strat_path,
+        dist_dir=dist,
+    )
+    client = TestClient(web_app)
+
+    for route_path in [
+        "/",
+        "/markets",
+        "/markets?group=us&asset=SPX",
+        "/research?symbol=700.HK&period=day",
+        "/intel?view=macro_csi300",
+        "/backtest?symbol=NVDA.US&strategy=ema_cross&p.fast_period=7",
+        "/portfolio?strategy=macro_all_weather&allocs=510300.SH:50,159915.SZ:50",
+        "/compare?mode=symbols&strategy=vwap_reversion",
+        "/grid?symbol=700.HK&metric=sharpe_ratio",
+        "/monitor?tab=events&market=HK",
+        "/cache?symbol=700.HK&period=1h",
+        "/ops?hours=72&market=CN",
+        "/system",
+    ]:
+        r = client.get(route_path)
+        assert r.status_code == 200, f"expected 200 for {route_path}"
+        assert "cairn-spa" in r.text
+
+    assert client.get("/assets/app.js").status_code == 200
+    assert client.get("/api").status_code == 404
+    assert client.get("/api/does-not-exist").status_code == 404
+

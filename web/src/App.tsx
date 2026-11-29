@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Activity,
   CandlestickChart,
+  Check,
   ChevronLeft,
   ChevronRight,
   Database,
@@ -13,6 +14,7 @@ import {
   Menu,
   Radio,
   RefreshCw,
+  Share2,
   Shield,
   Sparkles,
   Stethoscope,
@@ -21,8 +23,17 @@ import {
 } from "lucide-react";
 import { AuthConnectModal } from "./components/AuthConnectModal";
 import { ToastViewport, toast } from "./components/ui/Toast";
-import { usePersistedRecord } from "./hooks/usePersistedState";
+import { usePersistedState } from "./hooks/usePersistedState";
 import { api, setAuthRequiredHandler } from "./lib/api";
+import {
+  type QueryRecord,
+  getTabHref,
+  isModifiedClick,
+  navigateDeepLink,
+  navigateToTab,
+  setRouteDocumentTitle,
+  useRoute,
+} from "./lib/router";
 import { BacktestWorkbench } from "./pages/BacktestWorkbench";
 import { CacheQuotaView } from "./pages/CacheQuotaView";
 import { GlobalMarketsView } from "./pages/GlobalMarketsView";
@@ -147,44 +158,23 @@ const NAV_GROUPS: NavGroup[] = [
 ];
 
 const ALL_NAV_ITEMS: NavItem[] = NAV_GROUPS.flatMap((g) => g.items);
-const VALID_TAB_IDS = new Set<TabId>(ALL_NAV_ITEMS.map((i) => i.id));
-const SHELL_PREFS_STORAGE_KEY = "cairn.ui.shell.v1";
+const SIDEBAR_COLLAPSED_STORAGE_KEY = "cairn.ui.sidebar_collapsed.v1";
 
-interface ShellPrefs {
-  activeTab: TabId;
-  sidebarCollapsed: boolean;
-}
-
-const DEFAULT_SHELL_PREFS: ShellPrefs = {
-  activeTab: "backtest",
-  sidebarCollapsed: false,
-};
-
-function sanitizeShellPrefs(raw: unknown): Partial<ShellPrefs> {
-  if (!raw || typeof raw !== "object") return {};
-  const obj = raw as Record<string, unknown>;
-  const out: Partial<ShellPrefs> = {};
-  if (typeof obj.activeTab === "string" && VALID_TAB_IDS.has(obj.activeTab as TabId)) {
-    out.activeTab = obj.activeTab as TabId;
-  }
-  if (typeof obj.sidebarCollapsed === "boolean") {
-    out.sidebarCollapsed = obj.sidebarCollapsed;
-  }
-  return out;
+function sanitizeBool(raw: unknown): boolean | undefined {
+  return typeof raw === "boolean" ? raw : undefined;
 }
 
 export default function App() {
-  const { prefs: shellPrefs, setPref: setShellPref } = usePersistedRecord<ShellPrefs>(
-    SHELL_PREFS_STORAGE_KEY,
-    DEFAULT_SHELL_PREFS,
-    sanitizeShellPrefs
+  const route = useRoute();
+  const activeTab = route.tab;
+  const [mountedTabs, setMountedTabs] = useState<TabId[]>(() => [route.tab]);
+  const [sidebarCollapsed, setSidebarCollapsed] = usePersistedState<boolean>(
+    SIDEBAR_COLLAPSED_STORAGE_KEY,
+    false,
+    sanitizeBool
   );
-  const { activeTab, sidebarCollapsed } = shellPrefs;
-  const setSidebarCollapsed = (v: boolean | ((prev: boolean) => boolean)) =>
-    setShellPref("sidebarCollapsed", typeof v === "function" ? v(sidebarCollapsed) : v);
-
-  const [mountedTabs, setMountedTabs] = useState<TabId[]>(() => [activeTab]);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [copiedLink, setCopiedLink] = useState(false);
 
   useEffect(() => {
     setMountedTabs((prev) => (prev.includes(activeTab) ? prev : [...prev, activeTab]));
@@ -195,13 +185,28 @@ export default function App() {
   const [quotaData, setQuotaData] = useState<QuotaResponse | null>(null);
   const [strategiesData, setStrategiesData] = useState<StrategiesResponse | null>(null);
   const [authStatus, setAuthStatus] = useState<AuthStatus | null>(null);
-  const [preset, setPreset] = useState<WorkbenchPreset | null>(null);
-  const [researchPreset, setResearchPreset] = useState<{ symbol: string; period?: Period } | null>(null);
   const [refreshing, setRefreshing] = useState(false);
 
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [authModalReason, setAuthModalReason] = useState<string | null>(null);
   const [resolvedNames, setResolvedNames] = useState<Record<string, string>>({});
+
+  useEffect(() => {
+    setMountedTabs((prev) => (prev.includes(activeTab) ? prev : [...prev, activeTab]));
+    setMobileMenuOpen(false);
+  }, [activeTab]);
+
+  // Keep browser tab title informative with active route & primary symbol/asset context
+  useEffect(() => {
+    const params = new URLSearchParams(route.search);
+    const ctx =
+      params.get("symbol") ||
+      params.get("asset") ||
+      params.get("macro") ||
+      params.get("strategy") ||
+      (params.get("view") === "macro_csi300" ? "沪深300 ETF" : null);
+    setRouteDocumentTitle(route.tab, ctx);
+  }, [route.tab, route.search]);
 
   const rememberSymbolName = useCallback((symbol: string, name: string) => {
     const sym = symbol.trim().toUpperCase();
@@ -250,30 +255,49 @@ export default function App() {
     return () => setAuthRequiredHandler(null);
   }, []);
 
-  const switchTab = useCallback(
-    (nextTab: TabId) => {
-      setMountedTabs((prev) => (prev.includes(nextTab) ? prev : [...prev, nextTab]));
-      setShellPref("activeTab", nextTab);
-      setMobileMenuOpen(false);
-    },
-    [setShellPref]
-  );
+  const switchTab = useCallback((nextTab: TabId) => {
+    navigateToTab(nextTab);
+    setMobileMenuOpen(false);
+  }, []);
 
-  const handleOpenInWorkbench = useCallback(
-    (nextPreset: WorkbenchPreset) => {
-      setPreset({ ...nextPreset });
-      switchTab("backtest");
-    },
-    [switchTab]
-  );
+  const handleOpenInWorkbench = useCallback((nextPreset: WorkbenchPreset) => {
+    const query: QueryRecord = {
+      symbol: nextPreset.symbol.trim().toUpperCase(),
+      period: nextPreset.period && nextPreset.period !== "1h" ? nextPreset.period : undefined,
+      strategy: nextPreset.strategyType,
+      focus: nextPreset.focusTime,
+    };
+    if (nextPreset.params) {
+      for (const [k, v] of Object.entries(nextPreset.params)) {
+        if (Number.isFinite(v)) {
+          query[`p.${k}`] = v;
+        }
+      }
+    }
+    navigateDeepLink("backtest", query);
+  }, []);
 
-  const handleOpenInResearch = useCallback(
-    (nextPreset: { symbol: string; period?: Period }) => {
-      setResearchPreset({ ...nextPreset });
-      switchTab("research");
-    },
-    [switchTab]
-  );
+  const handleOpenInResearch = useCallback((nextPreset: { symbol: string; period?: Period }) => {
+    navigateDeepLink("research", {
+      symbol: nextPreset.symbol.trim().toUpperCase(),
+      period: nextPreset.period && nextPreset.period !== "1h" ? nextPreset.period : undefined,
+    });
+  }, []);
+
+  const handleCopyShareLink = useCallback(async () => {
+    const href = window.location.href;
+    try {
+      await navigator.clipboard.writeText(href);
+      setCopiedLink(true);
+      toast.success("已复制当前页面链接", {
+        id: "cairn-copy-link",
+        description: `${window.location.pathname}${window.location.search}`,
+      });
+      window.setTimeout(() => setCopiedLink(false), 1800);
+    } catch {
+      toast.info("请手动复制浏览器地址栏链接", { description: href });
+    }
+  }, []);
 
   const handleAuthenticated = useCallback(
     (nextStatus: AuthStatus) => {
@@ -331,12 +355,18 @@ export default function App() {
           {group.items.map((item) => {
             const Icon = item.icon;
             const active = activeTab === item.id;
+            const href = getTabHref(item.id);
             return (
-              <button
+              <a
                 key={item.id}
-                type="button"
+                href={href}
+                aria-current={active ? "page" : undefined}
                 title={collapsed ? `${item.label} — ${item.desc}` : undefined}
-                onClick={() => switchTab(item.id)}
+                onClick={(e) => {
+                  if (isModifiedClick(e)) return;
+                  e.preventDefault();
+                  switchTab(item.id);
+                }}
                 className={`group relative w-full flex items-center ${
                   collapsed ? "justify-center px-2" : "justify-between px-2.5"
                 } py-2 rounded-lg text-xs font-medium transition cursor-pointer ${
@@ -360,7 +390,7 @@ export default function App() {
                     }`}
                   />
                 )}
-              </button>
+              </a>
             );
           })}
         </div>
@@ -520,6 +550,20 @@ export default function App() {
 
             <button
               type="button"
+              onClick={() => void handleCopyShareLink()}
+              title="复制当前视图链接（含当前选项与参数）"
+              className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg border border-slate-800 bg-slate-900/90 text-slate-400 hover:text-cyan-200 hover:border-cyan-500/40 transition cursor-pointer text-[11px]"
+            >
+              {copiedLink ? (
+                <Check className="w-3.5 h-3.5 text-emerald-400" />
+              ) : (
+                <Share2 className="w-3.5 h-3.5" />
+              )}
+              <span className="hidden md:inline">{copiedLink ? "已复制" : "分享"}</span>
+            </button>
+
+            <button
+              type="button"
               onClick={() => void loadBootstrap(true)}
               title="刷新缓存与元数据"
               className="p-1.5 rounded-lg border border-slate-800 bg-slate-900/90 text-slate-400 hover:text-slate-100 hover:border-slate-700 transition cursor-pointer"
@@ -544,11 +588,10 @@ export default function App() {
           {mountedTabs.includes("research") && (
             <div className={activeTab === "research" ? "" : "hidden"}>
               <MarketResearchView
+                active={activeTab === "research"}
                 cacheItems={cacheData?.items ?? []}
                 universeSymbols={cacheData?.universe_symbols ?? []}
                 symbolNames={symbolNameMap}
-                preset={researchPreset}
-                onPresetConsumed={() => setResearchPreset(null)}
                 onJumpBacktest={handleOpenInWorkbench}
                 onResolveSymbolName={rememberSymbolName}
                 onDataChanged={() => void loadBootstrap()}
@@ -559,6 +602,7 @@ export default function App() {
           {mountedTabs.includes("intel") && (
             <div className={activeTab === "intel" ? "" : "hidden"}>
               <NewsAiView
+                active={activeTab === "intel"}
                 cacheItems={cacheData?.items ?? []}
                 universeSymbols={cacheData?.universe_symbols ?? []}
                 symbolNames={symbolNameMap}
@@ -574,13 +618,12 @@ export default function App() {
           {mountedTabs.includes("backtest") && (
             <div className={activeTab === "backtest" ? "" : "hidden"}>
               <BacktestWorkbench
+                active={activeTab === "backtest"}
                 cacheItems={cacheData?.items ?? []}
                 universeSymbols={cacheData?.universe_symbols ?? []}
                 symbolNames={symbolNameMap}
                 strategies={strategiesData?.builtins ?? []}
                 aiStatus={strategiesData?.ai_status ?? null}
-                preset={preset}
-                onPresetConsumed={() => setPreset(null)}
                 onOpenCompare={() => switchTab("compare")}
                 onOpenResearch={handleOpenInResearch}
                 onResolveSymbolName={rememberSymbolName}
@@ -592,6 +635,7 @@ export default function App() {
           {mountedTabs.includes("portfolio") && (
             <div className={activeTab === "portfolio" ? "" : "hidden"}>
               <PortfolioBacktestView
+                active={activeTab === "portfolio"}
                 strategies={strategiesData?.builtins ?? []}
                 symbolNames={symbolNameMap}
                 onResolveSymbolName={rememberSymbolName}
@@ -603,6 +647,7 @@ export default function App() {
           {mountedTabs.includes("compare") && (
             <div className={activeTab === "compare" ? "" : "hidden"}>
               <StrategyCompareView
+                active={activeTab === "compare"}
                 cacheItems={cacheData?.items ?? []}
                 universeSymbols={cacheData?.universe_symbols ?? []}
                 symbolNames={symbolNameMap}
@@ -618,6 +663,7 @@ export default function App() {
           {mountedTabs.includes("grid") && (
             <div className={activeTab === "grid" ? "" : "hidden"}>
               <GridOptimizer
+                active={activeTab === "grid"}
                 cacheItems={cacheData?.items ?? []}
                 universeSymbols={cacheData?.universe_symbols ?? []}
                 symbolNames={symbolNameMap}
@@ -644,6 +690,7 @@ export default function App() {
           {mountedTabs.includes("cache") && (
             <div className={activeTab === "cache" ? "" : "hidden"}>
               <CacheQuotaView
+                active={activeTab === "cache"}
                 cacheData={cacheData}
                 quotaData={quotaData}
                 symbolNames={symbolNameMap}

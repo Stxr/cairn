@@ -33,6 +33,7 @@ import {
   marketBadgeStyle,
   safeExternalUrl,
 } from "../lib/api";
+import { getInitialTabParams, readEnumParam, useTabQuerySync } from "../lib/router";
 import type {
   AiAnalysisResponse,
   AiHistoryResponse,
@@ -45,7 +46,10 @@ import type {
   WorkbenchPreset,
 } from "../types/api";
 
+const AI_PERIODS: readonly Period[] = ["1m", "5m", "15m", "30m", "1h", "day"];
+
 interface NewsAiViewProps {
+  active?: boolean;
   cacheItems: CacheItem[];
   universeSymbols: UniverseSymbolItem[];
   symbolNames?: Record<string, string>;
@@ -105,6 +109,7 @@ function sanitizeIntelPrefs(raw: unknown): Partial<IntelPrefs> {
 }
 
 export function NewsAiView({
+  active = true,
   cacheItems,
   universeSymbols,
   symbolNames,
@@ -114,19 +119,40 @@ export function NewsAiView({
   onResolveSymbolName,
   onAiConfigSaved,
 }: NewsAiViewProps) {
+  const initialQuery = useMemo(() => getInitialTabParams("intel"), []);
+  const urlSymbolInit = initialQuery.get("symbol")?.trim().toUpperCase() || "";
+
   const [symbol, setSymbol] = useState<string>(
-    () => universeSymbols[0]?.symbol ?? cacheItems[0]?.symbol ?? "700.HK"
+    () => urlSymbolInit || universeSymbols[0]?.symbol || cacheItems[0]?.symbol || "700.HK"
   );
-  const { prefs: intelPrefs, setPref: setIntelPref } = usePersistedRecord<IntelPrefs>(
-    INTEL_PREFS_STORAGE_KEY,
-    DEFAULT_INTEL_PREFS,
-    sanitizeIntelPrefs
-  );
+  const { prefs: intelPrefs, setPref: setIntelPref, updatePrefs: updateIntelPrefs } =
+    usePersistedRecord<IntelPrefs>(
+      INTEL_PREFS_STORAGE_KEY,
+      DEFAULT_INTEL_PREFS,
+      sanitizeIntelPrefs
+    );
   const { subView, feedTab, aiPeriod, historyScope } = intelPrefs;
   const setSubView = (v: "intel" | "macro_csi300") => setIntelPref("subView", v);
   const setFeedTab = (v: "news" | "topics") => setIntelPref("feedTab", v);
   const setAiPeriod = (v: Period) => setIntelPref("aiPeriod", v);
   const setHistoryScope = (v: "all" | "symbol") => setIntelPref("historyScope", v);
+
+  useEffect(() => {
+    const patch: Partial<IntelPrefs> = {};
+    if (initialQuery.has("view")) {
+      patch.subView = readEnumParam(initialQuery, "view", ["intel", "macro_csi300"] as const, "intel");
+    }
+    if (initialQuery.has("feed")) {
+      patch.feedTab = readEnumParam(initialQuery, "feed", ["news", "topics"] as const, "news");
+    }
+    if (initialQuery.has("period")) {
+      patch.aiPeriod = readEnumParam<Period>(initialQuery, "period", AI_PERIODS, "5m");
+    }
+    if (initialQuery.has("scope")) {
+      patch.historyScope = readEnumParam(initialQuery, "scope", ["all", "symbol"] as const, "all");
+    }
+    if (Object.keys(patch).length > 0) updateIntelPrefs(patch);
+  }, [initialQuery, updateIntelPrefs]);
 
   const [intel, setIntel] = useState<SymbolIntelResponse | null>(null);
   const [intelLoading, setIntelLoading] = useState(false);
@@ -236,6 +262,31 @@ export function NewsAiView({
   useEffect(() => {
     void fetchIntel(symbol, false);
   }, []);
+
+  useTabQuerySync(
+    "intel",
+    active,
+    subView === "macro_csi300"
+      ? { view: "macro_csi300" }
+      : {
+          symbol: symbol.trim().toUpperCase() || undefined,
+          feed: feedTab !== "news" ? feedTab : undefined,
+          period: aiPeriod !== "5m" ? aiPeriod : undefined,
+          scope: historyScope !== "all" ? historyScope : undefined,
+        },
+    (params) => {
+      const nextView = readEnumParam(params, "view", ["intel", "macro_csi300"] as const, "intel");
+      setSubView(nextView);
+      const nextSym = params.get("symbol")?.trim().toUpperCase();
+      if (nextSym && nextSym !== symbol) {
+        setSymbol(nextSym);
+        void fetchIntel(nextSym, false);
+      }
+      setFeedTab(readEnumParam(params, "feed", ["news", "topics"] as const, "news"));
+      setAiPeriod(readEnumParam<Period>(params, "period", AI_PERIODS, "5m"));
+      setHistoryScope(readEnumParam(params, "scope", ["all", "symbol"] as const, "all"));
+    }
+  );
 
   const handleRunAiAnalysis = async () => {
     const sym = symbol.trim().toUpperCase();

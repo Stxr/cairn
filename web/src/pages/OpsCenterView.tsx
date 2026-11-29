@@ -23,6 +23,7 @@ import { Select, type SelectOption } from "../components/ui/Select";
 import { toast } from "../components/ui/Toast";
 import { usePersistedRecord } from "../hooks/usePersistedState";
 import { api, formatIsoShort, marketBadgeStyle } from "../lib/api";
+import { getInitialTabParams, readEnumParam, useTabQuerySync } from "../lib/router";
 import type {
   OpsErrorLogItem,
   OpsGapsResponse,
@@ -122,16 +123,60 @@ function sanitizeOpsPrefs(raw: unknown): Partial<OpsViewPrefs> {
 }
 
 export function OpsCenterView({ active, onDataChanged }: OpsCenterViewProps) {
-  const { prefs: opsPrefs, setPref: setOpsPref } = usePersistedRecord<OpsViewPrefs>(
-    OPS_PREFS_STORAGE_KEY,
-    DEFAULT_OPS_PREFS,
-    sanitizeOpsPrefs
-  );
+  const initialQuery = useMemo(() => getInitialTabParams("ops"), []);
+
+  const { prefs: opsPrefs, setPref: setOpsPref, updatePrefs: updateOpsPrefs } =
+    usePersistedRecord<OpsViewPrefs>(
+      OPS_PREFS_STORAGE_KEY,
+      DEFAULT_OPS_PREFS,
+      sanitizeOpsPrefs
+    );
   const { windowHours, lookbackDays, gapMarket } = opsPrefs;
   const setWindowHours = (v: string) => setOpsPref("windowHours", v);
   const setLookbackDays = (v: string) => setOpsPref("lookbackDays", v);
   const setGapMarket = (v: string) => setOpsPref("gapMarket", v);
-  const [sourceFilter, setSourceFilter] = useState("ALL");
+  const [sourceFilter, setSourceFilter] = useState<string>(
+    () => initialQuery.get("source")?.trim() || "ALL"
+  );
+
+  useEffect(() => {
+    const patch: Partial<OpsViewPrefs> = {};
+    if (initialQuery.has("hours")) {
+      patch.windowHours = readEnumParam(initialQuery, "hours", ["24", "72", "168"] as const, "24");
+    }
+    if (initialQuery.has("lookback")) {
+      patch.lookbackDays = readEnumParam(initialQuery, "lookback", ["7", "14", "30"] as const, "14");
+    }
+    if (initialQuery.has("market")) {
+      patch.gapMarket = readEnumParam(initialQuery, "market", ["ALL", "CN", "HK", "US"] as const, "ALL");
+    }
+    if (Object.keys(patch).length > 0) updateOpsPrefs(patch);
+  }, [initialQuery, updateOpsPrefs]);
+
+  useTabQuerySync(
+    "ops",
+    active,
+    {
+      hours: windowHours !== "24" ? windowHours : undefined,
+      lookback: lookbackDays !== "14" ? lookbackDays : undefined,
+      market: gapMarket !== "ALL" ? gapMarket : undefined,
+      source: sourceFilter !== "ALL" ? sourceFilter : undefined,
+    },
+    (params) => {
+      const patch: Partial<OpsViewPrefs> = {};
+      if (params.has("hours")) {
+        patch.windowHours = readEnumParam(params, "hours", ["24", "72", "168"] as const, "24");
+      }
+      if (params.has("lookback")) {
+        patch.lookbackDays = readEnumParam(params, "lookback", ["7", "14", "30"] as const, "14");
+      }
+      if (params.has("market")) {
+        patch.gapMarket = readEnumParam(params, "market", ["ALL", "CN", "HK", "US"] as const, "ALL");
+      }
+      if (Object.keys(patch).length > 0) updateOpsPrefs(patch);
+      setSourceFilter(params.get("source")?.trim() || "ALL");
+    }
+  );
 
   const [report, setReport] = useState<OpsReportResponse | null>(null);
   const [gapsData, setGapsData] = useState<OpsGapsResponse | null>(null);

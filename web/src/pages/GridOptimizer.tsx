@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { ArrowUpRight, Flame, Grid3X3, Loader2, Sparkles } from "lucide-react";
 import { GridHeatmapChart } from "../components/charts/GridHeatmapChart";
 import { HelpPopover } from "../components/ui/HelpPopover";
@@ -17,9 +17,12 @@ import {
   BACKTEST_PERIOD_OPTIONS,
   type BacktestCommonPrefs,
   buildBacktestDaysOptions,
+  extractBacktestPrefsFromQuery,
+  updateBacktestCommonPrefs,
   useBacktestCommonPrefs,
 } from "../lib/backtestPrefs";
 import { getStrategyHelp } from "../lib/glossary";
+import { getInitialTabParams, readEnumParam, useTabQuerySync } from "../lib/router";
 import type {
   CacheItem,
   GridCell,
@@ -31,6 +34,7 @@ import type {
 } from "../types/api";
 
 interface GridOptimizerProps {
+  active?: boolean;
   cacheItems: CacheItem[];
   universeSymbols: UniverseSymbolItem[];
   symbolNames?: Record<string, string>;
@@ -123,6 +127,7 @@ function defaultAxisValues(strategyType: string, paramName: string): string {
 }
 
 export function GridOptimizer({
+  active = true,
   cacheItems,
   universeSymbols,
   symbolNames,
@@ -131,9 +136,30 @@ export function GridOptimizer({
   onResolveSymbolName,
   onDataChanged,
 }: GridOptimizerProps) {
-  const [symbol, setSymbol] = useState<string>(() => cacheItems[0]?.symbol ?? universeSymbols[0]?.symbol ?? "700.HK");
+  const initialQuery = useMemo(() => getInitialTabParams("grid"), []);
+  const pendingAxisRef = useRef<{ x?: string; y?: string } | null>(
+    initialQuery.has("x") || initialQuery.has("y")
+      ? { x: initialQuery.get("x")?.trim() || undefined, y: initialQuery.get("y")?.trim() ?? undefined }
+      : null
+  );
+
+  const [symbol, setSymbol] = useState<string>(
+    () =>
+      initialQuery.get("symbol")?.trim().toUpperCase() ||
+      cacheItems[0]?.symbol ||
+      universeSymbols[0]?.symbol ||
+      "700.HK"
+  );
   const getSymbolName = (sym: string): string => symbolNames?.[sym.trim().toUpperCase()] ?? "";
   const currentSymbolName = getSymbolName(symbol);
+  const initialPrefPatchRef = useRef(false);
+  if (!initialPrefPatchRef.current) {
+    initialPrefPatchRef.current = true;
+    const patch = extractBacktestPrefsFromQuery(initialQuery);
+    if (Object.keys(patch).length > 0) {
+      updateBacktestCommonPrefs(patch);
+    }
+  }
   const { prefs, setPref, updatePrefs } = useBacktestCommonPrefs(GRID_COMMON_DEFAULTS);
   const { period, adjust, session, daysPreset, startDate, endDate, capital, slippageBps, autoSync } =
     prefs;
@@ -142,8 +168,12 @@ export function GridOptimizer({
     [strategies]
   );
 
-  const [strategyType, setStrategyType] = useState<string>("vwap_reversion");
-  const [metric, setMetric] = useState<string>("sharpe_ratio");
+  const [strategyType, setStrategyType] = useState<string>(
+    () => initialQuery.get("strategy")?.trim() || "vwap_reversion"
+  );
+  const [metric, setMetric] = useState<string>(() =>
+    readEnumParam(initialQuery, "metric", Object.keys(OBJECTIVE_LABELS), "sharpe_ratio")
+  );
 
   const activeStrategy = useMemo(
     () => gridStrategies.find((s) => s.type === strategyType) ?? gridStrategies[0],
@@ -211,8 +241,20 @@ export function GridOptimizer({
 
   useEffect(() => {
     if (!activeStrategy) return;
-    const p0 = activeStrategy.params[0]?.name ?? "";
-    const p1 = activeStrategy.params[1]?.name ?? "";
+    const validNames = new Set(activeStrategy.params.map((p) => p.name));
+    const pending = pendingAxisRef.current;
+    pendingAxisRef.current = null;
+
+    const p0 =
+      pending?.x && validNames.has(pending.x)
+        ? pending.x
+        : (activeStrategy.params[0]?.name ?? "");
+    const p1 =
+      pending && pending.y !== undefined
+        ? pending.y && validNames.has(pending.y) && pending.y !== p0
+          ? pending.y
+          : ""
+        : (activeStrategy.params[1]?.name ?? "");
     setXParam(p0);
     setYParam(p1);
     setXValuesRaw(defaultAxisValues(activeStrategy.type, p0));
@@ -221,6 +263,43 @@ export function GridOptimizer({
     for (const spec of activeStrategy.params) defs[spec.name] = spec.default;
     setBaseParams(defs);
   }, [activeStrategy?.type]);
+
+  const defaultXParam = activeStrategy?.params[0]?.name ?? "";
+  const defaultYParam = activeStrategy?.params[1]?.name ?? "";
+
+  useTabQuerySync(
+    "grid",
+    active,
+    {
+      symbol: symbol.trim().toUpperCase() || undefined,
+      period: period !== "1h" ? period : undefined,
+      strategy: strategyType !== "vwap_reversion" ? strategyType : undefined,
+      metric: metric !== "sharpe_ratio" ? metric : undefined,
+      days: daysPreset !== "365" ? daysPreset : undefined,
+      start: daysPreset === "custom" && startDate ? startDate : undefined,
+      end: daysPreset === "custom" && endDate ? endDate : undefined,
+      adjust: adjust !== "forward" ? adjust : undefined,
+      x: xParam && xParam !== defaultXParam ? xParam : undefined,
+      y: yParam !== defaultYParam ? (yParam || "none") : undefined,
+    },
+    (params) => {
+      const prefPatch = extractBacktestPrefsFromQuery(params);
+      if (Object.keys(prefPatch).length > 0) {
+        updatePrefs(prefPatch);
+      }
+      const nextSym = params.get("symbol")?.trim().toUpperCase();
+      if (nextSym) setSymbol(nextSym);
+      const nextStrat = params.get("strategy")?.trim() || "vwap_reversion";
+      const nextX = params.get("x")?.trim() || undefined;
+      const rawY = params.get("y")?.trim();
+      const nextY = rawY === "none" ? "" : rawY || undefined;
+      if (nextX !== undefined || rawY !== undefined) {
+        pendingAxisRef.current = { x: nextX, y: nextY };
+      }
+      setStrategyType(nextStrat);
+      setMetric(readEnumParam(params, "metric", Object.keys(OBJECTIVE_LABELS), "sharpe_ratio"));
+    }
+  );
 
   const jumpToWorkbench = (cell: GridCell) => {
     onLoadPreset({

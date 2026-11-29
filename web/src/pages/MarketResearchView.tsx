@@ -38,6 +38,12 @@ import {
 } from "../lib/backtestPrefs";
 import { isValidIsoDate } from "../lib/date";
 import { COMMON_INDICATOR_OPTIONS, getIndicatorHelp } from "../lib/glossary";
+import {
+  getInitialTabParams,
+  readDateParam,
+  readEnumParam,
+  useTabQuerySync,
+} from "../lib/router";
 import type {
   AdjustMode,
   BarPoint,
@@ -78,6 +84,8 @@ interface ResearchPrefs {
   selectedIndicators: string[];
 }
 
+const DEFAULT_RESEARCH_INDICATORS = ["ma", "vol", "macd"];
+
 const DEFAULT_RESEARCH_PREFS: ResearchPrefs = {
   period: "day",
   daysPreset: "365",
@@ -86,13 +94,15 @@ const DEFAULT_RESEARCH_PREFS: ResearchPrefs = {
   adjust: "forward",
   session: "intraday",
   autoSync: true,
-  selectedIndicators: ["ma", "vol", "macd"],
+  selectedIndicators: DEFAULT_RESEARCH_INDICATORS,
 };
 
-const VALID_PERIODS = new Set<Period>(BACKTEST_PERIOD_OPTIONS.map((o) => o.value));
+const VALID_PERIOD_LIST: readonly Period[] = BACKTEST_PERIOD_OPTIONS.map((o) => o.value);
+const VALID_DAYS_LIST: readonly string[] = DAYS_OPTIONS.map((o) => o.value);
+const VALID_PERIODS = new Set<Period>(VALID_PERIOD_LIST);
 const VALID_ADJUSTS = new Set<AdjustMode>(BACKTEST_ADJUST_OPTIONS.map((o) => o.value));
 const VALID_SESSIONS = new Set<TradeSessionFilter>(BACKTEST_SESSION_OPTIONS.map((o) => o.value));
-const VALID_DAYS_PRESETS = new Set<string>(DAYS_OPTIONS.map((o) => o.value));
+const VALID_DAYS_PRESETS = new Set<string>(VALID_DAYS_LIST);
 const VALID_INDICATORS = new Set<string>(COMMON_INDICATOR_OPTIONS.map((o) => o.id));
 
 function sanitizeResearchPrefs(raw: unknown): Partial<ResearchPrefs> {
@@ -134,29 +144,74 @@ function sanitizeResearchPrefs(raw: unknown): Partial<ResearchPrefs> {
   return out;
 }
 
+function parseIndicatorParam(raw: string | null): string[] {
+  if (!raw) return [...DEFAULT_RESEARCH_INDICATORS];
+  const parsed = raw
+    .split(",")
+    .map((s) => s.trim().toLowerCase())
+    .filter((id) => VALID_INDICATORS.has(id));
+  return parsed.length > 0 ? Array.from(new Set(parsed)) : [...DEFAULT_RESEARCH_INDICATORS];
+}
+
+function indicatorsDifferFromDefault(list: string[]): boolean {
+  if (list.length !== DEFAULT_RESEARCH_INDICATORS.length) return true;
+  const sortedA = [...list].sort().join(",");
+  const sortedB = [...DEFAULT_RESEARCH_INDICATORS].sort().join(",");
+  return sortedA !== sortedB;
+}
+
+function extractResearchPrefsFromQuery(params: URLSearchParams): Partial<ResearchPrefs> {
+  const patch: Partial<ResearchPrefs> = {};
+  if (params.has("period")) {
+    patch.period = readEnumParam<Period>(params, "period", VALID_PERIOD_LIST, "day");
+  }
+  if (params.has("days")) {
+    const nextDays = readEnumParam(params, "days", VALID_DAYS_LIST, "365");
+    patch.daysPreset = nextDays;
+    if (nextDays === "custom") {
+      patch.startDate = readDateParam(params, "start", "");
+      patch.endDate = readDateParam(params, "end", "");
+    }
+  } else {
+    if (params.has("start")) patch.startDate = readDateParam(params, "start", "");
+    if (params.has("end")) patch.endDate = readDateParam(params, "end", "");
+  }
+  if (params.has("adjust")) {
+    patch.adjust = readEnumParam<AdjustMode>(params, "adjust", ["forward", "none"], "forward");
+  }
+  if (params.has("session")) {
+    patch.session = readEnumParam<TradeSessionFilter>(params, "session", ["intraday", "all"], "intraday");
+  }
+  if (params.has("ind")) {
+    patch.selectedIndicators = parseIndicatorParam(params.get("ind"));
+  }
+  return patch;
+}
+
 interface MarketResearchViewProps {
+  active?: boolean;
   cacheItems: CacheItem[];
   universeSymbols: UniverseSymbolItem[];
   symbolNames?: Record<string, string>;
-  preset?: { symbol: string; period?: Period } | null;
-  onPresetConsumed?: () => void;
   onJumpBacktest: (preset: WorkbenchPreset) => void;
   onResolveSymbolName?: (symbol: string, name: string) => void;
   onDataChanged?: () => void;
 }
 
 export function MarketResearchView({
+  active = true,
   cacheItems,
   universeSymbols,
   symbolNames,
-  preset,
-  onPresetConsumed,
   onJumpBacktest,
   onResolveSymbolName,
   onDataChanged,
 }: MarketResearchViewProps) {
+  const initialQuery = useMemo(() => getInitialTabParams("research"), []);
+  const urlSymbolInit = initialQuery.get("symbol")?.trim().toUpperCase() || "";
+
   const [symbol, setSymbol] = useState<string>(
-    () => preset?.symbol?.trim().toUpperCase() || DEFAULT_RESEARCH_SYMBOL
+    () => urlSymbolInit || DEFAULT_RESEARCH_SYMBOL
   );
   const { prefs, updatePrefs } = usePersistedRecord<ResearchPrefs>(
     RESEARCH_PREFS_STORAGE_KEY,
@@ -165,6 +220,11 @@ export function MarketResearchView({
   );
   const { period, daysPreset, startDate, endDate, adjust, session, autoSync, selectedIndicators } =
     prefs;
+
+  useEffect(() => {
+    const patch = extractResearchPrefsFromQuery(initialQuery);
+    if (Object.keys(patch).length > 0) updatePrefs(patch);
+  }, [initialQuery, updatePrefs]);
 
   const [barsResp, setBarsResp] = useState<BarsResponse | null>(null);
   const [loading, setLoading] = useState(false);
@@ -177,7 +237,33 @@ export function MarketResearchView({
   const [newsError, setNewsError] = useState<string | null>(null);
 
   const seqRef = useRef(0);
-  const lastPresetRef = useRef<{ symbol: string; period?: Period } | null>(null);
+
+  useTabQuerySync(
+    "research",
+    active,
+    {
+      symbol: symbol.trim().toUpperCase() || undefined,
+      period: period !== "day" ? period : undefined,
+      days: daysPreset !== "365" ? daysPreset : undefined,
+      start: daysPreset === "custom" && startDate ? startDate : undefined,
+      end: daysPreset === "custom" && endDate ? endDate : undefined,
+      adjust: adjust !== "forward" ? adjust : undefined,
+      session: session !== "intraday" ? session : undefined,
+      ind: indicatorsDifferFromDefault(selectedIndicators)
+        ? selectedIndicators.join(",")
+        : undefined,
+    },
+    (params) => {
+      const nextSym = params.get("symbol")?.trim().toUpperCase();
+      if (nextSym) {
+        setSymbol(nextSym);
+      }
+      const patch = extractResearchPrefsFromQuery(params);
+      if (Object.keys(patch).length > 0) {
+        updatePrefs(patch);
+      }
+    }
+  );
 
   const mainIndOptions = useMemo(
     () => COMMON_INDICATOR_OPTIONS.filter((o) => o.pane === "main"),
@@ -270,17 +356,6 @@ export function MarketResearchView({
       onDataChanged,
     ]
   );
-
-  // Consume external preset (e.g. from Cache / Global Markets / Backtest page)
-  useEffect(() => {
-    if (!preset || lastPresetRef.current === preset) return;
-    lastPresetRef.current = preset;
-    setSymbol(preset.symbol.trim().toUpperCase());
-    if (preset.period) {
-      updatePrefs({ period: preset.period });
-    }
-    onPresetConsumed?.();
-  }, [preset, onPresetConsumed, updatePrefs]);
 
   // Reload whenever query inputs or indicator toggles change
   useEffect(() => {

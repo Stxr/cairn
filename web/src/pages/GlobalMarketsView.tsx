@@ -27,6 +27,12 @@ import { usePersistedRecord } from "../hooks/usePersistedState";
 import { api, formatSignedPct, marketBadgeStyle } from "../lib/api";
 import { formatDateWithWeekday } from "../lib/date";
 import { COMMON_INDICATOR_OPTIONS, getGlobalAssetHelp, getIndicatorHelp } from "../lib/glossary";
+import {
+  getInitialTabParams,
+  readDateParam,
+  readEnumParam,
+  useTabQuerySync,
+} from "../lib/router";
 import type {
   BarPoint,
   GlobalKlinePeriod,
@@ -229,21 +235,26 @@ export function GlobalMarketsView({
   const gridCols = responsive["2xl"] ? 5 : responsive.xl ? 4 : responsive.lg ? 3 : responsive.sm ? 2 : 1;
   const macroGridCols = responsive.lg ? 4 : responsive.sm ? 2 : 1;
 
+  const initialQuery = useMemo(() => getInitialTabParams("global"), []);
+
   const [snapshot, setSnapshot] = useState<GlobalMarketSnapshotResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   // Timeline state: null = latest live, string YYYY-MM-DD = historical snapshot (commits on release)
-  const [asOfDate, setAsOfDate] = useState<string | null>(null);
+  const [asOfDate, setAsOfDate] = useState<string | null>(() => {
+    const d = readDateParam(initialQuery, "as_of", "");
+    return d || null;
+  });
   const [sliderIdx, setSliderIdx] = useState<number>(-1);
   const [isDraggingSlider, setIsDraggingSlider] = useState(false);
   const [hoverSliderIdx, setHoverSliderIdx] = useState<number | null>(null);
-
-  const { prefs: globalPrefs, setPref: setGlobalPref } = usePersistedRecord<GlobalMarketPrefs>(
-    GLOBAL_PREFS_STORAGE_KEY,
-    DEFAULT_GLOBAL_PREFS,
-    sanitizeGlobalPrefs
-  );
+  const { prefs: globalPrefs, setPref: setGlobalPref, updatePrefs: updateGlobalPrefs } =
+    usePersistedRecord<GlobalMarketPrefs>(
+      GLOBAL_PREFS_STORAGE_KEY,
+      DEFAULT_GLOBAL_PREFS,
+      sanitizeGlobalPrefs
+    );
   const {
     klinePeriod,
     selectedIndicators,
@@ -260,6 +271,20 @@ export function GlobalMarketsView({
   const setShowMacroEconomy = (v: boolean | ((prev: boolean) => boolean)) =>
     setGlobalPref("showMacroEconomy", typeof v === "function" ? v(showMacroEconomy) : v);
 
+  useEffect(() => {
+    const patch: Partial<GlobalMarketPrefs> = {};
+    const urlGroup = initialQuery.get("group")?.trim();
+    if (urlGroup) patch.activeGroup = urlGroup;
+    if (initialQuery.has("period")) {
+      patch.klinePeriod = readEnumParam<GlobalKlinePeriod>(
+        initialQuery,
+        "period",
+        ["day", "1h", "5m", "1m"],
+        "day"
+      );
+    }
+    if (Object.keys(patch).length > 0) updateGlobalPrefs(patch);
+  }, [initialQuery, updateGlobalPrefs]);
   const [favorites, setFavorites] = useState<string[]>(() => loadFavoriteIds());
   const favSaveSeqRef = useRef(0);
 
@@ -322,7 +347,9 @@ export function GlobalMarketsView({
   }, []);
 
   // Inline row-expanded K-line card state (click card to expand below its row; click again to collapse)
-  const [expandedAssetId, setExpandedAssetId] = useState<string | null>(null);
+  const [expandedAssetId, setExpandedAssetId] = useState<string | null>(
+    () => initialQuery.get("asset")?.trim() || null
+  );
   const [klineData, setKlineData] = useState<GlobalMarketKlineResponse | null>(null);
   const [klineLoading, setKlineLoading] = useState(false);
   const [klineError, setKlineError] = useState<string | null>(null);
@@ -334,10 +361,41 @@ export function GlobalMarketsView({
   const snapSeqRef = useRef(0);
 
   // Inline row-expanded historical trend chart for the 7 macro/temperature dashboard cards
-  const [expandedMacroId, setExpandedMacroId] = useState<string | null>(null);
+  const [expandedMacroId, setExpandedMacroId] = useState<string | null>(() =>
+    initialQuery.get("asset")?.trim() ? null : initialQuery.get("macro")?.trim() || null
+  );
   const [macroHistory, setMacroHistory] = useState<MacroHistoryResponse | null>(null);
   const [macroLoading, setMacroLoading] = useState(false);
   const [macroError, setMacroError] = useState<string | null>(null);
+
+  useTabQuerySync(
+    "global",
+    active,
+    {
+      group: activeGroup !== "all" ? activeGroup : undefined,
+      as_of: asOfDate ?? undefined,
+      asset: expandedAssetId ?? undefined,
+      period: expandedAssetId && klinePeriod !== "day" ? klinePeriod : undefined,
+      macro: !expandedAssetId ? (expandedMacroId ?? undefined) : undefined,
+    },
+    (params) => {
+      const nextGroup = params.get("group")?.trim() || "all";
+      const nextAsOf = readDateParam(params, "as_of", "") || null;
+      const nextAsset = params.get("asset")?.trim() || null;
+      const nextPeriod = readEnumParam<GlobalKlinePeriod>(
+        params,
+        "period",
+        ["day", "1h", "5m", "1m"],
+        "day"
+      );
+      const nextMacro = nextAsset ? null : params.get("macro")?.trim() || null;
+      setActiveGroup(nextGroup);
+      setAsOfDate(nextAsOf);
+      setExpandedAssetId(nextAsset);
+      setKlinePeriod(nextPeriod);
+      setExpandedMacroId(nextMacro);
+    }
+  );
 
   const loadSnapshot = useCallback(
     async (targetAsOf: string | null, forceRefresh = false) => {
@@ -348,8 +406,13 @@ export function GlobalMarketsView({
         const res = await api.getGlobalMarkets({ asOf: targetAsOf, forceRefresh });
         if (snapSeqRef.current !== seq) return;
         setSnapshot(res);
-        if (!targetAsOf && res.available_dates.length > 0) {
-          setSliderIdx(res.available_dates.length - 1);
+        if (res.available_dates.length > 0) {
+          if (!targetAsOf) {
+            setSliderIdx(res.available_dates.length - 1);
+          } else {
+            const idx = res.available_dates.indexOf(targetAsOf);
+            if (idx >= 0) setSliderIdx(idx);
+          }
         }
       } catch (err) {
         if (snapSeqRef.current !== seq) return;

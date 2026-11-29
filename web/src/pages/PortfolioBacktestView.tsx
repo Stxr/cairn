@@ -28,9 +28,17 @@ import {
   buildBacktestDaysOptions,
   buildDefaultStrategyParams,
   ensurePeriodOption,
+  extractBacktestPrefsFromQuery,
+  updateBacktestCommonPrefs,
   useBacktestCommonPrefs,
 } from "../lib/backtestPrefs";
 import { KPI_GLOSSARY, getStrategyHelp } from "../lib/glossary";
+import {
+  type QueryRecord,
+  getInitialTabParams,
+  readPrefixedNumberParams,
+  useTabQuerySync,
+} from "../lib/router";
 import type {
   BarPoint,
   IndicatorSeriesData,
@@ -42,7 +50,35 @@ import type {
 const EMPTY_BARS: BarPoint[] = [];
 const EMPTY_INDICATORS: Record<string, IndicatorSeriesData> = {};
 
+const DEFAULT_PORTFOLIO_ALLOCS: AllocationDraft[] = [
+  { id: "leg-1", symbol: "510300.SH", weight: 50 },
+  { id: "leg-2", symbol: "159915.SZ", weight: 50 },
+];
+
+function parseAllocsParam(raw: string | null): AllocationDraft[] | null {
+  if (!raw) return null;
+  const rows: AllocationDraft[] = [];
+  raw.split(",").forEach((entry, idx) => {
+    const [symRaw, weightRaw] = entry.split(":");
+    const sym = symRaw?.trim().toUpperCase() ?? "";
+    const weight = Number(weightRaw);
+    if (sym.length >= 3 && Number.isFinite(weight) && weight > 0) {
+      rows.push({ id: `leg-url-${idx + 1}`, symbol: sym, weight });
+    }
+  });
+  return rows.length > 0 ? rows : null;
+}
+
+function serializeAllocsParam(rows: AllocationDraft[]): string {
+  return rows
+    .map((r) => ({ sym: r.symbol.trim().toUpperCase(), w: Number(r.weight) }))
+    .filter((r) => r.sym.length >= 3 && Number.isFinite(r.w) && r.w > 0)
+    .map((r) => `${r.sym}:${r.w}`)
+    .join(",");
+}
+
 interface PortfolioBacktestViewProps {
+  active?: boolean;
   strategies: StrategyMeta[];
   symbolNames?: Record<string, string>;
   onResolveSymbolName?: (symbol: string, name: string) => void;
@@ -182,23 +218,42 @@ const PORTFOLIO_COMMON_DEFAULTS: BacktestCommonPrefs = {
 };
 
 export function PortfolioBacktestView({
+  active = true,
   strategies,
   symbolNames,
   onResolveSymbolName,
   onDataChanged,
 }: PortfolioBacktestViewProps) {
+  const initialQuery = useMemo(() => getInitialTabParams("portfolio"), []);
+  const initialPrefPatchRef = useRef(false);
+  if (!initialPrefPatchRef.current) {
+    initialPrefPatchRef.current = true;
+    const patch = extractBacktestPrefsFromQuery(initialQuery);
+    if (Object.keys(patch).length > 0) {
+      updateBacktestCommonPrefs(patch);
+    }
+  }
+  const initialUrlParams = useMemo(() => readPrefixedNumberParams(initialQuery), [initialQuery]);
+  const initialUrlAllocs = useMemo(() => parseAllocsParam(initialQuery.get("allocs")), [initialQuery]);
+  const initialUrlStrategy = initialQuery.get("strategy")?.trim() || "";
+
   const deterministicStrategies = useMemo(
     () => strategies.filter((s) => s.type !== "ai_fusion"),
     [strategies]
   );
 
-  const [allocations, setAllocations] = useState<AllocationDraft[]>([
-    { id: "leg-1", symbol: "510300.SH", weight: 50 },
-    { id: "leg-2", symbol: "159915.SZ", weight: 50 },
-  ]);
-  const [strategyType, setStrategyType] = useState<string>("macro_all_weather");
+  const [allocations, setAllocations] = useState<AllocationDraft[]>(
+    () => initialUrlAllocs ?? DEFAULT_PORTFOLIO_ALLOCS
+  );
+  const [strategyType, setStrategyType] = useState<string>(
+    () => initialUrlStrategy || "macro_all_weather"
+  );
   const [params, setParams] = useState<Record<string, number>>(() =>
-    buildDefaultStrategyParams(strategies, "macro_all_weather")
+    buildDefaultStrategyParams(
+      strategies,
+      initialUrlStrategy || "macro_all_weather",
+      initialUrlParams
+    )
   );
   const { prefs, setPref, updatePrefs } = useBacktestCommonPrefs(PORTFOLIO_COMMON_DEFAULTS);
   const {
@@ -217,7 +272,9 @@ export function PortfolioBacktestView({
 
   const [loading, setLoading] = useState<boolean>(false);
   const [result, setResult] = useState<PortfolioBacktestResponse | null>(null);
-  const [activePresetId, setActivePresetId] = useState<string>("macro_aw_300_cyb");
+  const [activePresetId, setActivePresetId] = useState<string>(
+    () => (initialUrlAllocs || initialUrlStrategy ? "" : "macro_aw_300_cyb")
+  );
   const [activeChartSymbol, setActiveChartSymbol] = useState<string>("");
   const [focusTime, setFocusTime] = useState<number | null>(null);
   const [selectedFillId, setSelectedFillId] = useState<string | null>(null);
@@ -234,6 +291,65 @@ export function PortfolioBacktestView({
     if (!activeStrategy) return;
     setParams((prev) => buildDefaultStrategyParams(strategies, activeStrategy.type, prev));
   }, [activeStrategy?.type, strategies]);
+
+  const portfolioRouteQuery = useMemo<QueryRecord>(() => {
+    const defaultAllocsStr = serializeAllocsParam(DEFAULT_PORTFOLIO_ALLOCS);
+    const curAllocsStr = serializeAllocsParam(allocations);
+    const q: QueryRecord = {
+      allocs: curAllocsStr && curAllocsStr !== defaultAllocsStr ? curAllocsStr : undefined,
+      strategy: strategyType !== "macro_all_weather" ? strategyType : undefined,
+      period: period !== PORTFOLIO_COMMON_DEFAULTS.period ? period : undefined,
+      days: daysPreset !== PORTFOLIO_COMMON_DEFAULTS.daysPreset ? daysPreset : undefined,
+      start: daysPreset === "custom" && startDate ? startDate : undefined,
+      end: daysPreset === "custom" && endDate ? endDate : undefined,
+      rebalance:
+        rebalanceDays !== PORTFOLIO_COMMON_DEFAULTS.rebalanceDays ? rebalanceDays : undefined,
+      yield: cashYield !== PORTFOLIO_COMMON_DEFAULTS.cashYield ? cashYield : undefined,
+      capital: capital !== PORTFOLIO_COMMON_DEFAULTS.capital ? capital : undefined,
+      slippage: slippageBps !== PORTFOLIO_COMMON_DEFAULTS.slippageBps ? slippageBps : undefined,
+      adjust: adjust !== PORTFOLIO_COMMON_DEFAULTS.adjust ? adjust : undefined,
+    };
+    if (activeStrategy) {
+      for (const spec of activeStrategy.params) {
+        const val = params[spec.name];
+        if (val !== undefined && Number.isFinite(val) && val !== spec.default) {
+          q[`p.${spec.name}`] = val;
+        }
+      }
+    }
+    return q;
+  }, [
+    allocations,
+    strategyType,
+    period,
+    daysPreset,
+    startDate,
+    endDate,
+    rebalanceDays,
+    cashYield,
+    capital,
+    slippageBps,
+    adjust,
+    activeStrategy,
+    params,
+  ]);
+
+  useTabQuerySync("portfolio", active, portfolioRouteQuery, (urlParams) => {
+    const prefPatch = extractBacktestPrefsFromQuery(urlParams);
+    if (Object.keys(prefPatch).length > 0) {
+      updatePrefs(prefPatch);
+    }
+    const nextAllocs = parseAllocsParam(urlParams.get("allocs"));
+    if (nextAllocs) {
+      setAllocations(nextAllocs);
+      setActivePresetId("");
+    }
+    const nextStrat = urlParams.get("strategy")?.trim();
+    if (nextStrat) {
+      setStrategyType(nextStrat);
+      setParams(buildDefaultStrategyParams(strategies, nextStrat, readPrefixedNumberParams(urlParams)));
+    }
+  });
 
   const totalRawWeight = useMemo(
     () => allocations.reduce((acc, row) => acc + (Number(row.weight) > 0 ? Number(row.weight) : 0), 0),

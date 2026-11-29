@@ -43,10 +43,21 @@ import {
   type BacktestCommonPrefs,
   buildBacktestDaysOptions,
   buildDefaultStrategyParams,
+  extractBacktestPrefsFromQuery,
+  updateBacktestCommonPrefs,
   useBacktestCommonPrefs,
 } from "../lib/backtestPrefs";
 import { KPI_GLOSSARY, getStrategyHelp } from "../lib/glossary";
+import {
+  type QueryRecord,
+  getInitialTabParams,
+  readEnumParam,
+  readNumberParam,
+  readPrefixedNumberParams,
+  useTabQuerySync,
+} from "../lib/router";
 import type {
+  AdjustMode,
   AiStatus,
   BacktestRunResponse,
   BarPoint,
@@ -54,26 +65,26 @@ import type {
   NewsContentItem,
   Period,
   StrategyMeta,
+  TradeSessionFilter,
   UniverseSymbolItem,
-  WorkbenchPreset,
 } from "../types/api";
 
 const EMPTY_BARS: BarPoint[] = [];
 
 interface BacktestWorkbenchProps {
+  active?: boolean;
   cacheItems: CacheItem[];
   universeSymbols: UniverseSymbolItem[];
   symbolNames?: Record<string, string>;
   strategies: StrategyMeta[];
   aiStatus?: AiStatus | null;
-  preset?: WorkbenchPreset | null;
-  onPresetConsumed?: () => void;
   onOpenCompare?: () => void;
   onOpenResearch?: (preset: { symbol: string; period?: Period }) => void;
   onResolveSymbolName?: (symbol: string, name: string) => void;
   onDataChanged?: () => void;
 }
 
+const VALID_TABLE_TABS = ["roundtrips", "fills", "news"] as const;
 const DAYS_PRESET_OPTIONS: SelectOption<string>[] = buildBacktestDaysOptions("全部本地缓存");
 
 const WORKBENCH_COMMON_DEFAULTS: BacktestCommonPrefs = {
@@ -91,46 +102,72 @@ const WORKBENCH_COMMON_DEFAULTS: BacktestCommonPrefs = {
 };
 
 export function BacktestWorkbench({
+  active = true,
   cacheItems,
   universeSymbols,
   symbolNames,
   strategies,
   aiStatus,
-  preset,
-  onPresetConsumed,
   onOpenCompare,
   onOpenResearch,
   onResolveSymbolName,
   onDataChanged,
 }: BacktestWorkbenchProps) {
+  const initialQuery = useMemo(() => getInitialTabParams("backtest"), []);
+  const initialUrlSymbol = initialQuery.get("symbol")?.trim().toUpperCase() || "";
+  const initialUrlStrategy = initialQuery.get("strategy")?.trim() || "";
+  const initialUrlParams = useMemo(() => readPrefixedNumberParams(initialQuery), [initialQuery]);
+  const initialUrlFocus = useMemo(() => {
+    const f = readNumberParam(initialQuery, "focus", Number.NaN);
+    return Number.isFinite(f) && f > 0 ? f : undefined;
+  }, [initialQuery]);
+  const hasInitialUrlIntent = Boolean(
+    initialUrlSymbol ||
+      initialUrlStrategy ||
+      initialUrlParams ||
+      initialQuery.has("period") ||
+      initialQuery.has("days")
+  );
+
+  // Hydrate shared backtest prefs from URL query on first mount if explicit URL params were provided
+  const initialPrefPatchRef = useRef(false);
+  if (!initialPrefPatchRef.current) {
+    initialPrefPatchRef.current = true;
+    const patch = extractBacktestPrefsFromQuery(initialQuery);
+    if (Object.keys(patch).length > 0) {
+      updateBacktestCommonPrefs(patch);
+    }
+  }
+
   const [symbol, setSymbol] = useState<string>(
-    () => preset?.symbol ?? cacheItems[0]?.symbol ?? universeSymbols[0]?.symbol ?? "700.HK"
+    () => initialUrlSymbol || cacheItems[0]?.symbol || universeSymbols[0]?.symbol || "700.HK"
   );
   const { prefs, setPref, updatePrefs } = useBacktestCommonPrefs(WORKBENCH_COMMON_DEFAULTS);
   const { period, adjust, session, daysPreset, startDate, endDate, capital, slippageBps, autoSync } =
     prefs;
   const [strategyType, setStrategyType] = useState<string>(
-    () => preset?.strategyType ?? strategies[0]?.type ?? "vwap_reversion"
+    () => initialUrlStrategy || strategies[0]?.type || "vwap_reversion"
   );
   const [params, setParams] = useState<Record<string, number>>(() =>
     buildDefaultStrategyParams(
       strategies,
-      preset?.strategyType ?? strategies[0]?.type ?? "vwap_reversion",
-      preset?.params
+      initialUrlStrategy || strategies[0]?.type || "vwap_reversion",
+      initialUrlParams
     )
   );
   const [aiModel, setAiModel] = useState<string>(aiStatus?.model ?? "gemini-4-neon");
   const [aiThinking, setAiThinking] = useState<string>(aiStatus?.thinking_level ?? "medium");
 
-  const hasAutoRunRef = useRef<boolean>(Boolean(preset));
-  const lastPresetRef = useRef<WorkbenchPreset | null>(null);
+  const hasAutoRunRef = useRef<boolean>(false);
   const runSeqRef = useRef<number>(0);
 
   const [loading, setLoading] = useState(false);
   const [result, setResult] = useState<BacktestRunResponse | null>(null);
-  const [tableTab, setTableTab] = useState<"roundtrips" | "fills" | "news">("roundtrips");
+  const [tableTab, setTableTab] = useState<"roundtrips" | "fills" | "news">(() =>
+    readEnumParam(initialQuery, "tab", VALID_TABLE_TABS, "roundtrips")
+  );
   const [sideFilter, setSideFilter] = useState<"ALL" | "BUY" | "SELL">("ALL");
-  const [focusTime, setFocusTime] = useState<number | null>(null);
+  const [focusTime, setFocusTime] = useState<number | null>(() => initialUrlFocus ?? null);
   const [selectedRowKey, setSelectedRowKey] = useState<string | null>(null);
 
   const [symbolNews, setSymbolNews] = useState<NewsContentItem[]>([]);
@@ -224,14 +261,28 @@ export function BacktestWorkbench({
     strategyType?: string;
     params?: Record<string, number>;
     focusTime?: number;
+    daysPreset?: string;
+    startDate?: string;
+    endDate?: string;
+    adjust?: AdjustMode;
+    session?: TradeSessionFilter;
+    capital?: number;
+    slippageBps?: number;
   }) => {
     const sym = (override?.symbol ?? symbol).trim().toUpperCase();
     const per = override?.period ?? period;
     const stType = override?.strategyType ?? strategyType;
     const stParams = override?.params ?? params;
+    const effDaysPreset = override?.daysPreset ?? daysPreset;
+    const effStart = override?.startDate ?? startDate;
+    const effEnd = override?.endDate ?? endDate;
+    const effAdjust = override?.adjust ?? adjust;
+    const effSession = override?.session ?? session;
+    const effCapital = override?.capital ?? capital;
+    const effSlippage = override?.slippageBps ?? slippageBps;
 
     if (!sym) return;
-    const windowQuery = resolveTimeWindowQuery(daysPreset, startDate, endDate);
+    const windowQuery = resolveTimeWindowQuery(effDaysPreset, effStart, effEnd);
     if (!windowQuery.valid) {
       toast.warning("自定义区间请先选择起始日期");
       return;
@@ -247,10 +298,10 @@ export function BacktestWorkbench({
         start: windowQuery.start,
         end: windowQuery.end,
         days: windowQuery.days,
-        capital,
-        slippage_bps: slippageBps,
-        adjust,
-        session,
+        capital: effCapital,
+        slippage_bps: effSlippage,
+        adjust: effAdjust,
+        session: effSession,
         auto_sync: autoSync,
         ai_model: stType === "ai_fusion" && aiModel ? aiModel : null,
         ai_thinking_level: stType === "ai_fusion" && aiThinking ? aiThinking : null,
@@ -286,39 +337,123 @@ export function BacktestWorkbench({
     setParams((prev) => buildDefaultStrategyParams(strategies, activeStrategy.type, prev));
   }, [activeStrategy?.type, strategies]);
 
-  useEffect(() => {
-    if (!preset || lastPresetRef.current === preset) return;
-    lastPresetRef.current = preset;
+  const routeQuery = useMemo<QueryRecord>(() => {
+    const defaultStrat = strategies[0]?.type ?? "vwap_reversion";
+    const q: QueryRecord = {
+      symbol: symbol.trim().toUpperCase() || undefined,
+      period: period !== "1h" ? period : undefined,
+      strategy: strategyType && strategyType !== defaultStrat ? strategyType : undefined,
+      days: daysPreset !== "365" ? daysPreset : undefined,
+      start: daysPreset === "custom" && startDate ? startDate : undefined,
+      end: daysPreset === "custom" && endDate ? endDate : undefined,
+      adjust: adjust !== "forward" ? adjust : undefined,
+      session: session !== "intraday" ? session : undefined,
+      capital: capital !== 100000 ? capital : undefined,
+      slippage: slippageBps !== 2 ? slippageBps : undefined,
+      tab: tableTab !== "roundtrips" ? tableTab : undefined,
+      focus: focusTime ?? undefined,
+    };
+    if (activeStrategy) {
+      for (const spec of activeStrategy.params) {
+        const val = params[spec.name];
+        if (val !== undefined && Number.isFinite(val) && val !== spec.default) {
+          q[`p.${spec.name}`] = val;
+        }
+      }
+    } else {
+      for (const [k, v] of Object.entries(params)) {
+        if (Number.isFinite(v)) q[`p.${k}`] = v;
+      }
+    }
+    return q;
+  }, [
+    symbol,
+    period,
+    strategyType,
+    strategies,
+    activeStrategy,
+    params,
+    daysPreset,
+    startDate,
+    endDate,
+    adjust,
+    session,
+    capital,
+    slippageBps,
+    tableTab,
+    focusTime,
+  ]);
+
+  useTabQuerySync("backtest", active, routeQuery, (urlParams) => {
     hasAutoRunRef.current = true;
+    const prefPatch = extractBacktestPrefsFromQuery(urlParams);
+    if (Object.keys(prefPatch).length > 0) {
+      updatePrefs(prefPatch);
+    }
 
-    const targetSymbol = preset.symbol.trim().toUpperCase();
-    const targetPeriod = preset.period;
-    const targetStrategyType = preset.strategyType ?? strategyType;
-    const targetParams = preset.params
-      ? buildDefaultStrategyParams(strategies, targetStrategyType, preset.params)
-      : preset.strategyType
-      ? buildDefaultStrategyParams(strategies, targetStrategyType)
-      : Object.keys(params).length > 0
-      ? params
-      : buildDefaultStrategyParams(strategies, targetStrategyType);
+    const nextSym = urlParams.get("symbol")?.trim().toUpperCase() || symbol;
+    const nextPeriod = prefPatch.period ?? period;
+    const urlStrat = urlParams.get("strategy")?.trim();
+    const nextStrat = urlStrat || strategies[0]?.type || strategyType;
+    const urlOverrides = readPrefixedNumberParams(urlParams);
+    const nextParams = buildDefaultStrategyParams(strategies, nextStrat, urlOverrides);
+    const nextDays = prefPatch.daysPreset ?? daysPreset;
+    const nextStart = nextDays === "custom" ? (prefPatch.startDate ?? startDate) : "";
+    const nextEnd = nextDays === "custom" ? (prefPatch.endDate ?? endDate) : "";
+    const nextAdjust = prefPatch.adjust ?? adjust;
+    const nextSession = prefPatch.session ?? session;
+    const nextCapital = prefPatch.capital ?? capital;
+    const nextSlippage = prefPatch.slippageBps ?? slippageBps;
+    const nextTab = readEnumParam(urlParams, "tab", VALID_TABLE_TABS, "roundtrips");
+    const rawFocus = readNumberParam(urlParams, "focus", Number.NaN);
+    const nextFocus = Number.isFinite(rawFocus) && rawFocus > 0 ? rawFocus : undefined;
 
-    setSymbol(targetSymbol);
-    if (preset.period) setPref("period", targetPeriod);
-    if (preset.strategyType) setStrategyType(targetStrategyType);
-    setParams(targetParams);
+    setSymbol(nextSym);
+    setStrategyType(nextStrat);
+    setParams(nextParams);
+    setTableTab(nextTab);
 
     void executeBacktest({
-      symbol: targetSymbol,
-      period: targetPeriod,
-      strategyType: targetStrategyType,
-      params: targetParams,
-      focusTime: preset.focusTime,
+      symbol: nextSym,
+      period: nextPeriod,
+      strategyType: nextStrat,
+      params: nextParams,
+      focusTime: nextFocus,
+      daysPreset: nextDays,
+      startDate: nextStart,
+      endDate: nextEnd,
+      adjust: nextAdjust,
+      session: nextSession,
+      capital: nextCapital,
+      slippageBps: nextSlippage,
     });
-    onPresetConsumed?.();
-  }, [preset]);
+  });
 
   useEffect(() => {
-    if (!hasAutoRunRef.current && !preset && cacheItems.length > 0 && strategies.length > 0) {
+    if (hasAutoRunRef.current || strategies.length === 0) return;
+
+    if (hasInitialUrlIntent) {
+      hasAutoRunRef.current = true;
+      const targetSym =
+        initialUrlSymbol || cacheItems[0]?.symbol || universeSymbols[0]?.symbol || symbol;
+      const validStrat = strategies.some((s) => s.type === strategyType)
+        ? strategyType
+        : strategies[0].type;
+      const mergedParams = buildDefaultStrategyParams(strategies, validStrat, initialUrlParams);
+      setSymbol(targetSym);
+      setStrategyType(validStrat);
+      setParams(mergedParams);
+      void executeBacktest({
+        symbol: targetSym,
+        period,
+        strategyType: validStrat,
+        params: mergedParams,
+        focusTime: initialUrlFocus,
+      });
+      return;
+    }
+
+    if (cacheItems.length > 0) {
       hasAutoRunRef.current = true;
       const targetPeriod = period;
       const first = cacheItems.find((c) => c.period === targetPeriod) ?? cacheItems[0];
@@ -335,7 +470,7 @@ export function BacktestWorkbench({
         params: defParams,
       });
     }
-  }, [preset, cacheItems, strategies]);
+  }, [cacheItems, strategies]);
 
   const filteredFills = useMemo(() => {
     if (!result) return [];

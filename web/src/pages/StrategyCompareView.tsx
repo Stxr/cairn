@@ -31,9 +31,12 @@ import {
   type BacktestCommonPrefs,
   buildBacktestDaysOptions,
   buildDefaultStrategyParams,
+  extractBacktestPrefsFromQuery,
+  updateBacktestCommonPrefs,
   useBacktestCommonPrefs,
 } from "../lib/backtestPrefs";
 import { getStrategyHelp } from "../lib/glossary";
+import { getInitialTabParams, readEnumParam, useTabQuerySync } from "../lib/router";
 import type {
   AiStatus,
   BacktestBatchResponse,
@@ -119,7 +122,31 @@ interface InspectTarget {
   params: Record<string, number>;
 }
 
+const VALID_COMPARE_METRICS: readonly CompareMetric[] = [
+  "sharpe_ratio",
+  "total_return_pct",
+  "alpha_pct",
+  "calmar_ratio",
+  "sortino_ratio",
+  "win_rate_pct",
+  "profit_factor",
+  "max_drawdown_pct",
+];
+
+function parseSymbolsList(raw: string | null): string[] {
+  if (!raw) return [];
+  return Array.from(
+    new Set(
+      raw
+        .split(",")
+        .map((s) => s.trim().toUpperCase())
+        .filter(Boolean)
+    )
+  ).slice(0, 20);
+}
+
 interface StrategyCompareViewProps {
+  active?: boolean;
   cacheItems: CacheItem[];
   universeSymbols: UniverseSymbolItem[];
   symbolNames?: Record<string, string>;
@@ -131,6 +158,7 @@ interface StrategyCompareViewProps {
 }
 
 export function StrategyCompareView({
+  active = true,
   cacheItems,
   universeSymbols,
   symbolNames,
@@ -140,17 +168,35 @@ export function StrategyCompareView({
   onResolveSymbolName,
   onDataChanged,
 }: StrategyCompareViewProps) {
-  const [mode, setMode] = useState<"strategies" | "symbols">("strategies");
+  const initialQuery = useMemo(() => getInitialTabParams("compare"), []);
+  const initialPrefPatchRef = useRef(false);
+  if (!initialPrefPatchRef.current) {
+    initialPrefPatchRef.current = true;
+    const patch = extractBacktestPrefsFromQuery(initialQuery);
+    if (Object.keys(patch).length > 0) {
+      updateBacktestCommonPrefs(patch);
+    }
+  }
+
+  const [mode, setMode] = useState<"strategies" | "symbols">(() =>
+    readEnumParam(initialQuery, "mode", ["strategies", "symbols"] as const, "strategies")
+  );
 
   // Shared backtest config (persisted in localStorage & synced across all backtest views)
   const { prefs, setPref, updatePrefs } = useBacktestCommonPrefs(COMPARE_COMMON_DEFAULTS);
   const { period, adjust, session, daysPreset, startDate, endDate, capital, slippageBps, autoSync } =
     prefs;
-  const [compareMetric, setCompareMetric] = useState<CompareMetric>("sharpe_ratio");
+  const [compareMetric, setCompareMetric] = useState<CompareMetric>(() =>
+    readEnumParam<CompareMetric>(initialQuery, "metric", VALID_COMPARE_METRICS, "sharpe_ratio")
+  );
 
   // Mode 1: Single symbol -> compare multiple strategies
   const [targetSymbol, setTargetSymbol] = useState<string>(
-    () => cacheItems[0]?.symbol ?? universeSymbols[0]?.symbol ?? "700.HK"
+    () =>
+      initialQuery.get("symbol")?.trim().toUpperCase() ||
+      cacheItems[0]?.symbol ||
+      universeSymbols[0]?.symbol ||
+      "700.HK"
   );
   const [selectedStrategies, setSelectedStrategies] = useState<string[]>([]);
   const [stratLoading, setStratLoading] = useState(false);
@@ -158,14 +204,61 @@ export function StrategyCompareView({
 
   // Mode 2: Single strategy -> compare multiple symbols
   const [pickedStrategy, setPickedStrategy] = useState<string>(
-    () => strategies[0]?.type ?? "vwap_reversion"
+    () => initialQuery.get("strategy")?.trim() || strategies[0]?.type || "vwap_reversion"
   );
   const [pickedParams, setPickedParams] = useState<Record<string, number>>(() =>
-    buildDefaultStrategyParams(strategies, strategies[0]?.type ?? "vwap_reversion")
+    buildDefaultStrategyParams(
+      strategies,
+      initialQuery.get("strategy")?.trim() || strategies[0]?.type || "vwap_reversion"
+    )
   );
-  const [compareSymbols, setCompareSymbols] = useState<string[]>([]);
+  const [compareSymbols, setCompareSymbols] = useState<string[]>(() =>
+    parseSymbolsList(initialQuery.get("symbols"))
+  );
   const [batchLoading, setBatchLoading] = useState(false);
   const [batchResult, setBatchResult] = useState<BacktestBatchResponse | null>(null);
+
+  useTabQuerySync(
+    "compare",
+    active,
+    {
+      mode: mode !== "strategies" ? mode : undefined,
+      symbol: mode === "strategies" ? targetSymbol.trim().toUpperCase() || undefined : undefined,
+      strategy: mode === "symbols" ? pickedStrategy || undefined : undefined,
+      symbols:
+        mode === "symbols" && compareSymbols.length > 0
+          ? compareSymbols.slice(0, 20).join(",")
+          : undefined,
+      period: period !== "1h" ? period : undefined,
+      metric: compareMetric !== "sharpe_ratio" ? compareMetric : undefined,
+      days: daysPreset !== "365" ? daysPreset : undefined,
+      start: daysPreset === "custom" && startDate ? startDate : undefined,
+      end: daysPreset === "custom" && endDate ? endDate : undefined,
+      adjust: adjust !== "forward" ? adjust : undefined,
+      session: session !== "intraday" ? session : undefined,
+    },
+    (params) => {
+      const prefPatch = extractBacktestPrefsFromQuery(params);
+      if (Object.keys(prefPatch).length > 0) {
+        updatePrefs(prefPatch);
+      }
+      const nextMode = readEnumParam(params, "mode", ["strategies", "symbols"] as const, "strategies");
+      setMode(nextMode);
+      const nextSym = params.get("symbol")?.trim().toUpperCase();
+      if (nextSym) setTargetSymbol(nextSym);
+      const nextStrat = params.get("strategy")?.trim();
+      if (nextStrat) {
+        setPickedStrategy(nextStrat);
+        setPickedParams(buildDefaultStrategyParams(strategies, nextStrat));
+      }
+      if (params.has("symbols")) {
+        setCompareSymbols(parseSymbolsList(params.get("symbols")));
+      }
+      setCompareMetric(
+        readEnumParam<CompareMetric>(params, "metric", VALID_COMPARE_METRICS, "sharpe_ratio")
+      );
+    }
+  );
 
   // In-page K-line & Equity preview state (click any card or row to view right here!)
   const [inspectTarget, setInspectTarget] = useState<InspectTarget | null>(null);
