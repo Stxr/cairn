@@ -1252,6 +1252,7 @@ def test_spa_deep_routes_fallback_and_api_404(tmp_path: Path) -> None:
         r = client.get(route_path)
         assert r.status_code == 200, f"expected 200 for {route_path}"
         assert "cairn-spa" in r.text
+        assert "no-store" in r.headers.get("cache-control", "")
 
     assert client.get("/assets/app.js").status_code == 200
     assert client.get("/api").status_code == 404

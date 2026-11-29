@@ -2567,6 +2567,12 @@ def create_app(
     if assets_dir.exists():
         app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
 
+    no_cache_headers = {
+        "Cache-Control": "no-cache, no-store, must-revalidate",
+        "Pragma": "no-cache",
+        "Expires": "0",
+    }
+
     @app.get("/{full_path:path}", include_in_schema=False)
     async def serve_spa(full_path: str):
         if full_path == "api" or full_path.startswith("api/"):
@@ -2575,7 +2581,7 @@ def create_app(
             candidate = (static_dist / full_path).resolve()
             if full_path and candidate.is_file() and static_dist.resolve() in candidate.parents:
                 return FileResponse(str(candidate))
-            return FileResponse(str(index_html))
+            return FileResponse(str(index_html), headers=no_cache_headers)
         return HTMLResponse(
             status_code=200,
             content="""<!doctype html>
