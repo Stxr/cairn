@@ -896,6 +896,39 @@ export interface BackupScheduleStatus {
   valid_intervals: number[];
 }
 
+export interface BackupStageItem {
+  name: string;
+  label: string;
+  status: "pending" | "running" | "ok" | "error" | string;
+  ok: boolean;
+  duration_seconds: number | null;
+  detail: string;
+}
+
+export interface BackupProgress {
+  completed_stages: number;
+  total_stages: number;
+  percent: number;
+  current_stage: string | null;
+  current_label: string | null;
+  current_detail: string;
+  elapsed_seconds: number;
+  updated_at: string;
+}
+
+export interface BackupStageDiff {
+  name: string;
+  label: string;
+  total_files: number;
+  backed_up_files: number;
+  pending_files: number;
+  total_bytes: number;
+  pending_bytes: number;
+  synced: boolean;
+  last_synced_at: string | null;
+  latest_mtime: string | null;
+}
+
 export interface BackupStatusResponse {
   rclone_installed: boolean;
   rclone_bin: string | null;
@@ -912,6 +945,14 @@ export interface BackupStatusResponse {
   last_status: "ok" | "error" | "running" | "never" | string;
   last_error: string | null;
   sqlite_snapshot_bytes: number | null;
+  stages?: BackupStageItem[];
+  progress?: BackupProgress | null;
+  stage_diffs?: BackupStageDiff[];
+  total_files?: number;
+  backed_up_files?: number;
+  pending_files?: number;
+  pending_bytes?: number;
+  needs_backup?: boolean;
   log_file: string;
   schedule: BackupScheduleStatus;
   quota_total_bytes: number | null;

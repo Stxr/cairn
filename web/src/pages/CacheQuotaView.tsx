@@ -1,6 +1,21 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useInterval } from "ahooks";
-import { ArrowUpRight, Clock, CloudDownload, CloudUpload, Database, Gauge, HardDrive, Layers, Loader2, RefreshCw, Search } from "lucide-react";
+import {
+  ArrowUpRight,
+  CheckCircle2,
+  CircleAlert,
+  CircleDashed,
+  Clock,
+  CloudDownload,
+  CloudUpload,
+  Database,
+  Gauge,
+  HardDrive,
+  Layers,
+  Loader2,
+  RefreshCw,
+  Search,
+} from "lucide-react";
 import { KlineChart } from "../components/charts/KlineChart";
 import { Alert } from "../components/ui/Alert";
 import { KpiCard } from "../components/ui/KpiCard";
@@ -181,7 +196,7 @@ export function CacheQuotaView({
   const [backupIntervalStr, setBackupIntervalStr] = useState<string>("6");
   const prevBackupRunningRef = useRef<boolean>(false);
 
-  const loadBackupStatus = async (includeRemote = false) => {
+  const loadBackupStatus = async (includeRemote = false, notifyCheck = false) => {
     if (includeRemote) setBackupLoadingRemote(true);
     try {
       const st = await api.getBackupStatus(includeRemote);
@@ -204,17 +219,35 @@ export function CacheQuotaView({
         if (st.last_status === "ok") {
           toast.success(
             `Google Drive 增量备份已完成（耗时 ${st.last_duration_seconds ?? 0}s）`,
-            { description: `目标：${st.remote}` }
+            { description: `目标：${st.remote} · 全部文件已同步` }
           );
         } else if (st.last_status === "error") {
           toast.error("Google Drive 增量备份失败", {
             description: st.last_error ?? "请查看 ~/.cairn/logs/gdrive-backup.log",
           });
         }
+      } else if (notifyCheck && !st.running) {
+        const pending = st.pending_files ?? 0;
+        if (!st.needs_backup && pending === 0 && st.last_status === "ok") {
+          toast.success("检查完成：本地全部数据均已备份至云端", {
+            description: `共 ${(st.total_files ?? 0).toLocaleString()} 个文件已同步${
+              st.backup_bytes != null ? ` · 云端 ${formatBytesHuman(st.backup_bytes)}` : ""
+            }`,
+          });
+        } else {
+          toast.info(`检查完成：检测到 ${pending.toLocaleString()} 个文件待增量备份`, {
+            description:
+              (st.pending_bytes ?? 0) > 0
+                ? `待同步体积约 ${formatBytesHuman(st.pending_bytes)}，点击「立即增量备份」即可上传`
+                : "点击「立即增量备份」即可同步至 Google Drive",
+          });
+        }
       }
       prevBackupRunningRef.current = st.running;
-    } catch {
-      // keep silent on initial load if offline
+    } catch (err) {
+      if (notifyCheck) {
+        toast.error(err instanceof Error ? err.message : "检查备份状态失败");
+      }
     } finally {
       if (includeRemote) setBackupLoadingRemote(false);
     }
@@ -228,7 +261,7 @@ export function CacheQuotaView({
     () => {
       void loadBackupStatus(false);
     },
-    backupStatus?.running ? 3000 : undefined
+    backupStatus?.running ? 1200 : undefined
   );
 
   const handleRunBackup = async () => {
@@ -585,21 +618,32 @@ export function CacheQuotaView({
               {backupStatus?.remote ?? "gdrive:cairn-backup"}
             </span>
             {backupStatus?.running ? (
-              <span className="inline-flex items-center gap-1 rounded border border-cyan-500/40 bg-cyan-500/10 px-2 py-0.5 text-[11px] text-cyan-300">
+              <span className="inline-flex items-center gap-1 rounded border border-cyan-500/40 bg-cyan-500/10 px-2 py-0.5 text-[11px] text-cyan-300 font-mono-num">
                 <Loader2 className="w-3 h-3 animate-spin" />
-                增量同步中...
+                同步中 {backupStatus.progress?.percent ?? 0}%
+                {backupStatus.progress?.current_label ? ` · ${backupStatus.progress.current_label}` : ""}
               </span>
-            ) : backupStatus?.remote_configured ? (
-              <span className="rounded border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-[11px] text-emerald-300">
-                {backupStatus.last_status === "ok"
-                  ? "已就绪 · 上次成功"
-                  : backupStatus.last_status === "error"
-                  ? "上次失败"
-                  : "已连接"}
-              </span>
-            ) : (
+            ) : !backupStatus?.remote_configured ? (
               <span className="rounded border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 text-[11px] text-amber-300">
                 待配置 rclone
+              </span>
+            ) : backupStatus.last_status === "error" ? (
+              <span className="rounded border border-rose-500/35 bg-rose-500/10 px-2 py-0.5 text-[11px] text-rose-300">
+                上次失败 · 需重试
+              </span>
+            ) : backupStatus.needs_backup ? (
+              <span className="inline-flex items-center gap-1 rounded border border-amber-500/35 bg-amber-500/10 px-2 py-0.5 text-[11px] text-amber-200 font-mono-num">
+                <CircleAlert className="w-3 h-3 text-amber-400" />
+                待增量备份 ({(backupStatus.pending_files ?? 0).toLocaleString()} 文件
+                {(backupStatus.pending_bytes ?? 0) > 0
+                  ? ` · ${formatBytesHuman(backupStatus.pending_bytes)}`
+                  : ""}
+                )
+              </span>
+            ) : (
+              <span className="inline-flex items-center gap-1 rounded border border-emerald-500/35 bg-emerald-500/12 px-2 py-0.5 text-[11px] text-emerald-300">
+                <CheckCircle2 className="w-3 h-3 text-emerald-400" />
+                已全部备份完成
               </span>
             )}
           </div>
@@ -607,13 +651,25 @@ export function CacheQuotaView({
             <button
               type="button"
               disabled={backupLoadingRemote || !backupStatus?.remote_configured}
-              onClick={() => void loadBackupStatus(true)}
+              onClick={() => void loadBackupStatus(true, true)}
               className="inline-flex items-center gap-1.5 rounded-md border border-slate-700/80 bg-slate-900/80 px-2.5 py-1 text-[11px] text-slate-300 hover:border-emerald-500/50 hover:text-emerald-200 disabled:opacity-50 transition cursor-pointer"
-              title="查询 Google Drive 30TB 剩余配额与云端已备份文件数"
+              title="重新扫描本地文件变更并查询 Google Drive 剩余配额与云端文件数"
             >
               <RefreshCw className={`w-3 h-3 text-emerald-400 ${backupLoadingRemote ? "animate-spin" : ""}`} />
-              {backupLoadingRemote ? "查询云端中..." : "查询云端容量"}
+              {backupLoadingRemote ? "检查中..." : "检查变更与云端容量"}
             </button>
+            {backupStatus?.remote_configured && !backupStatus.running && !backupStatus.needs_backup && (
+              <button
+                type="button"
+                disabled={backupTriggering}
+                onClick={() => void handleRunBackup()}
+                className="inline-flex items-center gap-1 rounded-md border border-slate-700/80 bg-slate-900/60 px-2.5 py-1 text-[11px] text-slate-400 hover:border-cyan-500/40 hover:text-cyan-200 disabled:opacity-50 transition cursor-pointer"
+                title="即使本地无新增修改，也重新运行 rclone 校验并同步云端"
+              >
+                <CloudUpload className="w-3 h-3" />
+                强制校验同步
+              </button>
+            )}
           </div>
         </div>
 
@@ -621,6 +677,12 @@ export function CacheQuotaView({
           <div className="md:col-span-6 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-300">
             <span>
               本地库：<strong className="font-mono-num text-slate-100">{(backupStatus?.local_data_mb ?? 0).toFixed(1)} MB</strong>
+              {backupStatus?.total_files != null && (
+                <span className="text-slate-500 font-mono-num">
+                  {" "}
+                  (已备 {(backupStatus.backed_up_files ?? 0).toLocaleString()}/{backupStatus.total_files.toLocaleString()})
+                </span>
+              )}
             </span>
             <span>
               上次同步：
@@ -682,20 +744,146 @@ export function CacheQuotaView({
               : "开启定时同步"}
           </button>
 
-          <button
-            type="button"
-            disabled={backupTriggering || Boolean(backupStatus?.running) || !backupStatus?.remote_configured}
-            onClick={() => void handleRunBackup()}
-            className="md:col-span-2 inline-flex items-center justify-center gap-1.5 rounded-lg bg-gradient-to-r from-emerald-500 to-teal-500 px-3.5 py-2 text-xs font-semibold text-slate-950 hover:brightness-110 disabled:opacity-60 transition cursor-pointer"
-          >
-            {backupTriggering || backupStatus?.running ? (
-              <Loader2 className="w-3.5 h-3.5 animate-spin" />
-            ) : (
-              <CloudUpload className="w-3.5 h-3.5" />
-            )}
-            {backupStatus?.running ? "后台同步中..." : "立即增量备份"}
-          </button>
+          {backupStatus?.running ? (
+            <div className="md:col-span-2 inline-flex items-center justify-center gap-1.5 rounded-lg border border-cyan-500/40 bg-cyan-500/15 px-3 py-2 text-xs font-semibold text-cyan-200 font-mono-num">
+              <Loader2 className="w-3.5 h-3.5 animate-spin text-cyan-400" />
+              同步中 {backupStatus.progress?.percent ?? 0}%
+            </div>
+          ) : backupStatus?.needs_backup || !backupStatus?.remote_configured ? (
+            <button
+              type="button"
+              disabled={backupTriggering || !backupStatus?.remote_configured}
+              onClick={() => void handleRunBackup()}
+              className="md:col-span-2 inline-flex items-center justify-center gap-1.5 rounded-lg bg-gradient-to-r from-emerald-500 to-teal-500 px-3.5 py-2 text-xs font-semibold text-slate-950 hover:brightness-110 disabled:opacity-60 transition cursor-pointer"
+            >
+              {backupTriggering ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <CloudUpload className="w-3.5 h-3.5" />
+              )}
+              立即增量备份
+              {(backupStatus?.pending_files ?? 0) > 0 && (
+                <span className="rounded bg-slate-950/20 px-1.5 py-0.2 font-mono-num text-[10px]">
+                  +{backupStatus?.pending_files}
+                </span>
+              )}
+            </button>
+          ) : (
+            <div className="md:col-span-2 inline-flex items-center justify-center gap-1.5 rounded-lg border border-emerald-500/35 bg-emerald-500/12 px-3 py-2 text-xs font-semibold text-emerald-300">
+              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
+              已全部备份完成
+            </div>
+          )}
         </div>
+
+        {/* Live Progress Panel while backup is actively running */}
+        {backupStatus?.running && (
+          <div className="rounded-lg border border-cyan-500/30 bg-cyan-950/20 p-3 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="flex items-center gap-2 min-w-0">
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-cyan-400 shrink-0" />
+                <span className="font-medium text-cyan-200 truncate">
+                  {backupStatus.progress?.current_label
+                    ? `正在同步：${backupStatus.progress.current_label}`
+                    : "正在执行云端增量备份..."}
+                </span>
+                {backupStatus.progress && backupStatus.progress.total_stages > 0 && (
+                  <span className="text-[11px] font-mono-num text-cyan-300/80 shrink-0">
+                    ({backupStatus.progress.completed_stages}/{backupStatus.progress.total_stages} 阶段)
+                  </span>
+                )}
+              </div>
+              <div className="flex items-center gap-3 font-mono-num text-[11px] text-cyan-300 shrink-0">
+                {backupStatus.progress?.elapsed_seconds != null && (
+                  <span>已耗时 {backupStatus.progress.elapsed_seconds.toFixed(0)}s</span>
+                )}
+                <span className="font-semibold">{backupStatus.progress?.percent ?? 0}%</span>
+              </div>
+            </div>
+            <div className="h-2 w-full rounded-full bg-slate-800/90 overflow-hidden">
+              <div
+                className="h-full rounded-full bg-gradient-to-r from-cyan-400 to-emerald-400 transition-all duration-300"
+                style={{ width: `${Math.max(4, Math.min(100, backupStatus.progress?.percent ?? 5))}%` }}
+              />
+            </div>
+            {backupStatus.progress?.current_detail && (
+              <div className="text-[11px] font-mono-num text-slate-300 truncate">
+                {backupStatus.progress.current_detail}
+              </div>
+            )}
+            {backupStatus.stages && backupStatus.stages.length > 0 && (
+              <div className="flex flex-wrap gap-1.5 pt-0.5">
+                {backupStatus.stages.map((st) => (
+                  <span
+                    key={st.name}
+                    className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] ${
+                      st.status === "ok"
+                        ? "border-emerald-500/35 bg-emerald-500/12 text-emerald-300"
+                        : st.status === "running"
+                        ? "border-cyan-500/45 bg-cyan-500/15 text-cyan-200"
+                        : st.status === "error"
+                        ? "border-rose-500/40 bg-rose-500/15 text-rose-300"
+                        : "border-slate-800 bg-slate-900/70 text-slate-500"
+                    }`}
+                  >
+                    {st.status === "ok" ? (
+                      <CheckCircle2 className="w-3 h-3 text-emerald-400" />
+                    ) : st.status === "running" ? (
+                      <Loader2 className="w-3 h-3 animate-spin text-cyan-400" />
+                    ) : st.status === "error" ? (
+                      <CircleAlert className="w-3 h-3 text-rose-400" />
+                    ) : (
+                      <CircleDashed className="w-3 h-3 text-slate-600" />
+                    )}
+                    <span>{st.label}</span>
+                    {st.duration_seconds != null && (
+                      <span className="font-mono-num text-[10px] opacity-80">{st.duration_seconds}s</span>
+                    )}
+                  </span>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Per-Scope Backup Status Breakdown (Clearly shows what is backed up vs pending!) */}
+        {!backupStatus?.running && backupStatus?.stage_diffs && backupStatus.stage_diffs.length > 0 && (
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2">
+            {backupStatus.stage_diffs.map((d) => (
+              <div
+                key={d.name}
+                className={`rounded-lg border px-2.5 py-2 text-[11px] flex flex-col gap-1 ${
+                  d.synced
+                    ? "border-emerald-500/25 bg-emerald-500/6"
+                    : "border-amber-500/35 bg-amber-500/8"
+                }`}
+              >
+                <div className="flex items-center justify-between gap-1.5">
+                  <span className="font-medium text-slate-200 truncate">{d.label}</span>
+                  {d.synced ? (
+                    <span className="inline-flex items-center gap-0.5 text-[10px] text-emerald-400 shrink-0">
+                      <CheckCircle2 className="w-3 h-3" />
+                      已备份
+                    </span>
+                  ) : (
+                    <span className="inline-flex items-center gap-0.5 text-[10px] text-amber-300 shrink-0 font-mono-num">
+                      <CircleAlert className="w-3 h-3 text-amber-400" />
+                      待备 +{d.pending_files}
+                    </span>
+                  )}
+                </div>
+                <div className="flex items-center justify-between text-[10px] font-mono-num text-slate-400">
+                  <span>
+                    {d.backed_up_files.toLocaleString()}/{d.total_files.toLocaleString()} 文件
+                  </span>
+                  <span>
+                    {d.synced ? formatBytesHuman(d.total_bytes) : `待传 ${formatBytesHuman(d.pending_bytes)}`}
+                  </span>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
 
         {backupStatus?.last_error && (
           <Alert tone="error" compact>

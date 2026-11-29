@@ -254,3 +254,64 @@ def test_web_api_and_feishu_backup_endpoints(tmp_path: Path) -> None:
     assert "每 6 小时" in toast_msg
     assert updated_card is not None
     assert backup_svc.get_schedule_status()["enabled"] is True
+
+
+def test_backup_stage_diffs_and_progress_lifecycle(tmp_path: Path) -> None:
+    """Verify per-scope backed-up vs pending diff detection and stage progress reporting."""
+    import os
+    import time
+
+    settings = load_settings(home=tmp_path)
+    settings.ensure_dirs()
+    StateDatabase(settings.cairn_data_dir / "cairn_state.sqlite")
+    (settings.cairn_data_dir / "cache").mkdir(parents=True, exist_ok=True)
+    cache_file = settings.cairn_data_dir / "cache" / "sample.parquet"
+    cache_file.write_bytes(b"parquet-v1")
+    (settings.cairn_data_dir / "macro").mkdir(parents=True, exist_ok=True)
+    macro_file = settings.cairn_data_dir / "macro" / "macro.parquet"
+    macro_file.write_bytes(b"macro-v1")
+
+    runner, _ = _mk_runner()
+    svc = BackupService(
+        settings,
+        rclone_bin="/opt/homebrew/bin/rclone",
+        command_runner=runner,
+        launchagents_dir=tmp_path / "LaunchAgents",
+        platform_name="darwin",
+    )
+
+    # Before first backup: everything is pending -> needs_backup = True
+    st0 = svc.get_status()
+    assert st0["needs_backup"] is True
+    assert st0["pending_files"] >= 3
+    by_name0 = {d["name"]: d for d in st0["stage_diffs"]}
+    assert by_name0["market_cache"]["synced"] is False
+    assert by_name0["macro_archive"]["synced"] is False
+
+    # After backup completes: progress=100%, all stages ok, needs_backup=False
+    res = svc.run_backup(source="web")
+    assert res["ok"] is True
+    assert res["progress"]["percent"] == 100
+    assert all(s["status"] == "ok" for s in res["stages"])
+
+    st1 = svc.get_status()
+    assert st1["needs_backup"] is False
+    assert st1["pending_files"] == 0
+    assert st1["progress"]["percent"] == 100
+    by_name1 = {d["name"]: d for d in st1["stage_diffs"]}
+    assert by_name1["market_cache"]["synced"] is True
+    assert by_name1["macro_archive"]["synced"] is True
+
+    # Touching a new file in market_cache flips ONLY market_cache to pending
+    new_cache_file = settings.cairn_data_dir / "cache" / "new_bar.parquet"
+    new_cache_file.write_bytes(b"parquet-new")
+    future_ts = time.time() + 10.0
+    os.utime(new_cache_file, (future_ts, future_ts))
+
+    st2 = svc.get_status()
+    assert st2["needs_backup"] is True
+    assert st2["pending_files"] == 1
+    by_name2 = {d["name"]: d for d in st2["stage_diffs"]}
+    assert by_name2["market_cache"]["synced"] is False
+    assert by_name2["market_cache"]["pending_files"] == 1
+    assert by_name2["macro_archive"]["synced"] is True
