@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
+import { useInterval } from "ahooks";
 import {
-  AlertTriangle,
   CheckCircle2,
   Copy,
   ExternalLink,
@@ -11,7 +11,9 @@ import {
   X,
 } from "lucide-react";
 import { api } from "../lib/api";
+import { Alert } from "./ui/Alert";
 import { Select, type SelectOption } from "./ui/Select";
+import { toast } from "./ui/Toast";
 import type { AuthStatus } from "../types/api";
 
 const MODAL_REGION_OPTIONS: SelectOption<string>[] = [
@@ -52,6 +54,20 @@ export function AuthConnectModal({
   const [enableOvernight, setEnableOvernight] = useState(true);
 
   const openedUrlRef = useRef<string | null>(null);
+  const dialogRef = useRef<HTMLDialogElement | null>(null);
+  const pressedOutsideRef = useRef(false);
+
+  useEffect(() => {
+    const dlg = dialogRef.current;
+    if (!dlg) return;
+    if (open) {
+      if (!dlg.open) {
+        dlg.showModal();
+      }
+    } else if (dlg.open) {
+      dlg.close();
+    }
+  }, [open]);
 
   useEffect(() => {
     if (!open) return;
@@ -67,27 +83,24 @@ export function AuthConnectModal({
 
   // Poll OAuth completion while waiting_authorization
   const waiting = status?.oauth_flow.status === "waiting_authorization";
-  useEffect(() => {
-    if (!open || !waiting) return;
-    const timer = window.setInterval(async () => {
-      try {
-        const next = await api.getAuthStatus();
-        setStatus(next);
-        if (next.ready || next.oauth_flow.status === "authenticated") {
-          window.clearInterval(timer);
-          onAuthenticated(next);
-        } else if (next.oauth_flow.status === "failed") {
-          window.clearInterval(timer);
-          setError(next.oauth_flow.error || "授权失败，请重试");
+  useInterval(
+    () => {
+      void (async () => {
+        try {
+          const next = await api.getAuthStatus();
+          setStatus(next);
+          if (next.ready || next.oauth_flow.status === "authenticated") {
+            onAuthenticated(next);
+          } else if (next.oauth_flow.status === "failed") {
+            setError(next.oauth_flow.error || "授权失败，请重试");
+          }
+        } catch {
+          // ignore transient polling errors
         }
-      } catch {
-        // ignore transient polling errors
-      }
-    }, 1500);
-    return () => window.clearInterval(timer);
-  }, [open, waiting, onAuthenticated]);
-
-  if (!open) return null;
+      })();
+    },
+    open && waiting ? 1500 : undefined
+  );
 
   const handleStartOAuth = async (forceReauth = false) => {
     setBusy(true);
@@ -120,6 +133,7 @@ export function AuthConnectModal({
       const next = await api.cancelOAuth();
       setStatus(next);
       openedUrlRef.current = null;
+      toast.info("已取消当前 OAuth 授权流程");
     } catch {
       // ignore
     }
@@ -147,9 +161,35 @@ export function AuthConnectModal({
 
   const authUrl = status?.oauth_flow.auth_url;
 
+  const isPointerOutside = (e: React.PointerEvent<HTMLDialogElement>) => {
+    const dlg = dialogRef.current;
+    if (!dlg) return false;
+    const r = dlg.getBoundingClientRect();
+    return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+  };
+
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 backdrop-blur-sm p-4">
-      <div className="w-full max-w-lg rounded-2xl border border-slate-700/80 bg-[#0d1424] shadow-2xl shadow-black/60 overflow-hidden">
+    <dialog
+      ref={dialogRef}
+      aria-labelledby="auth-connect-modal-title"
+      {...({ closedby: "any" } as Record<string, string>)}
+      onClose={() => {
+        if (open) onClose();
+      }}
+      onPointerDown={(e) => {
+        if (!("closedBy" in HTMLDialogElement.prototype)) {
+          pressedOutsideRef.current = isPointerOutside(e);
+        }
+      }}
+      onPointerUp={(e) => {
+        if (!("closedBy" in HTMLDialogElement.prototype) && pressedOutsideRef.current && isPointerOutside(e)) {
+          dialogRef.current?.close();
+        }
+        pressedOutsideRef.current = false;
+      }}
+      className="cairn-modal"
+    >
+      <div className="w-[min(32rem,calc(100vw-2rem))] rounded-2xl border border-slate-700/80 bg-[#0d1424] shadow-2xl shadow-black/60 overflow-hidden">
         {/* Modal Header */}
         <div className="flex items-center justify-between px-5 py-4 border-b border-slate-800/80 bg-slate-900/60">
           <div className="flex items-center gap-2.5">
@@ -157,12 +197,15 @@ export function AuthConnectModal({
               <Link2 className="w-4 h-4" />
             </span>
             <div>
-              <h2 className="text-sm font-semibold text-slate-100">连接 Longbridge OpenAPI</h2>
+              <h1 id="auth-connect-modal-title" className="text-sm font-semibold text-slate-100">
+                连接 Longbridge OpenAPI
+              </h1>
               <p className="text-[11px] text-slate-400">无需终端命令，直接在浏览器内完成注册与授权</p>
             </div>
           </div>
           <button
             type="button"
+            aria-label="关闭连接弹窗"
             onClick={onClose}
             className="p-1.5 rounded-lg text-slate-400 hover:text-slate-100 hover:bg-slate-800 transition cursor-pointer"
           >
@@ -172,9 +215,9 @@ export function AuthConnectModal({
 
         <div className="p-5 space-y-4">
           {reasonMessage && (
-            <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-200">
+            <Alert tone="warning" compact>
               {reasonMessage}
-            </div>
+            </Alert>
           )}
 
           {/* Mode Tabs */}
@@ -257,6 +300,7 @@ export function AuthConnectModal({
                       onClick={() => {
                         void navigator.clipboard.writeText(authUrl);
                         setCopied(true);
+                        toast.info("已复制授权链接到剪贴板");
                         window.setTimeout(() => setCopied(false), 1800);
                       }}
                       className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-slate-200 hover:bg-slate-800 transition cursor-pointer"
@@ -375,13 +419,12 @@ export function AuthConnectModal({
           )}
 
           {error && (
-            <div className="flex items-start gap-2 rounded-lg border border-rose-500/35 bg-rose-500/10 px-3 py-2.5 text-xs text-rose-200">
-              <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
-              <span>{error}</span>
-            </div>
+            <Alert tone="error" compact dismissible onDismiss={() => setError(null)}>
+              {error}
+            </Alert>
           )}
         </div>
       </div>
-    </div>
+    </dialog>
   );
 }

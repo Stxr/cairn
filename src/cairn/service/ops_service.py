@@ -1,0 +1,1218 @@
+"""Unified operational reliability service: 15-retry Longbridge-first daily sync, alerting, and launchd schedules.
+
+Design principles:
+- Longbridge-first daily incremental sync (`1m` + `day` + `static_info` + `corp_actions`) so Cairn
+  continues seamlessly without depending on Tushare after Tushare expires.
+- Bounded exponential-backoff retries (default `max_retries=15`) for transient network/rate-limit
+  glitches, with immediate fast-fail on non-retryable auth/quota errors.
+- Persists every job run and every exhausted/critical failure into isolated `cairn_ops.sqlite`.
+- Dispatches Feishu Card 2.0 (OpenAPI or Webhook) + macOS system alert when failures persist
+  after exhausting retries.
+- Manages macOS `launchd` recurring schedules (`daily-sync-apac`, `daily-sync-us`, `catalog-sync`).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import platform
+import plistlib
+import shutil
+import subprocess
+import sys
+import time
+from collections.abc import Awaitable, Callable
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, TypeVar
+
+import httpx
+from longbridge.openapi import OpenApiException
+from rich.console import Console
+
+from cairn.core.config import CairnSettings, load_universe
+from cairn.core.errors import AuthRequiredError
+from cairn.core.models import Market, Period, TradeSessionFilter
+from cairn.data.integrity import BarGap
+from cairn.data.ops_log import OpsLogDatabase
+from cairn.data.quota import QuotaBudgetExceededError, StateDatabase
+from cairn.data.storage import MarketDataStore
+from cairn.notify.cards import build_ops_alert_card
+from cairn.notify.dispatcher import compute_feishu_sign
+from cairn.notify.lark_bot import LarkAppNotifier
+from cairn.service.auth_service import AuthService
+from cairn.service.data_sync_service import DataSource, DataSyncService
+
+T = TypeVar("T")
+
+DEFAULT_LAUNCHD_PATH = (
+    "{home}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+)
+
+DAILY_APAC_LABEL = "com.cairn.daily-sync-apac"
+DAILY_US_LABEL = "com.cairn.daily-sync-us"
+DAILY_GAP_CHECK_LABEL = "com.cairn.daily-gap-check"
+CATALOG_SYNC_LABEL = "com.cairn.catalog-sync"
+
+# Auth/permission/quota OpenAPI error codes that should never burn 15 retries
+_NON_RETRYABLE_OPENAPI_CODES: frozenset[int] = frozenset({401, 403, 301001, 301002, 301003, 301607})
+
+CommandRunner = Callable[[list[str], float], subprocess.CompletedProcess[str]]
+
+
+def _default_cmd_runner(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+
+
+def _resolve_cairn_program_args() -> list[str]:
+    cairn_bin = shutil.which("cairn")
+    if cairn_bin and Path(cairn_bin).is_file():
+        return [str(Path(cairn_bin).resolve())]
+    home_local = Path.home() / ".local" / "bin" / "cairn"
+    if home_local.is_file():
+        return [str(home_local.resolve())]
+    return [sys.executable, "-m", "cairn.cli.main"]
+
+
+class RetryExhaustedError(RuntimeError):
+    """Raised when an operation still fails after exhausting all retry attempts."""
+
+    def __init__(
+        self,
+        *,
+        attempts: int,
+        retries_used: int,
+        last_error: Exception,
+        non_retryable: bool = False,
+    ) -> None:
+        self.attempts = attempts
+        self.retries_used = retries_used
+        self.last_error = last_error
+        self.non_retryable = non_retryable
+        tag = "不可重试错误" if non_retryable else f"重试 {retries_used} 次后仍失败"
+        super().__init__(f"{tag} ({type(last_error).__name__}): {last_error}")
+
+
+def is_non_retryable_error(exc: Exception) -> bool:
+    """Return True for permanent auth/quota/validation errors where retrying 15x is pointless."""
+    if isinstance(exc, (QuotaBudgetExceededError, AuthRequiredError, ValueError, PermissionError)):
+        return True
+    if isinstance(exc, OpenApiException):
+        code = getattr(exc, "code", None)
+        if code in _NON_RETRYABLE_OPENAPI_CODES:
+            return True
+    msg = str(exc).lower()
+    if "301607" in msg or "unauthorized" in msg or "invalid token" in msg or "token expired" in msg:
+        return True
+    return False
+
+
+async def retry_async(
+    fn: Callable[[], Awaitable[T]],
+    *,
+    max_retries: int = 15,
+    base_delay: float = 2.0,
+    max_delay: float = 30.0,
+    backoff_factor: float = 1.5,
+    sleep_fn: Callable[[float], Awaitable[Any]] = asyncio.sleep,
+    on_retry: Callable[[int, Exception, float], None] | None = None,
+) -> tuple[T, int]:
+    """Execute async callable `fn`, retrying transient failures up to `max_retries` times.
+
+    Returns `(result, retries_used)`. Raises `RetryExhaustedError` on permanent failure or
+    exhaustion.
+    """
+    eff_max = max(0, int(max_retries))
+    attempt = 0
+    while True:
+        attempt += 1
+        try:
+            result = await fn()
+            return result, attempt - 1
+        except Exception as exc:
+            if is_non_retryable_error(exc):
+                raise RetryExhaustedError(
+                    attempts=attempt,
+                    retries_used=attempt - 1,
+                    last_error=exc,
+                    non_retryable=True,
+                ) from exc
+            if attempt > eff_max:
+                raise RetryExhaustedError(
+                    attempts=attempt,
+                    retries_used=eff_max,
+                    last_error=exc,
+                    non_retryable=False,
+                ) from exc
+            delay = min(base_delay * (backoff_factor ** (attempt - 1)), max_delay)
+            if on_retry is not None:
+                try:
+                    on_retry(attempt, exc, delay)
+                except Exception:
+                    pass
+            if delay > 0:
+                await sleep_fn(delay)
+
+
+class OpsService:
+    """Orchestrates resilient daily syncs, failure persistence in `cairn_ops.sqlite`, alerts, and launchd."""
+
+    def __init__(
+        self,
+        *,
+        settings: CairnSettings,
+        auth_service: AuthService,
+        state_db: StateDatabase,
+        store: MarketDataStore,
+        ops_db: OpsLogDatabase | None = None,
+        data_sync_service: DataSyncService | None = None,
+        console: Console | None = None,
+        lark_notifier: LarkAppNotifier | None = None,
+        sleep_fn: Callable[[float], Awaitable[Any]] = asyncio.sleep,
+        command_runner: CommandRunner | None = None,
+        launchagents_dir: Path | None = None,
+        platform_name: str | None = None,
+    ) -> None:
+        self.settings = settings
+        self.auth_service = auth_service
+        self.state_db = state_db
+        self.store = store
+        self.ops_db = ops_db or OpsLogDatabase(settings.cairn_data_dir / "cairn_ops.sqlite")
+        self.data_sync_service = data_sync_service or DataSyncService(
+            auth_service=auth_service,
+            state_db=state_db,
+            store=store,
+            ops_db=self.ops_db,
+            universe_path=settings.universe_file,
+        )
+        self.console = console or Console()
+        self._explicit_lark_notifier = lark_notifier
+        self._sleep_fn = sleep_fn
+        self._runner: CommandRunner = command_runner or _default_cmd_runner
+        self._launchagents_dir = (
+            launchagents_dir
+            if launchagents_dir is not None
+            else (Path.home() / "Library" / "LaunchAgents")
+        )
+        self._platform = platform_name or sys.platform
+
+    def _build_lark_notifier(self) -> LarkAppNotifier | None:
+        if self._explicit_lark_notifier is not None:
+            return self._explicit_lark_notifier
+        s = self.settings
+        if (
+            s.cairn_feishu_app_id.strip()
+            and s.cairn_feishu_app_secret.strip()
+            and s.cairn_feishu_receive_id.strip()
+        ):
+            return LarkAppNotifier(
+                app_id=s.cairn_feishu_app_id,
+                app_secret=s.cairn_feishu_app_secret,
+                receive_id=s.cairn_feishu_receive_id,
+                receive_id_type=s.cairn_feishu_receive_id_type,
+                domain=s.cairn_feishu_domain,
+            )
+        return None
+
+    async def send_ops_alert(
+        self,
+        *,
+        title: str,
+        job_name: str,
+        summary: str,
+        failed_items: list[dict[str, Any]] | None = None,
+        total_items: int = 0,
+        failed_count: int = 0,
+        max_retries: int = 15,
+        retries_total: int = 0,
+        duration_seconds: float = 0.0,
+        trigger_source: str = "launchd",
+        severity: str = "error",
+    ) -> dict[str, bool]:
+        """Dispatch an operational alert via Feishu Card 2.0 (app or webhook) + macOS notification."""
+        card = build_ops_alert_card(
+            title=title,
+            job_name=job_name,
+            summary=summary,
+            failed_items=failed_items,
+            total_items=total_items,
+            failed_count=failed_count,
+            max_retries=max_retries,
+            retries_total=retries_total,
+            duration_seconds=duration_seconds,
+            trigger_source=trigger_source,
+            ops_db_path=str(self.ops_db.db_path),
+            severity=severity,
+        )
+        outcomes: dict[str, bool] = {}
+
+        # 1. Feishu Self-Built App OpenAPI (preferred)
+        lark_notifier = self._build_lark_notifier()
+        if lark_notifier is not None:
+            try:
+                ok = await lark_notifier.send_card(card)
+                outcomes["feishu_app"] = bool(ok)
+                if not ok:
+                    self.ops_db.safe_record_api_error(
+                        source="ops_alert",
+                        endpoint="feishu_app:send_card",
+                        error_type="FeishuAlertFailed",
+                        message=lark_notifier.last_error or "Feishu OpenAPI send_card returned False",
+                        context={"job_name": job_name, "title": title},
+                    )
+            except Exception as exc:
+                outcomes["feishu_app"] = False
+                self.ops_db.safe_record_api_error(
+                    source="ops_alert",
+                    endpoint="feishu_app:send_card",
+                    error_type=type(exc).__name__,
+                    message=str(exc),
+                    context={"job_name": job_name, "title": title},
+                )
+
+        # 2. Fallback to Feishu custom group webhook if configured and app notifier wasn't used/succeeded
+        webhook_url = self.settings.cairn_feishu_webhook_url.strip()
+        if webhook_url and not outcomes.get("feishu_app"):
+            try:
+                payload: dict[str, Any] = {"msg_type": "interactive", "card": card}
+                secret = self.settings.cairn_feishu_secret.strip()
+                if secret:
+                    ts = int(time.time())
+                    payload["timestamp"] = str(ts)
+                    payload["sign"] = compute_feishu_sign(secret, ts)
+                async with httpx.AsyncClient(timeout=10.0) as client:
+                    resp = await client.post(webhook_url, json=payload)
+                    ok = resp.status_code == 200 and resp.json().get("code", 0) == 0
+                outcomes["feishu_webhook"] = bool(ok)
+            except Exception as exc:
+                outcomes["feishu_webhook"] = False
+                self.ops_db.safe_record_api_error(
+                    source="ops_alert",
+                    endpoint="feishu_webhook",
+                    error_type=type(exc).__name__,
+                    message=str(exc),
+                    context={"job_name": job_name, "title": title},
+                )
+
+        # 3. macOS desktop notification
+        if self.settings.cairn_notify_macos and platform.system() == "Darwin":
+            try:
+                clean_title = title.replace('"', '\\"')
+                clean_sub = f"任务: {job_name} ({trigger_source})".replace('"', '\\"')
+                clean_msg = summary.replace('"', '\\"').replace("\n", " ")[:180]
+                script = (
+                    f'display notification "{clean_msg}" with title "{clean_title}" '
+                    f'subtitle "{clean_sub}" sound name "Basso"'
+                )
+                await asyncio.to_thread(
+                    subprocess.run,
+                    ["osascript", "-e", script],
+                    check=False,
+                    capture_output=True,
+                    timeout=5,
+                )
+                outcomes["macos"] = True
+            except Exception:
+                outcomes["macos"] = False
+
+        return outcomes
+
+    async def run_daily_sync(
+        self,
+        *,
+        markets: set[Market] | None = None,
+        periods: tuple[Period, ...] = (Period.MIN_1, Period.DAY),
+        days_intraday: int = 5,
+        days_daily: int = 15,
+        source: DataSource = DataSource.LONGBRIDGE,
+        max_retries: int = 15,
+        base_delay: float = 2.0,
+        max_delay: float = 30.0,
+        trigger_source: str = "cli",
+        alert_on_failure: bool = True,
+        symbols: list[str] | None = None,
+        universe_path: Path | None = None,
+        job_name: str | None = None,
+    ) -> dict[str, Any]:
+        """Run Longbridge-first incremental daily sync with up to `max_retries` retries and ops alerting."""
+        eff_uni = universe_path or self.settings.universe_file
+        target_list: list[tuple[str, Market, TradeSessionFilter]] = []
+        if symbols:
+            for raw in symbols:
+                sym = raw.strip().upper()
+                if not sym:
+                    continue
+                mkt = Market.from_symbol(sym)
+                if markets and mkt not in markets:
+                    continue
+                target_list.append((sym, mkt, TradeSessionFilter.INTRADAY))
+        else:
+            uni = load_universe(eff_uni)
+            for sym, mkt, sess, _ in uni.all_symbols():
+                if markets and mkt not in markets:
+                    continue
+                target_list.append((sym, mkt, sess))
+
+        mkt_tag = (
+            ",".join(sorted(m.value for m in markets))
+            if markets
+            else "ALL"
+        )
+        eff_job = job_name or f"daily_sync:{mkt_tag.lower()}"
+        total_tasks = len(target_list) * len(periods)
+        t0 = time.monotonic()
+
+        run_id = self.ops_db.start_job_run(
+            job_name=eff_job,
+            trigger_source=trigger_source,
+            total_items=total_tasks,
+            meta={
+                "markets": mkt_tag,
+                "periods": [p.value for p in periods],
+                "source": source.value,
+                "max_retries": max_retries,
+                "symbol_count": len(target_list),
+            },
+        )
+
+        failed_items: list[dict[str, Any]] = []
+        succeeded = 0
+        cache_hits = 0
+        fetched_bars_total = 0
+        api_calls_total = 0
+        retries_total = 0
+        aborted_reason = ""
+        alert_sent = False
+
+        now_utc = datetime.now(timezone.utc)
+
+        # 1) Best-effort batch static_info sync (retried) when using Longbridge
+        if target_list and source != DataSource.TUSHARE:
+            try:
+                async def _sync_static() -> None:
+                    lb = await self.data_sync_service.get_longbridge_syncer(
+                        allow_interactive_oauth=(trigger_source == "cli")
+                    )
+                    await lb.sync_static_info([s for s, _, _ in target_list])
+
+                _, r_static = await retry_async(
+                    _sync_static,
+                    max_retries=min(max_retries, 5),
+                    base_delay=base_delay,
+                    max_delay=max_delay,
+                    sleep_fn=self._sleep_fn,
+                )
+                retries_total += r_static
+            except RetryExhaustedError as exc:
+                err_msg = str(exc.last_error)
+                self.ops_db.safe_record_api_error(
+                    source="ops_sync",
+                    endpoint="longbridge:static_info",
+                    error_type=type(exc.last_error).__name__,
+                    message=err_msg,
+                    context={
+                        "job_name": eff_job,
+                        "run_id": run_id,
+                        "attempts": exc.attempts,
+                        "retries_used": exc.retries_used,
+                        "non_retryable": exc.non_retryable,
+                    },
+                )
+                if isinstance(exc.last_error, AuthRequiredError):
+                    aborted_reason = err_msg
+                    failed_items.append(
+                        {
+                            "target": "longbridge:auth",
+                            "attempts": exc.attempts,
+                            "error": err_msg,
+                        }
+                    )
+
+        # 2) Sync each symbol × period with up to `max_retries` retries
+        if not aborted_reason:
+            for idx, (sym, _mkt, sym_sess) in enumerate(target_list, 1):
+                if aborted_reason:
+                    break
+                for p_idx, period in enumerate(periods):
+                    lookback = days_intraday if period.is_intraday else days_daily
+                    start_dt = now_utc - timedelta(days=lookback)
+                    # Only fetch corp_actions once per symbol (on first period)
+                    sync_meta = p_idx == 0
+
+                    async def _do_sync(
+                        _sym: str = sym,
+                        _period: Period = period,
+                        _sess: TradeSessionFilter = sym_sess,
+                        _start: datetime = start_dt,
+                        _sync_meta: bool = sync_meta,
+                    ):
+                        return await self.data_sync_service.sync_symbol(
+                            symbol=_sym,
+                            period=_period,
+                            session=_sess,
+                            start_dt=_start,
+                            end_dt=now_utc,
+                            source=source,
+                            allow_interactive_oauth=(trigger_source == "cli"),
+                            sync_metadata=_sync_meta,
+                        )
+
+                    def _log_retry(
+                        attempt_num: int,
+                        err: Exception,
+                        wait_s: float,
+                        _sym: str = sym,
+                        _period: Period = period,
+                    ) -> None:
+                        if attempt_num in (1, 5, 10, max_retries):
+                            self.console.print(
+                                f"[yellow]↻ {_sym} ({_period.value}) 第 {attempt_num}/{max_retries} 次重试"
+                                f"（等待 {wait_s:.1f}s）: {str(err)[:100]}[/yellow]"
+                            )
+
+                    t_item = time.monotonic()
+                    try:
+                        rep, r_used = await retry_async(
+                            _do_sync,
+                            max_retries=max_retries,
+                            base_delay=base_delay,
+                            max_delay=max_delay,
+                            sleep_fn=self._sleep_fn,
+                            on_retry=_log_retry,
+                        )
+                        succeeded += 1
+                        retries_total += r_used
+                        if rep.cache_hit_only:
+                            cache_hits += 1
+                        fetched_bars_total += int(rep.fetched_bars)
+                        api_calls_total += int(rep.api_calls)
+                        if idx % 25 == 0 or idx == len(target_list) or r_used > 0:
+                            retry_note = f" · 重试 {r_used} 次恢复" if r_used else ""
+                            self.console.print(
+                                f"[dim][{idx}/{len(target_list)}][/dim] [cyan]{sym}[/cyan] ({period.value}) "
+                                f"[{rep.source}] + {rep.fetched_bars:,} bars{retry_note}"
+                            )
+                    except RetryExhaustedError as exc:
+                        item_ms = (time.monotonic() - t_item) * 1000.0
+                        retries_total += exc.retries_used
+                        err_msg = str(exc.last_error)
+                        self.ops_db.safe_record_api_error(
+                            source="ops_sync",
+                            endpoint=f"{sym}:{period.value}",
+                            error_type=type(exc.last_error).__name__,
+                            message=err_msg,
+                            duration_ms=item_ms,
+                            context={
+                                "job_name": eff_job,
+                                "run_id": run_id,
+                                "symbol": sym,
+                                "period": period.value,
+                                "provider": source.value,
+                                "attempts": exc.attempts,
+                                "retries_used": exc.retries_used,
+                                "max_retries": max_retries,
+                                "non_retryable": exc.non_retryable,
+                                "trigger": trigger_source,
+                            },
+                        )
+                        failed_items.append(
+                            {
+                                "target": f"{sym} ({period.value})",
+                                "symbol": sym,
+                                "period": period.value,
+                                "attempts": exc.attempts,
+                                "retries_used": exc.retries_used,
+                                "error": err_msg,
+                            }
+                        )
+                        self.console.print(
+                            f"[bold red]✗ [{idx}/{len(target_list)}] {sym} ({period.value}) "
+                            f"{'不可重试中止' if exc.non_retryable else f'重试 {exc.retries_used} 次后仍失败'}: "
+                            f"{err_msg[:140]}[/bold red]"
+                        )
+                        if isinstance(exc.last_error, (QuotaBudgetExceededError, AuthRequiredError)):
+                            aborted_reason = err_msg
+                            break
+
+        duration = round(time.monotonic() - t0, 2)
+        self.ops_db.prune_old_errors()
+
+        if not failed_items:
+            status = "ok"
+            summary = (
+                f"完成 {succeeded}/{total_tasks} 项（缓存命中 {cache_hits} · "
+                f"新增 {fetched_bars_total:,} bars · API {api_calls_total} · 重试恢复 {retries_total} 次）"
+            )
+        elif succeeded > 0:
+            status = "partial_failed"
+            summary = (
+                f"部分失败：成功 {succeeded}/{total_tasks}，失败 {len(failed_items)} 项"
+                f"（最多重试 {max_retries} 次，累计重试 {retries_total} 次）"
+            )
+        else:
+            status = "failed"
+            summary = (
+                f"任务失败：0/{total_tasks} 成功，失败 {len(failed_items)} 项"
+                + (f"（{aborted_reason[:120]}）" if aborted_reason else "")
+            )
+
+        if failed_items and alert_on_failure:
+            outcomes = await self.send_ops_alert(
+                title=f"Cairn 数据同步告警 · {eff_job}",
+                job_name=eff_job,
+                summary=summary,
+                failed_items=failed_items,
+                total_items=total_tasks,
+                failed_count=len(failed_items),
+                max_retries=max_retries,
+                retries_total=retries_total,
+                duration_seconds=duration,
+                trigger_source=trigger_source,
+                severity="error",
+            )
+            alert_sent = any(outcomes.values())
+
+        self.ops_db.finish_job_run(
+            run_id,
+            status=status,
+            total_items=total_tasks,
+            succeeded_items=succeeded,
+            failed_items=len(failed_items),
+            retries_total=retries_total,
+            alert_sent=alert_sent,
+            summary=summary,
+            error_message=aborted_reason or (failed_items[0]["error"] if failed_items else ""),
+            duration_seconds=duration,
+            meta={
+                "markets": mkt_tag,
+                "periods": [p.value for p in periods],
+                "source": source.value,
+                "max_retries": max_retries,
+                "cache_hits": cache_hits,
+                "fetched_bars": fetched_bars_total,
+                "api_calls": api_calls_total,
+            },
+        )
+
+        return {
+            "run_id": run_id,
+            "job_name": eff_job,
+            "status": status,
+            "ok": status == "ok",
+            "total_items": total_tasks,
+            "succeeded_items": succeeded,
+            "failed_items": failed_items,
+            "failed_count": len(failed_items),
+            "cache_hits": cache_hits,
+            "fetched_bars": fetched_bars_total,
+            "api_calls": api_calls_total,
+            "retries_total": retries_total,
+            "alert_sent": alert_sent,
+            "duration_seconds": duration,
+            "summary": summary,
+        }
+
+    async def run_catalog_sync(
+        self,
+        *,
+        markets: tuple[str, ...] = ("CN", "HK", "US"),
+        max_retries: int = 15,
+        base_delay: float = 2.0,
+        max_delay: float = 30.0,
+        trigger_source: str = "cli",
+        alert_on_failure: bool = True,
+    ) -> dict[str, Any]:
+        """Run symbol catalog sync with retries, `cairn_ops.sqlite` logging, and failure alerting."""
+        job_name = "catalog_sync"
+        t0 = time.monotonic()
+        run_id = self.ops_db.start_job_run(
+            job_name=job_name,
+            trigger_source=trigger_source,
+            total_items=len(markets),
+            meta={"markets": list(markets), "max_retries": max_retries},
+        )
+
+        try:
+            async def _do_catalog():
+                return await self.data_sync_service.sync_catalog(
+                    markets=markets,
+                    universe_path=self.settings.universe_file,
+                )
+
+            res, retries_used = await retry_async(
+                _do_catalog,
+                max_retries=max_retries,
+                base_delay=base_delay,
+                max_delay=max_delay,
+                sleep_fn=self._sleep_fn,
+            )
+            duration = round(time.monotonic() - t0, 2)
+            for w in res.warnings:
+                self.ops_db.safe_record_api_error(
+                    source="ops_catalog",
+                    endpoint="catalog:warning",
+                    error_type="CatalogSyncWarning",
+                    message=w,
+                    context={"job_name": job_name, "run_id": run_id},
+                )
+            summary = f"目录同步完成，共 {res.total_catalog_size:,} 条 ({res.by_market})"
+            self.ops_db.finish_job_run(
+                run_id,
+                status="ok",
+                total_items=len(markets),
+                succeeded_items=len(markets),
+                failed_items=0,
+                retries_total=retries_used,
+                alert_sent=False,
+                summary=summary,
+                duration_seconds=duration,
+            )
+            return {
+                "run_id": run_id,
+                "job_name": job_name,
+                "status": "ok",
+                "ok": True,
+                "total_catalog_size": res.total_catalog_size,
+                "by_market": res.by_market,
+                "warnings": res.warnings,
+                "retries_total": retries_used,
+                "duration_seconds": duration,
+                "summary": summary,
+            }
+        except RetryExhaustedError as exc:
+            duration = round(time.monotonic() - t0, 2)
+            err_msg = str(exc.last_error)
+            self.ops_db.safe_record_api_error(
+                source="ops_catalog",
+                endpoint="catalog:sync",
+                error_type=type(exc.last_error).__name__,
+                message=err_msg,
+                duration_ms=duration * 1000.0,
+                context={
+                    "job_name": job_name,
+                    "run_id": run_id,
+                    "attempts": exc.attempts,
+                    "retries_used": exc.retries_used,
+                    "max_retries": max_retries,
+                },
+            )
+            failed_items = [{"target": "symbol_catalog", "attempts": exc.attempts, "error": err_msg}]
+            alert_sent = False
+            if alert_on_failure:
+                outcomes = await self.send_ops_alert(
+                    title="Cairn 证券目录同步告警",
+                    job_name=job_name,
+                    summary=f"证券目录同步重试 {exc.retries_used} 次后仍失败：{err_msg[:140]}",
+                    failed_items=failed_items,
+                    total_items=len(markets),
+                    failed_count=1,
+                    max_retries=max_retries,
+                    retries_total=exc.retries_used,
+                    duration_seconds=duration,
+                    trigger_source=trigger_source,
+                )
+                alert_sent = any(outcomes.values())
+            self.ops_db.finish_job_run(
+                run_id,
+                status="failed",
+                total_items=len(markets),
+                succeeded_items=0,
+                failed_items=1,
+                retries_total=exc.retries_used,
+                alert_sent=alert_sent,
+                summary=f"证券目录同步失败（重试 {exc.retries_used} 次）",
+                error_message=err_msg,
+                duration_seconds=duration,
+            )
+            return {
+                "run_id": run_id,
+                "job_name": job_name,
+                "status": "failed",
+                "ok": False,
+                "error": err_msg,
+                "retries_total": exc.retries_used,
+                "alert_sent": alert_sent,
+                "duration_seconds": duration,
+            }
+
+    async def run_gap_repair(
+        self,
+        *,
+        markets: set[Market] | None = None,
+        symbols: list[str] | None = None,
+        lookback_days: int = 14,
+        max_retries: int = 15,
+        base_delay: float = 2.0,
+        max_delay: float = 30.0,
+        trigger_source: str = "cli",
+        alert_on_failure: bool = True,
+        dry_run: bool = False,
+        universe_path: Path | None = None,
+    ) -> dict[str, Any]:
+        """Audit 1m cache for interior missing bars / power-outage holes and repair via Longbridge."""
+        audit = self.data_sync_service.audit_gaps(
+            markets=markets,
+            symbols=symbols,
+            lookback_days=lookback_days,
+            include_verified=False,
+            universe_path=universe_path,
+        )
+        raw_gaps: list[BarGap] = list(audit["gaps"])
+
+        if dry_run:
+            return {
+                "dry_run": True,
+                "ok": True,
+                "status": "ok",
+                **{k: v for k, v in audit.items() if k != "gaps"},
+                "gaps": [g.to_dict() for g in raw_gaps],
+            }
+
+        # Group gaps by (symbol, trade_date) so multiple missing minutes on one day take 1 API call
+        grouped: dict[tuple[str, str], list[BarGap]] = {}
+        for g in raw_gaps:
+            grouped.setdefault((g.symbol, g.trade_date), []).append(g)
+
+        job_name = "daily_gap_check"
+        total_clusters = len(grouped)
+        t0 = time.monotonic()
+        run_id = self.ops_db.start_job_run(
+            job_name=job_name,
+            trigger_source=trigger_source,
+            total_items=total_clusters,
+            meta={
+                "lookback_days": lookback_days,
+                "scanned_symbols": audit["scanned_symbols"],
+                "cached_symbols": audit["cached_symbols"],
+                "gaps_detected": len(raw_gaps),
+                "missing_minutes": audit["total_missing_minutes"],
+                "max_retries": max_retries,
+            },
+        )
+
+        if total_clusters == 0:
+            duration = round(time.monotonic() - t0, 2)
+            summary = (
+                f"巡检 {audit['cached_symbols']} 只标的（近 {lookback_days} 天），"
+                f"未发现未核实 1m 缺口，无需补拉"
+            )
+            self.ops_db.finish_job_run(
+                run_id,
+                status="ok",
+                total_items=0,
+                succeeded_items=0,
+                failed_items=0,
+                summary=summary,
+                duration_seconds=duration,
+            )
+            return {
+                "run_id": run_id,
+                "job_name": job_name,
+                "status": "ok",
+                "ok": True,
+                "dry_run": False,
+                "scanned_symbols": audit["scanned_symbols"],
+                "cached_symbols": audit["cached_symbols"],
+                "gaps_detected": 0,
+                "clusters_total": 0,
+                "clusters_succeeded": 0,
+                "repaired_gaps": 0,
+                "verified_empty_gaps": 0,
+                "bars_added": 0,
+                "api_calls": 0,
+                "retries_total": 0,
+                "failed_count": 0,
+                "failed_items": [],
+                "alert_sent": False,
+                "duration_seconds": duration,
+                "summary": summary,
+            }
+
+        clusters_ok = 0
+        repaired_gaps = 0
+        verified_empty_gaps = 0
+        bars_added = 0
+        api_calls = 0
+        retries_total = 0
+        failed_items: list[dict[str, Any]] = []
+        aborted_reason = ""
+        alert_sent = False
+
+        for idx, ((sym, trade_date), day_gaps) in enumerate(sorted(grouped.items()), 1):
+            if aborted_reason:
+                break
+
+            async def _do_repair(
+                _sym: str = sym,
+                _gaps: list[BarGap] = day_gaps,
+            ) -> dict[str, Any]:
+                return await self.data_sync_service.repair_symbol_day_gaps(
+                    symbol=_sym,
+                    gaps=_gaps,
+                    allow_interactive_oauth=(trigger_source == "cli"),
+                )
+
+            t_item = time.monotonic()
+            try:
+                rres, r_used = await retry_async(
+                    _do_repair,
+                    max_retries=max_retries,
+                    base_delay=base_delay,
+                    max_delay=max_delay,
+                    sleep_fn=self._sleep_fn,
+                )
+                clusters_ok += 1
+                retries_total += r_used
+                repaired_gaps += int(rres["repaired_gaps"])
+                verified_empty_gaps += int(rres["verified_empty_gaps"])
+                bars_added += int(rres["bars_added"])
+                api_calls += int(rres["api_calls"])
+                self.console.print(
+                    f"[dim][{idx}/{total_clusters}][/dim] [cyan]{sym}[/cyan] {trade_date} "
+                    f"补洞 +{rres['bars_added']} bars · 修复 {rres['repaired_gaps']} 缺口 · "
+                    f"核实无成交 {rres['verified_empty_gaps']} 缺口"
+                )
+            except RetryExhaustedError as exc:
+                item_ms = (time.monotonic() - t_item) * 1000.0
+                retries_total += exc.retries_used
+                err_msg = str(exc.last_error)
+                self.ops_db.safe_record_api_error(
+                    source="ops_gap_repair",
+                    endpoint=f"{sym}:{trade_date}",
+                    error_type=type(exc.last_error).__name__,
+                    message=err_msg,
+                    duration_ms=item_ms,
+                    context={
+                        "job_name": job_name,
+                        "run_id": run_id,
+                        "symbol": sym,
+                        "trade_date": trade_date,
+                        "gap_count": len(day_gaps),
+                        "attempts": exc.attempts,
+                        "retries_used": exc.retries_used,
+                        "max_retries": max_retries,
+                        "non_retryable": exc.non_retryable,
+                        "trigger": trigger_source,
+                    },
+                )
+                failed_items.append(
+                    {
+                        "target": f"{sym} ({trade_date})",
+                        "symbol": sym,
+                        "trade_date": trade_date,
+                        "attempts": exc.attempts,
+                        "retries_used": exc.retries_used,
+                        "error": err_msg,
+                    }
+                )
+                if isinstance(exc.last_error, (QuotaBudgetExceededError, AuthRequiredError)):
+                    aborted_reason = err_msg
+                    break
+
+        duration = round(time.monotonic() - t0, 2)
+        self.ops_db.prune_old_errors()
+
+        if not failed_items:
+            status = "ok"
+            summary = (
+                f"巡检 {audit['cached_symbols']} 只标的，检出 {len(raw_gaps)} 处缺口："
+                f"成功补齐 {repaired_gaps} 处 (+{bars_added} bars)，核实源头无成交 {verified_empty_gaps} 处"
+            )
+        elif clusters_ok > 0:
+            status = "partial_failed"
+            summary = (
+                f"补洞部分失败：{clusters_ok}/{total_clusters} 组完成（+{bars_added} bars），"
+                f"失败 {len(failed_items)} 组"
+            )
+        else:
+            status = "failed"
+            summary = f"补洞失败：0/{total_clusters} 成功，失败 {len(failed_items)} 组"
+
+        if failed_items and alert_on_failure:
+            outcomes = await self.send_ops_alert(
+                title="Cairn 分钟线缺口补全告警",
+                job_name=job_name,
+                summary=summary,
+                failed_items=failed_items,
+                total_items=total_clusters,
+                failed_count=len(failed_items),
+                max_retries=max_retries,
+                retries_total=retries_total,
+                duration_seconds=duration,
+                trigger_source=trigger_source,
+                severity="error",
+            )
+            alert_sent = any(outcomes.values())
+
+        self.ops_db.finish_job_run(
+            run_id,
+            status=status,
+            total_items=total_clusters,
+            succeeded_items=clusters_ok,
+            failed_items=len(failed_items),
+            retries_total=retries_total,
+            alert_sent=alert_sent,
+            summary=summary,
+            error_message=aborted_reason or (failed_items[0]["error"] if failed_items else ""),
+            duration_seconds=duration,
+            meta={
+                "lookback_days": lookback_days,
+                "gaps_detected": len(raw_gaps),
+                "repaired_gaps": repaired_gaps,
+                "verified_empty_gaps": verified_empty_gaps,
+                "bars_added": bars_added,
+                "api_calls": api_calls,
+            },
+        )
+
+        return {
+            "run_id": run_id,
+            "job_name": job_name,
+            "status": status,
+            "ok": status == "ok",
+            "dry_run": False,
+            "scanned_symbols": audit["scanned_symbols"],
+            "cached_symbols": audit["cached_symbols"],
+            "gaps_detected": len(raw_gaps),
+            "clusters_total": total_clusters,
+            "clusters_succeeded": clusters_ok,
+            "repaired_gaps": repaired_gaps,
+            "verified_empty_gaps": verified_empty_gaps,
+            "bars_added": bars_added,
+            "api_calls": api_calls,
+            "retries_total": retries_total,
+            "failed_count": len(failed_items),
+            "failed_items": failed_items,
+            "alert_sent": alert_sent,
+            "duration_seconds": duration,
+            "summary": summary,
+        }
+
+    # --- macOS launchd Recurring Data Sync Schedules ---
+
+    def _schedule_specs(
+        self,
+        *,
+        apac_hm: tuple[int, int] = (16, 45),
+        us_hm: tuple[int, int] = (6, 45),
+        gap_check_hm: tuple[int, int] = (7, 30),
+        catalog_weekday_hm: tuple[int, int, int] = (0, 3, 30),
+        max_retries: int = 15,
+    ) -> list[dict[str, Any]]:
+        cairn_argv = _resolve_cairn_program_args()
+        logs_dir = self.settings.cairn_logs_dir
+        return [
+            {
+                "name": "daily-sync-apac",
+                "label": DAILY_APAC_LABEL,
+                "description": f"每天 {apac_hm[0]:02d}:{apac_hm[1]:02d} Longbridge 增量同步 A股/港股 (1m + 日线 + 除权)",
+                "calendar": {"Hour": int(apac_hm[0]), "Minute": int(apac_hm[1])},
+                "argv": [
+                    "/usr/bin/caffeinate",
+                    "-i",
+                    *cairn_argv,
+                    "ops",
+                    "sync-daily",
+                    "--markets",
+                    "CN,HK",
+                    "--max-retries",
+                    str(max_retries),
+                    "--trigger",
+                    "launchd",
+                ],
+                "log_path": logs_dir / "daily-sync-apac.log",
+            },
+            {
+                "name": "daily-sync-us",
+                "label": DAILY_US_LABEL,
+                "description": f"每天 {us_hm[0]:02d}:{us_hm[1]:02d} Longbridge 增量同步 美股 (1m + 日线 + 除权)",
+                "calendar": {"Hour": int(us_hm[0]), "Minute": int(us_hm[1])},
+                "argv": [
+                    "/usr/bin/caffeinate",
+                    "-i",
+                    *cairn_argv,
+                    "ops",
+                    "sync-daily",
+                    "--markets",
+                    "US",
+                    "--max-retries",
+                    str(max_retries),
+                    "--trigger",
+                    "launchd",
+                ],
+                "log_path": logs_dir / "daily-sync-us.log",
+            },
+            {
+                "name": "daily-gap-check",
+                "label": DAILY_GAP_CHECK_LABEL,
+                "description": f"每天 {gap_check_hm[0]:02d}:{gap_check_hm[1]:02d} 三地 1m 分钟线缺口巡检与精确补洞 (近 14 天)",
+                "calendar": {"Hour": int(gap_check_hm[0]), "Minute": int(gap_check_hm[1])},
+                "argv": [
+                    "/usr/bin/caffeinate",
+                    "-i",
+                    *cairn_argv,
+                    "ops",
+                    "repair-gaps",
+                    "--lookback-days",
+                    "14",
+                    "--max-retries",
+                    str(max_retries),
+                    "--trigger",
+                    "launchd",
+                ],
+                "log_path": logs_dir / "daily-gap-check.log",
+            },
+            {
+                "name": "catalog-sync",
+                "label": CATALOG_SYNC_LABEL,
+                "description": f"每周日 {catalog_weekday_hm[1]:02d}:{catalog_weekday_hm[2]:02d} 全市场证券名称目录同步（零配额）",
+                "calendar": {
+                    "Weekday": int(catalog_weekday_hm[0]),
+                    "Hour": int(catalog_weekday_hm[1]),
+                    "Minute": int(catalog_weekday_hm[2]),
+                },
+                "argv": [
+                    "/usr/bin/caffeinate",
+                    "-i",
+                    *cairn_argv,
+                    "ops",
+                    "sync-catalog",
+                    "--max-retries",
+                    str(max_retries),
+                    "--trigger",
+                    "launchd",
+                ],
+                "log_path": logs_dir / "catalog-sync.log",
+            },
+        ]
+
+    def build_schedule_plist(self, spec: dict[str, Any]) -> dict[str, Any]:
+        home = str(Path.home())
+        return {
+            "Label": spec["label"],
+            "ProgramArguments": spec["argv"],
+            "StartCalendarInterval": spec["calendar"],
+            "RunAtLoad": False,
+            "KeepAlive": False,
+            "WorkingDirectory": str(self.settings.cairn_home),
+            "StandardOutPath": str(spec["log_path"]),
+            "StandardErrorPath": str(spec["log_path"]),
+            "Nice": 10,
+            "ProcessType": "Background",
+            "EnvironmentVariables": {
+                "CAIRN_HOME": str(self.settings.cairn_home),
+                "HOME": home,
+                "PATH": DEFAULT_LAUNCHD_PATH.format(home=home),
+                "PYTHONUNBUFFERED": "1",
+                "COLUMNS": "140",
+            },
+        }
+
+    def install_schedules(
+        self,
+        *,
+        apac_hm: tuple[int, int] = (16, 45),
+        us_hm: tuple[int, int] = (6, 45),
+        gap_check_hm: tuple[int, int] = (7, 30),
+        catalog_weekday_hm: tuple[int, int, int] = (0, 3, 30),
+        max_retries: int = 15,
+    ) -> list[dict[str, Any]]:
+        if self._platform != "darwin":
+            raise RuntimeError("定时同步守护安装仅支持 macOS launchd。")
+
+        uid = os.getuid()
+        domain = f"gui/{uid}"
+        self._launchagents_dir.mkdir(parents=True, exist_ok=True)
+        self.settings.cairn_logs_dir.mkdir(parents=True, exist_ok=True)
+
+        results: list[dict[str, Any]] = []
+        for spec in self._schedule_specs(
+            apac_hm=apac_hm,
+            us_hm=us_hm,
+            gap_check_hm=gap_check_hm,
+            catalog_weekday_hm=catalog_weekday_hm,
+            max_retries=max_retries,
+        ):
+            label = spec["label"]
+            plist_path = self._launchagents_dir / f"{label}.plist"
+            payload = self.build_schedule_plist(spec)
+            tmp = plist_path.with_suffix(".plist.tmp")
+            with open(tmp, "wb") as fp:
+                plistlib.dump(payload, fp, fmt=plistlib.FMT_XML, sort_keys=True)
+            os.replace(tmp, plist_path)
+
+            self._runner(["launchctl", "bootout", f"{domain}/{label}"], 10.0)
+            boot = self._runner(["launchctl", "bootstrap", domain, str(plist_path)], 15.0)
+            if boot.returncode != 0:
+                legacy = self._runner(["launchctl", "load", "-w", str(plist_path)], 15.0)
+                if legacy.returncode != 0:
+                    err = (boot.stderr or legacy.stderr or "launchctl bootstrap failed").strip()
+                    raise RuntimeError(f"启用 {label} 失败: {err}")
+
+            results.append(
+                {
+                    "name": spec["name"],
+                    "label": label,
+                    "description": spec["description"],
+                    "plist_path": str(plist_path),
+                    "log_path": str(spec["log_path"]),
+                    "loaded": True,
+                }
+            )
+        return results
+
+    def uninstall_schedules(self) -> list[str]:
+        if self._platform != "darwin":
+            return []
+        uid = os.getuid()
+        domain = f"gui/{uid}"
+        removed: list[str] = []
+        for label in (DAILY_APAC_LABEL, DAILY_US_LABEL, DAILY_GAP_CHECK_LABEL, CATALOG_SYNC_LABEL):
+            self._runner(["launchctl", "bootout", f"{domain}/{label}"], 10.0)
+            plist_path = self._launchagents_dir / f"{label}.plist"
+            if plist_path.exists():
+                try:
+                    plist_path.unlink()
+                except OSError:
+                    pass
+                removed.append(label)
+        return removed
+
+    def get_schedules_status(self) -> list[dict[str, Any]]:
+        supported = self._platform == "darwin"
+        uid = os.getuid() if supported else 0
+        out: list[dict[str, Any]] = []
+        for spec in self._schedule_specs():
+            label = spec["label"]
+            plist_path = self._launchagents_dir / f"{label}.plist"
+            exists = plist_path.is_file()
+            loaded = False
+            schedule_desc = spec["description"]
+            if exists:
+                try:
+                    with open(plist_path, "rb") as fp:
+                        pdata = plistlib.load(fp)
+                    cal = pdata.get("StartCalendarInterval")
+                    if isinstance(cal, dict) and "Hour" in cal and "Minute" in cal:
+                        if "Weekday" in cal:
+                            schedule_desc = f"每周 Weekday={cal['Weekday']} {int(cal['Hour']):02d}:{int(cal['Minute']):02d}"
+                        else:
+                            schedule_desc = f"每天 {int(cal['Hour']):02d}:{int(cal['Minute']):02d}"
+                except Exception:
+                    pass
+            if supported and exists:
+                chk = self._runner(["launchctl", "print", f"gui/{uid}/{label}"], 10.0)
+                loaded = chk.returncode == 0
+            out.append(
+                {
+                    "name": spec["name"],
+                    "label": label,
+                    "installed": exists,
+                    "loaded": loaded,
+                    "schedule": schedule_desc,
+                    "plist_path": str(plist_path),
+                    "log_path": str(spec["log_path"]),
+                }
+            )
+        return out

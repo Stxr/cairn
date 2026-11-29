@@ -155,6 +155,13 @@ CAIRN_SLASH_COMMANDS: tuple[SlashCommandSpec, ...] = (
         cli_equivalent="cairn ai",
     ),
     SlashCommandSpec(
+        command="backup",
+        description_zh="Google Drive 云端增量备份与定时同步控制",
+        description_en="Control Google Drive incremental backup and schedule",
+        example="`/backup` / `/backup run` / `/backup schedule on 6`",
+        cli_equivalent="cairn backup",
+    ),
+    SlashCommandSpec(
         command="notify-test",
         description_zh="发送测试信号卡片，联调终端/macOS/飞书通道",
         description_en="Send a test signal across console, macOS and Feishu",

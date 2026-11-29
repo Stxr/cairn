@@ -642,3 +642,618 @@ async def test_three_adapter_watchlist_web_cli_feishu(tmp_path: Path, monkeypatc
     assert "AMD.US" in final_syms
     assert "NVDA.US" not in final_syms
     assert "601138.SH" not in final_syms
+
+    # 4. Batch add / batch remove via shared WatchlistService -> Web API & CLI
+    r_badd = client.post(
+        "/api/watchlist/batch",
+        json={
+            "items": [
+                {"symbol": "nvda.us"},
+                {"symbol": "601138.sh"},
+                {"symbol": "9988.HK"},  # already exists
+                {"symbol": "INVALID_CODE"},  # invalid
+            ]
+        },
+    )
+    assert r_badd.status_code == 200, r_badd.text
+    d_badd = r_badd.json()
+    assert d_badd["added_count"] == 2
+    assert d_badd["already_exists_count"] == 1
+    assert d_badd["invalid_count"] == 1
+    cn_after_batch = next(x for x in d_badd["items"] if x["symbol"] == "601138.SH")
+    assert cn_after_batch["tradeable"] is False and cn_after_batch["cn_hard_locked"] is True
+
+    r_brm = client.post(
+        "/api/watchlist/batch-remove",
+        json={"symbols": ["NVDA.US", "601138.SH", "NO_SUCH.US"]},
+    )
+    assert r_brm.status_code == 200, r_brm.text
+    d_brm = r_brm.json()
+    assert d_brm["removed_count"] == 2
+    assert d_brm["not_found_count"] == 1
+    assert d_brm["not_found"] == ["NO_SUCH.US"]
+
+    # CLI batch add, batch remove, and market clear
+    res_cli_badd = runner.invoke(cli_app, ["watchlist", "add", "700.HK", "3690.HK", "AAPL.US"])
+    assert res_cli_badd.exit_code == 0, res_cli_badd.output
+    assert "批量添加" in res_cli_badd.output
+
+    res_cli_brm = runner.invoke(cli_app, ["watchlist", "rm", "700.HK", "AAPL.US"])
+    assert res_cli_brm.exit_code == 0, res_cli_brm.output
+    assert "批量移除 2 只" in res_cli_brm.output
+
+    res_cli_clear = runner.invoke(cli_app, ["watchlist", "rm", "--market", "HK", "--all", "--yes"])
+    assert res_cli_clear.exit_code == 0, res_cli_clear.output
+    assert "已清空 HK 观察池" in res_cli_clear.output
+    hk_after_clear = client.get("/api/watchlist", params={"market": "HK"}).json()["items"]
+    assert hk_after_clear == []
+
+
+def test_common_technical_indicators_and_bars_api(tmp_path: Path) -> None:
+    from cairn.strategy.indicators import SUPPORTED_COMMON_INDICATORS, compute_common_indicators
+
+    bars = _make_oscillating_bars("700.HK", count=140)
+    computed = compute_common_indicators(bars, SUPPORTED_COMMON_INDICATORS)
+
+    # Main overlays
+    assert "ma_5" in computed and computed["ma_5"]["pane"] == "main"
+    assert "ma_60" in computed and len(computed["ma_60"]["points"]) == 140 - 60 + 1
+    assert "ema_12" in computed and computed["ema_12"]["pane"] == "main"
+    assert "boll_upper" in computed and "boll_mid" in computed and "boll_lower" in computed
+    assert "vwap" in computed and len(computed["vwap"]["points"]) == 140
+
+    # Volume MA overlays
+    assert "vol_ma5" in computed and computed["vol_ma5"]["pane"] == "volume"
+    assert "vol_ma20" in computed and computed["vol_ma20"]["pane"] == "volume"
+
+    # Independent sub-pane oscillators (including MACD histogram)
+    assert computed["macd_hist"]["series_type"] == "histogram"
+    assert computed["macd_dif"]["group"] == "macd"
+    assert computed["macd_dea"]["group"] == "macd"
+    assert computed["rsi_14"]["group"] == "rsi"
+    assert all(0.0 <= p["value"] <= 100.0 for p in computed["rsi_14"]["points"])
+    assert computed["kdj_k"]["group"] == "kdj" and computed["kdj_d"]["group"] == "kdj" and computed["kdj_j"]["group"] == "kdj"
+    assert computed["mfi_14"]["group"] == "mfi"
+    assert computed["rvol"]["group"] == "rvol"
+
+    # End-to-end GET /api/bars?indicators=ma,macd,vol,rsi
+    settings = CairnSettings(
+        CAIRN_HOME=tmp_path,
+        CAIRN_DATA_DIR=tmp_path / "data",
+        CAIRN_REPORTS_DIR=tmp_path / "reports",
+    )
+    settings.ensure_dirs()
+    state_db = StateDatabase(settings.cairn_data_dir / "cairn_state.sqlite")
+    store = MarketDataStore(settings.cairn_data_dir, state_db)
+    store.save_bars(bars)
+
+    empty_uni = tmp_path / "empty_universe.yaml"
+    empty_uni.write_text("markets: {}\n", encoding="utf-8")
+
+    app = create_app(
+        settings=settings,
+        state_db=state_db,
+        store=store,
+        universe_path=empty_uni,
+        strategies_path=settings.strategies_file,
+        dist_dir=tmp_path / "nonexistent_dist",
+    )
+    client = TestClient(app)
+    resp = client.get(
+        "/api/bars",
+        params={"symbol": "700.HK", "period": "1m", "indicators": "ma,macd,vol,rsi"},
+    )
+    assert resp.status_code == 200, resp.text
+    data = resp.json()
+    assert data["count"] == 140
+    inds = data["indicators"]
+    assert "ma_20" in inds
+    assert "macd_hist" in inds and inds["macd_hist"]["series_type"] == "histogram"
+    assert "vol_ma5" in inds and inds["vol_ma5"]["pane"] == "volume"
+    assert "rsi_14" in inds and inds["rsi_14"]["group"] == "rsi"
+
+
+def test_symbol_search_segmented_pagination_and_browse(tmp_path: Path) -> None:
+    settings = CairnSettings(
+        CAIRN_HOME=tmp_path,
+        CAIRN_DATA_DIR=tmp_path / "data",
+        CAIRN_REPORTS_DIR=tmp_path / "reports",
+    )
+    settings.ensure_dirs()
+    state_db = StateDatabase(settings.cairn_data_dir / "cairn_state.sqlite")
+    store = MarketDataStore(settings.cairn_data_dir, state_db)
+
+    # 2 cached symbols + 25 catalog symbols (including overlap on 700.HK)
+    store.save_bars(_make_oscillating_bars("700.HK", count=20))
+    store.save_bars(_make_oscillating_bars("AAPL.US", count=20))
+    catalog_rows = [
+        {"symbol": "700.HK", "code": "700", "market": "HK", "name_zh": "腾讯控股", "name_en": "Tencent", "pinyin": "TXKG", "asset_type": "STOCK", "source": "test"},
+    ]
+    for i in range(1, 26):
+        code = f"{600000 + i}"
+        catalog_rows.append(
+            {
+                "symbol": f"{code}.SH",
+                "code": code,
+                "market": "CN",
+                "name_zh": f"测试股份{i:02d}",
+                "name_en": f"TestCorp{i:02d}",
+                "pinyin": f"CSGF{i:02d}",
+                "asset_type": "STOCK",
+                "source": "test",
+            }
+        )
+    state_db.upsert_catalog_entries(catalog_rows)
+
+    empty_uni = tmp_path / "empty_universe.yaml"
+    empty_uni.write_text("markets: {}\n", encoding="utf-8")
+
+    app = create_app(
+        settings=settings,
+        state_db=state_db,
+        store=store,
+        universe_path=empty_uni,
+        strategies_path=settings.strategies_file,
+        dist_dir=tmp_path / "nonexistent_dist",
+    )
+    client = TestClient(app)
+
+    # Empty query should paginate smoothly from cached symbols -> full local catalog without duplicates
+    collected: list[str] = []
+    offset = 0
+    pages = 0
+    while True:
+        resp = client.get(
+            "/api/symbols/search",
+            params={"q": "", "limit": 8, "offset": offset, "allow_online": "false"},
+        )
+        assert resp.status_code == 200, resp.text
+        data = resp.json()
+        batch = [item["symbol"] for item in data["items"]]
+        collected.extend(batch)
+        pages += 1
+        if not data["has_more"]:
+            break
+        offset = data["next_offset"]
+        assert pages <= 10
+
+    assert pages == 4  # 27 unique symbols (2 cached + 25 non-overlapping catalog) / 8 per page
+    assert len(collected) == 27
+    assert len(set(collected)) == 27  # zero duplicates across page boundaries
+    assert set(collected[:2]) == {"700.HK", "AAPL.US"}  # cached symbols always prioritized first
+
+    # Filtered search pagination (query="测试股份")
+    r_p1 = client.get("/api/symbols/search", params={"q": "测试股份", "limit": 10, "offset": 0, "allow_online": "false"})
+    r_p2 = client.get("/api/symbols/search", params={"q": "测试股份", "limit": 10, "offset": 10, "allow_online": "false"})
+    r_p3 = client.get("/api/symbols/search", params={"q": "测试股份", "limit": 10, "offset": 20, "allow_online": "false"})
+    assert r_p1.json()["has_more"] is True and len(r_p1.json()["items"]) == 10
+    assert r_p2.json()["has_more"] is True and len(r_p2.json()["items"]) == 10
+    assert r_p3.json()["has_more"] is False and len(r_p3.json()["items"]) == 5
+    all_filtered = [x["symbol"] for r in (r_p1, r_p2, r_p3) for x in r.json()["items"]]
+    assert len(set(all_filtered)) == 25
+
+
+def test_global_markets_snapshot_timeline_and_kline_api(tmp_path: Path) -> None:
+    import httpx
+    from cairn.service.global_market_service import GlobalMarketService
+
+    def _mock_handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "fearandgreed/graphdata" in url:
+            return httpx.Response(
+                200,
+                json={
+                    "fear_and_greed": {
+                        "score": 56.4,
+                        "rating": "greed",
+                        "previous_close": 52.0,
+                        "previous_1_week": 48.0,
+                    },
+                    "fear_and_greed_historical": {
+                        "data": [
+                            {"x": 1794614400000.0, "y": 44.2, "rating": "fear"},       # 2026-11-14
+                            {"x": 1794700800000.0, "y": 48.5, "rating": "neutral"},    # 2026-11-15
+                            {"x": 1795737600000.0, "y": 56.4, "rating": "greed"},      # 2026-11-27
+                        ]
+                    },
+                },
+            )
+        if "api.alternative.me/fng" in url:
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {"value": "34", "value_classification": "Fear", "timestamp": "1795737600"},
+                        {"value": "30", "value_classification": "Fear", "timestamp": "1794700800"},
+                    ]
+                },
+            )
+        if "datacenter-web.eastmoney.com" in url:
+            rpt = request.url.params.get("reportName", "")
+            flt = request.url.params.get("filter", "")
+            if rpt == "RPT_ECONOMY_CPI":
+                return httpx.Response(200, json={"result": {"data": [{"REPORT_DATE": "2026-10-01 00:00:00", "NATIONAL_SAME": 0.7, "NATIONAL_SEQUENTIAL": 0.0}]}})
+            if rpt == "RPT_ECONOMY_PPI":
+                return httpx.Response(200, json={"result": {"data": [{"REPORT_DATE": "2026-10-01 00:00:00", "BASE_SAME": 5.7}]}})
+            if rpt == "RPT_ECONOMY_CURRENCY_SUPPLY":
+                return httpx.Response(200, json={"result": {"data": [{"REPORT_DATE": "2026-10-01 00:00:00", "BASIC_CURRENCY_SAME": 7.1, "CURRENCY_SAME": 4.4}]}})
+            if rpt == "RPT_ECONOMY_PMI":
+                return httpx.Response(200, json={"result": {"data": [{"REPORT_DATE": "2026-10-01 00:00:00", "MAKE_INDEX": 49.3, "NMAKE_INDEX": 49.7}]}})
+            if "EMG00000746" in flt:
+                return httpx.Response(200, json={"result": {"data": [{"REPORT_DATE": "2026-10-01 00:00:00", "VALUE": None}, {"REPORT_DATE": "2026-09-01 00:00:00", "VALUE": 2.6}, {"REPORT_DATE": "2026-08-01 00:00:00", "VALUE": 2.4}]}})
+            if "EMG00177799" in flt:
+                return httpx.Response(200, json={"result": {"data": [{"REPORT_DATE": "2026-10-01 00:00:00", "VALUE": 5.0}, {"REPORT_DATE": "2026-09-01 00:00:00", "VALUE": 4.8}]}})
+            if "EMG00177897" in flt:
+                return httpx.Response(200, json={"result": {"data": [{"REPORT_DATE": "2026-10-01 00:00:00", "VALUE": 0.3}]}})
+            if "EMG00342250" in flt:
+                return httpx.Response(200, json={"result": {"data": [{"REPORT_DATE": "2026-10-01 00:00:00", "VALUE": 4.0}]}})
+            if "EMG00358536" in flt:
+                return httpx.Response(200, json={"result": {"data": [{"REPORT_DATE": "2026-10-01 00:00:00", "VALUE": 3.75}]}})
+            if "EMG00002790" in flt:
+                return httpx.Response(200, json={"result": {"data": [{"REPORT_DATE": "2026-10-01 00:00:00", "VALUE": 55.5}]}})
+            if "EMG00002791" in flt:
+                return httpx.Response(200, json={"result": {"data": [{"REPORT_DATE": "2026-10-01 00:00:00", "VALUE": 54.5}]}})
+            return httpx.Response(
+                200,
+                json={
+                    "result": {
+                        "data": [
+                            {"REPORT_DATE": "2026-10-01 00:00:00", "VALUE": None},
+                            {"REPORT_DATE": "2026-09-01 00:00:00", "VALUE": 3.7},
+                            {"REPORT_DATE": "2026-08-01 00:00:00", "VALUE": 3.4},
+                        ]
+                    }
+                },
+            )
+        if "ulist.np/get" in url:
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "diff": [
+                            {"f13": 1, "f12": "000001", "f14": "上证指数", "f2": 3606.49, "f3": 3.73, "f4": 129.7, "f15": 3610.72, "f16": 3467.41, "f17": 3482.38, "f18": 3476.79},
+                            {"f13": 122, "f12": "XAU", "f14": "黄金/美元", "f2": 3665.02, "f3": 2.75, "f4": 98.1, "f15": 3670.0, "f16": 3560.0, "f17": 3566.92, "f18": 3566.92},
+                            {"f13": 122, "f12": "XAG", "f14": "白银/美元", "f2": 43.9, "f3": 5.68, "f4": 2.36, "f15": 44.1, "f16": 41.5, "f17": 41.54, "f18": 41.54},
+                            {"f13": 133, "f12": "USDCNH", "f14": "离岸人民币", "f2": 6.6551, "f3": -0.09, "f4": -0.006, "f15": 6.67, "f16": 6.65, "f17": 6.661, "f18": 6.6611},
+                            {"f13": 171, "f12": "US10Y", "f14": "美国10年期国债收益率", "f2": 4.25, "f3": 0.5, "f4": 0.02, "f15": 4.28, "f16": 4.22, "f17": 4.23, "f18": 4.23},
+                            {"f13": 171, "f12": "CN10Y", "f14": "中国10年期国债收益率", "f2": 1.85, "f3": -0.2, "f4": -0.01, "f15": 1.86, "f16": 1.84, "f17": 1.86, "f18": 1.86},
+                        ]
+                    }
+                },
+            )
+        if "kline/get" in url:
+            secid = request.url.params.get("secid", "")
+            klt = request.url.params.get("klt", "101")
+            if klt == "101":
+                if secid == "122.XAG":
+                    klines = [
+                        f"2026-11-{day:02d},40.0,42.0,43.0,39.5,1000,42000"
+                        for day in range(1, 28)
+                    ]
+                elif secid == "171.US10Y":
+                    klines = [
+                        f"2026-11-{day:02d},4.2,4.3,4.35,4.15,100,430"
+                        for day in range(1, 28)
+                    ]
+                elif secid == "171.CN10Y":
+                    klines = [
+                        f"2026-11-{day:02d},1.8,1.9,1.92,1.78,100,190"
+                        for day in range(1, 28)
+                    ]
+                else:
+                    klines = [
+                        f"2026-11-{day:02d},{3500 + day},{3510 + day},{3520 + day},{3495 + day},10000,35000000"
+                        for day in range(1, 28)
+                    ]
+            elif klt == "60":
+                klines = [
+                    f"2026-11-27 {9 + i:02d}:30,{3580 + i},{3585 + i},{3590 + i},{3578 + i},2000,7000000"
+                    for i in range(6)
+                ]
+            else:
+                klines = [
+                    f"2026-11-26 14:{i:02d},3500,3501,3502,3499,500,1750000"
+                    for i in range(10)
+                ] + [
+                    f"2026-11-27 09:{30 + i:02d},{3590 + i * 0.5},{3591 + i * 0.5},{3592 + i * 0.5},{3589 + i * 0.5},800,2800000"
+                    for i in range(10)
+                ]
+            return httpx.Response(200, json={"data": {"klines": klines}})
+        return httpx.Response(404)
+
+    mock_client = httpx.AsyncClient(transport=httpx.MockTransport(_mock_handler))
+    global_svc = GlobalMarketService(http_client=mock_client)
+
+    settings = CairnSettings(
+        CAIRN_HOME=tmp_path,
+        CAIRN_DATA_DIR=tmp_path / "data",
+        CAIRN_REPORTS_DIR=tmp_path / "reports",
+    )
+    settings.ensure_dirs()
+    state_db = StateDatabase(settings.cairn_data_dir / "cairn_state.sqlite")
+    store = MarketDataStore(settings.cairn_data_dir, state_db)
+    app = create_app(
+        settings=settings,
+        state_db=state_db,
+        store=store,
+        universe_path=tmp_path / "empty_uni.yaml",
+        strategies_path=settings.strategies_file,
+        global_market_service=global_svc,
+        dist_dir=tmp_path / "nonexistent_dist",
+    )
+    client = TestClient(app)
+
+    # 1) Latest global snapshot
+    r_live = client.get("/api/markets/global")
+    assert r_live.status_code == 200, r_live.text
+    live = r_live.json()
+    assert live["is_historical"] is False
+    assert len(live["groups"]) == 6
+    assert len(live["available_dates"]) == 27
+    szzs = next(x for x in live["items"] if x["id"] == "SZZS")
+    assert szzs["price"] == 3606.49
+    assert len(szzs["sparkline"]) >= 10
+    xau = next(x for x in live["items"] if x["id"] == "XAU")
+    assert xau["price"] == 3665.02 and xau["research_symbol"] == "GLD.US"
+    # Verify sentiment gauges (CNN + Crypto Fear & Greed) & derived macro ratios
+    gauge_ids = {g["id"] for g in live["sentiment_gauges"]}
+    assert gauge_ids == {"CNN_FNG", "CRYPTO_FNG"}
+    ratio_ids = {r["id"] for r in live["macro_ratios"]}
+    assert ratio_ids == {"GOLD_SILVER_RATIO", "US_CN_SPREAD"}
+    econ_map = {r["id"]: r for r in live["macro_economy"]}
+    assert set(econ_map.keys()) == {
+        "US_CPI", "US_PPI", "CN_CPI", "CN_PPI",
+        "US_FED_RATE", "CN_M2", "CN_PMI", "US_PMI",
+    }
+    assert econ_map["US_CPI"]["value"] == "3.7%"
+    assert econ_map["CN_CPI"]["value"] == "0.7%"
+    assert econ_map["CN_PPI"]["value"] == "5.7%"
+    assert econ_map["US_FED_RATE"]["value"] == "3.75~4.00%"
+    assert econ_map["CN_PMI"]["value"] == "49.3"
+    assert econ_map["US_PMI"]["value"] == "55.5"
+    gs_ratio = next(r for r in live["macro_ratios"] if r["id"] == "GOLD_SILVER_RATIO")
+    assert gs_ratio["value"] == "83.5"  # 3665.02 / 43.9
+
+    # 2) Historical timeline replay
+    r_hist = client.get("/api/markets/global", params={"as_of": "2026-11-15"})
+    assert r_hist.status_code == 200, r_hist.text
+    hist = r_hist.json()
+    assert hist["is_historical"] is True
+    assert hist["as_of"] == "2026-11-15"
+    szzs_hist = next(x for x in hist["items"] if x["id"] == "SZZS")
+    assert szzs_hist["actual_date"] == "2026-11-15"
+    assert szzs_hist["price"] == 3525.0
+    # Derived macro ratios also replay historically from as_of close prices
+    hist_ratios = {r["id"]: r for r in hist["macro_ratios"]}
+    assert "GOLD_SILVER_RATIO" in hist_ratios
+    assert hist_ratios["US_CN_SPREAD"]["value"] == "+2.40%"  # 4.3 - 1.9
+
+    # 3) Multi-period K-line (day, 1h, and intraday_only 5m) + Python common indicators
+    r_day = client.get("/api/markets/global/kline", params={"asset_id": "XAU", "period": "day", "indicators": "ma,macd"})
+    assert r_day.status_code == 200, r_day.text
+    assert r_day.json()["count"] == 27
+    assert "ma_5" in r_day.json()["indicators"]
+    assert "macd_hist" in r_day.json()["indicators"]
+
+    r_1h = client.get("/api/markets/global/kline", params={"asset_id": "SZZS", "period": "1h"})
+    assert r_1h.status_code == 200
+    assert r_1h.json()["count"] == 6
+
+    r_5m = client.get("/api/markets/global/kline", params={"asset_id": "SZZS", "period": "5m", "intraday_only": "true"})
+    assert r_5m.status_code == 200
+    # Filtered cleanly to latest trading day (2026-11-27 = 10 bars, excluding 2026-11-26)
+    assert r_5m.json()["count"] == 10
+
+    # 4) Global market favorites persisted in cairn_state.sqlite (deduped & ordered)
+    r_fav0 = client.get("/api/markets/global/favorites")
+    assert r_fav0.status_code == 200 and r_fav0.json()["items"] == []
+
+    r_fav_put = client.put(
+        "/api/markets/global/favorites",
+        json={"items": ["XAU", "SPX", "XAU", "SZZS"]},
+    )
+    assert r_fav_put.status_code == 200, r_fav_put.text
+    assert r_fav_put.json()["items"] == ["XAU", "SPX", "SZZS"]
+    assert state_db.list_favorites("global_markets") == ["XAU", "SPX", "SZZS"]
+
+    r_fav_get = client.get("/api/markets/global/favorites")
+    assert r_fav_get.status_code == 200
+    assert r_fav_get.json()["items"] == ["XAU", "SPX", "SZZS"]
+
+    # 5) Macro/Sentiment historical trend series API (CNN, Crypto, Gold/Silver ratio, US-CN 10Y spread)
+    r_cnn = client.get("/api/markets/global/macro-history", params={"indicator_id": "CNN_FNG"})
+    assert r_cnn.status_code == 200, r_cnn.text
+    d_cnn = r_cnn.json()
+    assert len(d_cnn["points"]) == 3 and d_cnn["summary"]["latest"] == 56.4
+
+    r_cnn_hist = client.get(
+        "/api/markets/global/macro-history",
+        params={"indicator_id": "CNN_FNG", "as_of": "2026-11-15"},
+    )
+    assert r_cnn_hist.status_code == 200
+    assert len(r_cnn_hist.json()["points"]) == 2
+
+    r_gsr = client.get("/api/markets/global/macro-history", params={"indicator_id": "GOLD_SILVER_RATIO"})
+    assert r_gsr.status_code == 200 and len(r_gsr.json()["points"]) == 27
+
+    r_spread = client.get("/api/markets/global/macro-history", params={"indicator_id": "US_CN_SPREAD"})
+    assert r_spread.status_code == 200 and len(r_spread.json()["points"]) == 27
+    assert r_spread.json()["summary"]["latest"] == 2.4
+
+    r_cpi = client.get("/api/markets/global/macro-history", params={"indicator_id": "US_CPI"})
+    assert r_cpi.status_code == 200, r_cpi.text
+    d_cpi = r_cpi.json()
+    assert len(d_cpi["points"]) == 2
+    assert d_cpi["points"][-1]["cpi"] == 3.7 and d_cpi["points"][-1]["core_cpi"] == 2.6
+
+    r_usppi = client.get("/api/markets/global/macro-history", params={"indicator_id": "US_PPI"})
+    assert r_usppi.status_code == 200, r_usppi.text
+    usppi_sep = next(p for p in r_usppi.json()["points"] if p["date"] == "2026-09-01")
+    assert usppi_sep["scissors"] == 2.2  # 4.8 - 2.6
+
+    for mid in ("CN_CPI", "CN_PPI", "US_FED_RATE", "CN_M2", "CN_PMI", "US_PMI"):
+        r_m = client.get("/api/markets/global/macro-history", params={"indicator_id": mid})
+        assert r_m.status_code == 200, f"{mid}: {r_m.text}"
+        assert len(r_m.json()["points"]) >= 1
+
+
+def test_ops_error_log_db_isolation_pruning_and_api(tmp_path: Path) -> None:
+    from datetime import datetime, timedelta, timezone
+    import httpx
+    from cairn.data.ops_log import OpsLogDatabase
+    from cairn.service.global_market_service import GlobalMarketService
+
+    ops_db = OpsLogDatabase(tmp_path / "data" / "cairn_ops.sqlite", default_retention_days=30)
+    old_ts = (datetime.now(timezone.utc) - timedelta(days=45)).isoformat()
+    ops_db.record_api_error(
+        source="eastmoney",
+        endpoint="/old",
+        method="GET",
+        status_code=503,
+        error_type="HTTPStatusError",
+        message="expired error",
+        created_at=old_ts,
+    )
+    ops_db.record_api_error(
+        source="eastmoney",
+        endpoint="/recent",
+        method="GET",
+        status_code=504,
+        error_type="TimeoutException",
+        message="recent upstream timeout",
+    )
+    pruned = ops_db.prune_old_errors(retention_days=30)
+    assert pruned == 1
+    assert len(ops_db.list_api_errors()) == 1
+
+    # Verify failing CNN/Crypto upstream + 5xx API route record to isolated cairn_ops.sqlite
+    def _failing_handler(request: httpx.Request) -> httpx.Response:
+        if "fearandgreed/graphdata" in str(request.url):
+            return httpx.Response(503, text="cnn down")
+        return httpx.Response(502, text="bad gateway")
+
+    mock_client = httpx.AsyncClient(transport=httpx.MockTransport(_failing_handler))
+    global_svc = GlobalMarketService(http_client=mock_client, ops_log=ops_db)
+
+    settings = CairnSettings(
+        CAIRN_HOME=tmp_path,
+        CAIRN_DATA_DIR=tmp_path / "data",
+        CAIRN_REPORTS_DIR=tmp_path / "reports",
+    )
+    settings.ensure_dirs()
+    state_db = StateDatabase(settings.cairn_data_dir / "cairn_state.sqlite")
+    store = MarketDataStore(settings.cairn_data_dir, state_db)
+    app = create_app(
+        settings=settings,
+        state_db=state_db,
+        store=store,
+        ops_log_db=ops_db,
+        universe_path=tmp_path / "empty_uni.yaml",
+        strategies_path=settings.strategies_file,
+        global_market_service=global_svc,
+        dist_dir=tmp_path / "nonexistent_dist",
+    )
+    client = TestClient(app)
+
+    r_fail = client.get("/api/markets/global")
+    assert r_fail.status_code == 503
+
+    r_ops = client.get("/api/ops/errors")
+    assert r_ops.status_code == 200, r_ops.text
+    ops_payload = r_ops.json()
+    sources = {item["source"] for item in ops_payload["items"]}
+    assert "web_api" in sources
+    assert "eastmoney" in sources
+    assert (tmp_path / "data" / "cairn_ops.sqlite").is_file()
+
+
+async def test_monitor_sse_stream_exits_immediately_on_shutdown(tmp_path: Path) -> None:
+    import asyncio
+    import time
+    import httpx
+
+    cfg = CairnSettings(cairn_data_dir=tmp_path / "data")
+    state_db = StateDatabase(tmp_path / "state.sqlite")
+    store = MarketDataStore(tmp_path / "data", state_db)
+    uni_path = tmp_path / "universe.yaml"
+    strat_path = tmp_path / "strategies.yaml"
+    uni_path.write_text("markets: {}\n", encoding="utf-8")
+    strat_path.write_text("strategies: []\n", encoding="utf-8")
+
+    web_app = create_app(
+        settings=cfg,
+        state_db=state_db,
+        store=store,
+        universe_path=uni_path,
+        strategies_path=strat_path,
+        dist_dir=tmp_path / "no_dist",
+    )
+
+    t0 = time.monotonic()
+
+    async def _trigger_shutdown_soon() -> None:
+        await asyncio.sleep(0.25)
+        web_app.state.signal_shutdown()
+
+    trigger_task = asyncio.create_task(_trigger_shutdown_soon())
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=web_app), base_url="http://test") as ac:
+            resp = await ac.get("/api/monitor/stream", params={"interval": 30.0})
+    finally:
+        await trigger_task
+
+    elapsed = time.monotonic() - t0
+    assert resp.status_code == 200
+    assert "event: snapshot" in resp.text
+    assert elapsed < 3.0, f"SSE stream hung on shutdown ({elapsed:.2f}s)"
+
+
+def test_spa_deep_routes_fallback_and_api_404(tmp_path: Path) -> None:
+    """All workspace client routes return index.html while unknown /api paths still 404."""
+    dist = tmp_path / "dist"
+    assets = dist / "assets"
+    assets.mkdir(parents=True)
+    (dist / "index.html").write_text("<!doctype html><div id='root'>cairn-spa</div>", encoding="utf-8")
+    (assets / "app.js").write_text("console.log('ok');", encoding="utf-8")
+
+    cfg = CairnSettings(data_dir=tmp_path / "data")
+    state_db = StateDatabase(tmp_path / "state.sqlite")
+    store = MarketDataStore(tmp_path / "data", state_db)
+    uni_path = tmp_path / "universe.yaml"
+    strat_path = tmp_path / "strategies.yaml"
+    uni_path.write_text("markets: {}\n", encoding="utf-8")
+    strat_path.write_text("strategies: []\n", encoding="utf-8")
+
+    web_app = create_app(
+        settings=cfg,
+        state_db=state_db,
+        store=store,
+        universe_path=uni_path,
+        strategies_path=strat_path,
+        dist_dir=dist,
+    )
+    client = TestClient(web_app)
+
+    for route_path in [
+        "/",
+        "/markets",
+        "/markets?group=us&asset=SPX",
+        "/research?symbol=700.HK&period=day",
+        "/intel?view=macro_csi300",
+        "/backtest?symbol=NVDA.US&strategy=ema_cross&p.fast_period=7",
+        "/portfolio?strategy=macro_all_weather&allocs=510300.SH:50,159915.SZ:50",
+        "/compare?mode=symbols&strategy=vwap_reversion",
+        "/grid?symbol=700.HK&metric=sharpe_ratio",
+        "/monitor?tab=events&market=HK",
+        "/cache?symbol=700.HK&period=1h",
+        "/ops?hours=72&market=CN",
+        "/system",
+    ]:
+        r = client.get(route_path)
+        assert r.status_code == 200, f"expected 200 for {route_path}"
+        assert "cairn-spa" in r.text
+
+    assert client.get("/assets/app.js").status_code == 200
+    assert client.get("/api").status_code == 404
+    assert client.get("/api/does-not-exist").status_code == 404
+

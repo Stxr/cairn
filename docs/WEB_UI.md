@@ -2,6 +2,8 @@
 
 `Cairn Web` 是与 `cairn` CLI、飞书 WebSocket 机器人并列的第三套交互表现层，采用 **FastAPI + React (Vite/TypeScript) + Tailwind CSS + TradingView Lightweight Charts v5 + Apache ECharts**，面向港股（HK）、美股（US）、A 股（CN）提供专业暗色金融终端体验。
 
+> 前端分层架构图、自研路由器与 Keep-Alive 协调机制、状态分层及扩展开发规范详见 [`docs/FRONTEND_ARCHITECTURE.md`](FRONTEND_ARCHITECTURE.md)。
+
 ---
 
 ## 1. 技术选型与架构定位（ADR 摘要）
@@ -36,10 +38,10 @@
 pnpm --dir web install
 pnpm --dir web build
 
-# 2. 前台启动 Cairn Web 工作台（默认监听 127.0.0.1:8787 并自动打开浏览器）
+# 2. 前台启动 Cairn Web 工作台（默认监听 0.0.0.0:8787，同时支持本机 127.0.0.1 与局域网访问并自动打开浏览器）
 cairn web
 
-# 或作为后台守护进程常驻（Web 工作台 + 实时监控 + 飞书 WS 三合一，并在 status 中展示本地链接）
+# 或作为后台守护进程常驻（Web 工作台 + 实时监控 + 飞书 WS 三合一，并在启动与 status 中同时展示本机与局域网链接）
 cairn daemon start
 cairn daemon status
 ```
@@ -48,7 +50,7 @@ cairn daemon status
 
 ```bash
 cairn web --port 8787 --no-open
-cairn web --host 127.0.0.1 --port 9000
+cairn web --host 127.0.0.1 --port 9000   # 仅限本机访问
 ```
 
 ### 方式二：前后端热更新开发模式
@@ -67,36 +69,73 @@ pnpm --dir web dev
 
 ---
 
-## 3. 六大核心工作区（与 CLI 能力全面共通）
+## 3. 企业级左侧导航、URL 路由体系与十一大工作区（与 CLI 能力全面共通）
 
+> **URL 路由与深链接分享**：全站采用基于浏览器 History API 的零依赖路由体系（`web/src/lib/router.ts`），搭配 FastAPI SPA Fallback 托管。每个工作区均有语义化路径，支持刷新保活、浏览器前进/后退、`Cmd/Ctrl + 点击` 新标签页打开，以及顶部一键「分享」复制含当前核心选项的完整 URL（默认选项自动省略以保持链接简洁）。
+>
+> | 路由路径 | 工作区 | 体现于 URL 的核心参数（非默认值时自动同步） |
+> | :--- | :--- | :--- |
+> | `/markets` | 全球市场行情 | `group`、`as_of`、`asset`、`period`、`macro` |
+> | `/research` | 大盘与历史研究 | `symbol`、`period`、`days`（`start`/`end`）、`adjust`、`session`、`ind` |
+> | `/intel` | 资讯与 AI 投研 | `view`（`macro_csi300`）、`symbol`、`feed`、`period`、`scope` |
+> | `/backtest` | 单标的回测（默认） | `symbol`、`period`、`strategy`、`days`（`start`/`end`）、`adjust`、`session`、`capital`、`slippage`、`tab`、`p.<param>`、`focus` |
+> | `/portfolio` | 多标的组合回测 | `allocs`、`strategy`、`period`、`days`（`start`/`end`）、`rebalance`、`yield`、`capital`、`slippage`、`adjust`、`p.<param>` |
+> | `/compare` | 策略与标的横评 | `mode`、`symbol`、`strategy`、`symbols`、`period`、`metric`、`days`（`start`/`end`）、`adjust`、`session` |
+> | `/grid` | 参数网格寻优 | `symbol`、`period`、`strategy`、`metric`、`days`（`start`/`end`）、`adjust`、`x`、`y` |
+> | `/monitor` | 实时监控看板 | `tab`（`signals`/`orders`/`events`）、`market`、`side` |
+> | `/cache` | 缓存与配额 | `symbol`、`period`、`adjust`、`q` |
+> | `/ops` | 运维中心 | `hours`、`lookback`、`market`、`source` |
+> | `/system` | 连接与体检 | — |
+>
 > **零终端闭环体验**：任意需要联网拉取或启动监控的操作若检测到尚未认证，后端返回结构化 `AUTH_REQUIRED`，前端会自动弹出 **Longbridge 一键连接弹窗**（自动完成 OAuth 客户端注册、写 `.env` 热生效并打开浏览器授权，或直接填写 Token 凭证），全程无需回终端敲命令或重启服务。
+>
+> **新手友好 `?` 知识浮层**：策略下拉选项与标题、K 线图所有主图/副图指标徽章、常用指标选择条、全球宏观资产卡片以及回测六大 KPI 卡片（总收益/α、夏普/索提诺/卡玛、最大回撤、胜率/盈亏比、最终净值、摩擦成本）均配有可点击 `?` 白话解读卡片，降低量化入门门槛。
 
-1. **回测工作台（Backtest Workbench）**
-   - **缓存优先 + 缺失自动拉取**：本地有缓存时直接走 DuckDB 零 API 消耗；本地无缓存且开启「缓存缺失时自动拉取」（默认开启）时，后端自动通过 Longbridge HTTP 通道（`HistorySyncer`，严格受配额账本与 55/30s 限流保护，不抢占实盘 WS）拉取落盘并无缝完成回测。
-   - **分组策略库**：涵盖主流**量价结合策略**（`VWAP 量价通道回归`、`VPA 量价动能突破`、`MFI 资金流量共振`）、**AI 融合策略**（`AI 量价资讯融合`，基于可插拔 `LLMProvider` 抽象，默认接入 Google Gemini，严格过滤 `published_at <= bar.timestamp` 防未来函数）以及**经典技术策略**（`EMA 双均线`、`ORB 开盘区间突破`、`RSI + 布林带`）。
-   - 支持动态前复权 / 原始不复权切换、日期窗口裁剪与滑点/初始资金配置；底部内置「完整回合」「成交流水」「长桥资讯」「策略横评 · 选最优策略」「标的横评 · 选最优股票」五视图联动，支持单只股票横向对比全部或自选策略（一次读盘零重复 IO）以及单一策略对比任意自选股票池，并按夏普/总收益/超额 α/卡玛/胜率/最小回撤即时重排与一键载入最优组合出图。
-   - **联动体验**：K 线主图自动叠加 Python 策略实际计算出的指标线与买卖点箭头；点击底部「完整回合」或「成交流水」的任意一行，K 线图会**平滑定位到该笔成交对应的 K 线**。
-2. **参数网格寻优（Grid Optimizer）**
-   - 支持一维（柱状图）或二维（ECharts 热力图）参数扫描，内置安全上限（单次最多 200 组）并自动跳过非法组合（如 `fast_period >= slow_period`、`oversold >= overbought`）与不支持网格扫描的 AI 策略。
-   - 支持按夏普比率、总收益率、索提诺、卡玛、盈亏比、胜率或最小最大回撤排序。
-   - **点击热力图任意格子或排行榜行**，可一键载入该参数组合并跳转回测工作台展开完整 K 线复盘。
-3. **资讯与 AI 投研中心（News & AI Intel）**
+> **全站交互参数持久化与统一原语**：前端接入 **`ahooks`** 与 **`dayjs`**（启用 `utc` / `timezone` / `customParseFormat` 插件），通过统一持久化封装（`web/src/hooks/usePersistedState.ts`，基于 `ahooks.useLocalStorageState` + `listenStorageChange`）、`ahooks` 常用 Hooks（`useInterval`、`useResponsive`、`useClickAway`、`useKeyPress`、`useDebounce`）、统一日期时间工具（`web/src/lib/date.ts`）与统一时间窗口组件（`web/src/components/ui/TimeWindowControls.tsx`），将各工作区的 K 线周期、时间窗口/自定义日期区间、复权口径、交易时段、叠加指标、宏观图区间、同步/运维筛选项以及当前导航页与侧边栏状态统一持久化至 `localStorage`（带 Schema 校验与同/跨标签页同步），切股或刷新页面均不会重置已选周期与窗口。
+
+左侧可折叠企业导航栏按 4 大业务分组组织 9 个独立页面：
+
+### 📊 行情与投研
+1. **全球市场行情（Global Markets）**
+   - 覆盖 6 大资产维度（中国 A 股 6 大指数、香港恒生系列、美国标普/纳指/道指/罗素、日韩台/德英股指、伦敦金/银/COMEX 金/WTI & 布伦特原油/铜、离岸人民币/美元指数/港币/日元/欧元/中美 10 年国债收益率/恐慌 VXX/比特币 ETF），零长桥配额消耗并与长桥收盘价精确对齐。
+   - 顶部内置**市场温度与宏观情绪仪表盘**（港/美/A 三地市场温度、CNN/加密恐慌贪婪、金银比、中美 10Y 利差）与独立**「中美宏观经济」** 8 项核心指标区（**美国 CPI/核心 CPI、美国核心 PPI、中国 CPI、中国 PPI 与 PPI−CPI 剪刀差、美联储联邦基金目标利率、中国 M2/M1 货币增速与剪刀差、中国制造业/非制造业 PMI、美国 ISM 制造业/服务业 PMI**）；**全部卡片均支持点击原地展开交互式折线/面积走势大卡（支持追溯近 3 年、默认展示近 1 年）**及顶部时间轴历史回溯。
+   - 支持**红心（♥）卡片收藏与扁平「收藏」视图**：每张全球行情卡片、宏观比值卡片与中美宏观经济卡片右上角均可一键点亮收藏，持久化存于本地 SQLite（`cairn_state.sqlite` 的 `user_favorites` 表，跨浏览器同步并随 Google Drive 自动热备），点击顶部 `♥ 收藏` 筛选后直接平铺汇聚所有收藏卡片、不再按板块分类。
+   - 内置**吸顶历史时间轴滑块（带进度条正下方跟手日期气泡与悬停预览、松手刷新）与暗色自定义日历**（默认最新实时行情 + 30s 自动刷新，可回溯**近 3 年**任意历史日期快照，内置 1 周/1 月/3 月/半年/1 年/3 年快捷跳点）；首屏完整呈现全球 6 大板块卡片，**点击任意卡片在该行正下方原地展开全宽 K 线大卡（再次点击或按 `Esc` 收起）**，展开期间顶部时间轴仍可实时拖动联动，日线支持追溯近 3 年（默认视口展示近 1 年，拖曳或点「全览」可看完整 3 年），支持切换 `1h` 小时线与当日 `5m`/`1m` 分钟线、叠加常用技术指标与一键联动长桥研究/回测。
+2. **大盘与历史研究（Market Research）**
+   - 面向纯看盘与历史走势复盘，**无策略买卖点干扰**，默认标的为**创业板指（`399006.SZ`）**、默认 `day`（日线）+ 最近 `1 年` 窗口，支持港/美/A 大盘指数与个股搜索、周期/窗口/前复权/交易时段切换及缺失自动拉取；K 线周期、时间窗口、复权口径、交易时段与叠加指标均持久化于浏览器 `localStorage`（`cairn.research.prefs.v1`），切换标的不会重置已选周期与窗口。
+   - **自由叠加常用技术指标**（全部由 Python `cairn.strategy.indicators` 统一计算，零前端逻辑分叉）：主图叠加 `MA (5/10/20/60)`、`EMA (12/26/60)`、`BOLL`、`VWAP`；独立多副图 `VOL (量柱 + MA5/20)`、`MACD (DIF/DEA + 红绿能量柱)`、`RSI`、`KDJ`、`MFI`、`RVOL`，各副图按量纲独立分屏展示，并支持按需展开该标的长桥关联资讯或一键带入单标的回测。
+2. **资讯与 AI 投研（News & AI Intel）**
    - 通过 Longbridge `AsyncContentContext` 与 `AsyncQuoteContext` 实时展示港/美/A 三地**市场温度计（温度/估值/情绪）**、个股**长桥实时资讯**与**社区热议**（带 180s TTL 缓存）。
-   - 内置**可插拔 AI 深度研判**面板（通过 `LLMProvider` 抽象与具体厂商解耦，当前默认 Google Gemini，`CAIRN_AI_PROVIDER=gemini`），一键综合 K 线量价特征（VWAP/RVOL/CMF/MFI/OBV）+ 长桥资讯输出结构化方向评级、量价诊断、资讯催化、支撑/阻力位与风险提示，并支持**一键套用推荐策略跳转回测**。
-4. **缓存与配额（Cache & Quota）**
-   - 内置「在线增量同步」工具条，支持按中文简称 / 英文 / 代码多标的自动补全（如 `工业富联`、`中际旭创`、`AMD`），支持 7 天 / 15 天 / 30 天 / 90 天 / 1 年 / 3 年 / 8 年及自定义日期区间回补（长周期每 20,000 根自动分段落盘支持断点续传，3 年升档 8 年自动探测头部历史）。
-   - 内置「三地名称目录」一键同步（等价于 `cairn catalog sync` 或 `uv run python scripts/sync_symbol_catalog.py`），将港/美/A 全市场股票与 ETF 目录缓存到本地 SQLite `symbol_catalog`（零 Longbridge 配额消耗），并在未命中时自动走免费在线联想兜底并写回缓存。
-   - 展示 `sync_coverage` 本地确定性缓存水位线、Parquet Zstd 磁盘占用、以及本月免费独立标的配额账本（`used / 380`，官方上限 400）。
-   - 内置交互式历史 K 线浏览器，支持实时切换前复权/不复权查看分红除权前后价格曲线。
-5. **实时监控看板（Live Monitor）**
+   - 内置**可插拔 AI 深度研判与自动回测闭环**（通过 `LLMProvider` 抽象与具体厂商解耦，当前默认 Google Gemini，`CAIRN_AI_PROVIDER=gemini`）：一键综合 K 线量价特征（VWAP/RVOL/CMF/MFI/OBV）+ **全部内置确定性策略自动回测验证结果** + 长桥资讯输出结构化方向评级、量价诊断、资讯催化、支撑/阻力位、风险提示与实测背书的策略推荐，并支持**一键套用任意策略跳转回测**。
+   - 内置**AI 研判准度追踪台账**（SQLite `ai_analyses` 自动核算方向命中率与按模型统计）与**A 股宏观看板 · 头部沪深300 ETF 市值占比**（读取本地 Parquet 宏观归档库 `~/.cairn/data/macro/`）。
+
+### 🧪 量化实验室
+4. **单标的回测（Backtest Workbench）**
+   - **缓存优先 + 缺失自动拉取**：本地有缓存时直接走 DuckDB 零 API 消耗；本地无缓存且开启「缓存缺失时自动拉取」（默认开启）时，后端自动通过统一 `DataSyncService`（支持 Longbridge HTTP 与 Tushare 自动路由）拉取落盘并无缝完成回测。
+   - **分组策略库**：涵盖**宏观资金流与经济周期策略**（`四维宏观全天候打分卡`，融合股债性价比 ERP + M1 3M 拐头 + 社融信用脉冲 + 300ETF 国家队资金/MA60，严格次月 18 日滞后防未来函数；以及 `300ETF 宏观资金流双引擎`，基于四大头部沪深300 ETF 占流通市值比 + 标的 MA60，支持 `0%/50%/100%` 分档仓位与纯脉冲模式）、**量价结合策略**（`VWAP 量价通道回归`、`VPA 量价动能突破`、`MFI 资金流量共振`）、**AI 融合策略**（`AI 量价资讯融合`，基于可插拔 `LLMProvider` 抽象，严格过滤 `published_at <= bar.timestamp` 防未来函数）以及**经典技术策略**（`EMA 双均线`、`ORB 开盘区间突破`、`RSI + 布林带`）。
+   - **专注单标的深度复盘**：默认 1 小时线 + 最近 1 年并支持暗色自定义起止日期；K 线主图自动叠加策略指标线（多副图独立分屏）与买卖点箭头；底部聚焦「完整回合」「成交流水」「长桥资讯」三视图联动，点击任意成交/回合行平滑定位 K 线。
+5. **多标的组合回测（Portfolio Backtest）**
+   - 基于 `PortfolioBacktestEngine` 共享资金池引擎，支持自定义多只标的配比篮子（内置 `四维宏观全天候 50% 300 + 50% 创业板`、`50% 沪深300 + 50% 创业板双引擎`、`50% 沪深300 + 50% 科创50` 与 `均衡三剑客` 一键模板）、周期再平衡（如每 60 交易日）与空仓货基计息。
+   - 复用统一 `BaseStrategy.on_bar()` 与三地交易规则（先卖后买、A 股 ETF 免印花税、T+1 与整手约束），输出组合净值/水下回撤曲线、**分标的 K 线买卖点与宏观指标复盘图（点击任意成交行平滑定位对应标的 K 线）**、**最新一期建议目标仓位卡片**、分标的收益归因与调仓流水。
+5. **策略与标的横评（Strategy & Symbol Compare）**
+   - 独立全宽择优大屏，支持双模式切换：**同股比策略（选最优策略，单次读盘零重复 IO）** 与 **同策略比股票（选最优标的）**。
+   - 顶部展示 Top 3 优胜卡片 + ECharts 横向对比柱状图 + 全宽排序明细表，支持按夏普/总收益/超额 α/卡玛/索提诺/胜率/盈亏比/最小回撤即时重排，并一键载入最优组合跳转「单标的回测」看 K 线。
+6. **参数网格寻优（Grid Optimizer）**
+   - 支持一维（柱状图）或二维（ECharts 热力图）参数扫描，内置安全上限（单次最多 200 组）并自动跳过非法组合（如 `fast_period >= slow_period`、`oversold >= overbought`）与不支持网格扫描的 AI 策略。
+   - 支持按夏普比率、总收益率、索提诺、卡玛、盈亏比、胜率或最小最大回撤排序；**点击热力图任意格子或排行榜行**，一键载入该参数组合并跳转单标的回测展开完整 K 线复盘。
+
+### 📡 实盘与信号
+7. **实时监控看板（Live Monitor）**
    - 支持**网页一键启动 / 停止 `QuoteHub` 实时监控**（安全锁定 `SIGNAL_ONLY`）与**飞书 WS 机器人**，内置 `data/.monitor.lock` 跨进程单 WebSocket 防冲突锁（如终端已跑 `cairn monitor`，自动切换为只读实时观测）。
-   - 内置**三地观察池管理条**（基于统一 `WatchlistService`），支持按名称/代码搜索补全一键添加与单行移除港/美/A 观察标的（原子写入 `universe.yaml`，A 股自动强制只读），与 CLI `cairn watchlist`、飞书 `/watch` 三端完全同步，并支持实时过滤浏览。
-   - 通过 SSE（`/api/monitor/stream`，默认 3 秒间隔）持续推送最新快照、三地观察池最新价与**实时确认 K 线 / 系统事件流**。
-   - 支持一键发送测试通知，实时查看 `signals_log` 信号审计流与 `orders_log` 风控流水，点击任意历史信号可一键跳转 K 线复盘。
-6. **连接与体检（System & Doctor）**
-   - 管理 Longbridge 连接状态（OAuth 2.0 一键注册授权 / Token 凭证切换 / `cn|hk|global` 节点热切换）。
-   - 一键运行全链路 **Doctor 系统体检**（Member ID、Quote Level、账户资产、已激活 OpenAPI 行情权限包、港/美/A 三地实时探针）。
-   - 内置推送通道联调（`notify-test`）与外部已查标的月度配额补登（`quota seed`）。
+   - 内置**三地观察池管理条**（基于统一 `WatchlistService`），支持按名称/代码**多选自动补全批量添加**与**统一批量管理模式**（单列全选 / 筛选后全选 / 一键选无缓存 / 跨市场勾选 + 批量移除，保留单行快捷移除），原子写入 `universe.yaml` 并强制 A 股只读，与 CLI `cairn watchlist`、飞书 `/watch` 三端完全同步。
+   - 通过 SSE（`/api/monitor/stream`，默认 3 秒间隔）持续推送最新快照、三地观察池最新价与**实时确认 K 线 / 系统事件流**；点击任意历史信号可一键跳转 K 线复盘。
+
+### ⚙️ 数据与系统
+8. **缓存与配额（Cache & Quota）**
+   - 内置「在线增量同步」工具条，支持按中文简称 / 英文 / 代码多标的自动补全，支持 7 天 / 15 天 / 30 天 / 90 天 / 1 年 / 3 年 / 8 年及自定义日期区间回补。
+   - 内置「三地名称目录」一键同步与**Google Drive 云端自动备份状态/定时调度**，展示 `sync_coverage` 本地确定性缓存水位线、Parquet Zstd 磁盘占用与当月免费独立标的配额账本（`used / 380`），并支持一键跳转「大盘与历史研究」或「单标的回测」。
+9. **连接与体检（System & Doctor）**
+   - 管理 Longbridge 连接状态（OAuth 2.0 一键注册授权 / Token 凭证切换 / `cn|hk|global` 节点热切换）、运行全链路 **Doctor 系统体检**、推送通道联调（`notify-test`）与外部已查标的月度配额补登（`quota seed`）。
 
 ---
 
@@ -113,24 +152,58 @@ pnpm --dir web dev
 | `POST /api/auth/prefs` | 热更新接入节点（`auto|cn|hk|global`）与夜盘开关 |
 | `POST /api/auth/doctor` | 运行全链路系统体检（等价于 `cairn doctor`） |
 | `GET /api/cache` | 本地 Parquet 缓存水位线、静态元数据、名称映射、目录统计与观察池标的列表 |
-| `GET /api/symbols/search` | 三地标的自动补全检索（优先缓存/观察池 → 本地 SQLite `symbol_catalog` → 免费在线联想兜底并回写缓存） |
+| `GET /api/symbols/search` | 三地标的自动补全与全目录分页检索（支持 `offset`/`limit` 分段无限加载，优先缓存/观察池 → 本地 SQLite `symbol_catalog` → 首页稀疏时免费在线联想兜底并回写缓存） |
 | `GET /api/catalog/status` / `POST /api/catalog/sync` | 查询或同步港/美/A 全市场证券名称目录到本地 SQLite（零 Longbridge 配额消耗） |
 | `POST /api/sync` | 缓存优先增量同步指定标的或观察池行情（HTTP 通道） |
 | `GET /api/quota` / `POST /api/quota/seed` | 查询或手动补登当月独立标的配额账本 |
-| `GET /api/bars` | 按标的/周期/时段/复权口径查询本地历史 K 线 |
+| `GET /api/bars` | 按标的/周期/时段/复权口径查询本地历史 K 线，支持可选 `indicators=ma,ema,boll,vwap,vol,macd,rsi,kdj,mfi,rvol` 计算常用技术指标与 `auto_sync=true` 缺失自动拉取 |
 | `GET /api/strategies` | 已注册策略模板（含分类/参数 Schema/网格支持标记）、AI Provider 状态与 `strategies.yaml` 实例 |
+| `GET /api/markets/global` | 全球 6 大板块实时快照、港/美/A 市场温度、CNN/加密恐慌贪婪、金银比/中美利差与近 3 年历史时间轴回溯（支持 `as_of=YYYY-MM-DD`，零长桥配额） |
+| `GET /api/markets/global/kline` | 全球行情单标的日线（近 3 年）/小时线(`1h`)/当日分钟线(`5m`/`1m`) K 线与常用技术指标 |
+| `GET /api/markets/global/macro-history` | 港/美/A 市场温度（综合温度+估值+情绪）、CNN/加密恐慌贪婪、金银比与中美 10Y 利差近 3 年日频历史走势序列 |
+| `GET /api/markets/global/favorites` / `PUT /api/markets/global/favorites` | 读取或持久化全球市场红心收藏列表至本地 SQLite (`cairn_state.sqlite`) |
+| `GET /api/ops/errors` | 查询独立运维错误日志库 (`cairn_ops.sqlite`) 中的近期接口与上游拉取失败记录 |
+| `GET /api/ops/report` | 运维中心全量健康报告：常驻守护 `launchd KeepAlive`、4 路定时同步任务、Google Drive 备份、错误热点 Top 与近期任务执行记录 |
+| `GET /api/ops/gaps` / `POST /api/ops/repair-gaps` | 扫描本地 1m 分钟线缺口（盘中少根/断电空洞/整日缺失）并后台触发 Longbridge 精确区间补洞（15 次重试 + 飞书告警） |
+| `POST /api/ops/sync-daily` / `POST /api/ops/schedule` / `POST /api/ops/alert-test` | 后台触发 Longbridge 每日增量同步、一键安装/卸载 macOS `launchd` 定时任务与联调测试飞书运维告警卡片 |
 | `GET /api/news` | 拉取长桥个股资讯、社区热议与港/美/A 三地市场温度（180s TTL 缓存） |
 | `GET /api/ai/status` | 查询当前可插拔 AI Provider 就绪状态、默认模型（默认 `gemini-4-neon`）与推理档位（默认 `medium`）（绝不回传 API Key） |
 | `POST /api/ai/config` | 持久化修改默认 AI Provider / 模型 / 推理思考档位至 `~/.cairn/.env` 并热生效（与 CLI `cairn ai config`、飞书 `/ai` 卡片同步） |
-| `POST /api/ai/analyze` | 综合 K 线量价特征 + 长桥资讯与市场温度生成结构化 AI 研判报告 |
-| `POST /api/backtest/run` | 单标的完整回测（支持 `auto_sync=true` 缺失自动拉取） |
+| `POST /api/ai/analyze` | 综合 K 线量价特征 + 自动内置策略回测验证 + 长桥资讯与市场温度生成结构化 AI 研判报告并持久化落盘 |
+| `GET /api/ai/history` | 查询历史 AI 研判记录并结合本地缓存后续 K 线核算方向命中率、高置信度命中率与按模型准度统计 |
+| `GET /api/macro/csi300-etf-ratio` | 从本地 Parquet 宏观库计算头部 4 只沪深300 ETF 合并市值占沪深300当日流通市值比例日频序列与历史分位 |
+| `POST /api/backtest/run` | 单标的完整回测（支持 `target_weight` 分档仓位、空仓计息与 `auto_sync=true` 缺失自动拉取） |
+| `POST /api/backtest/portfolio` | 多标的共享资金池组合回测（支持自定义配比篮子、周期再平衡、空仓货基计息与分标的归因/最新建议目标仓位） |
 | `POST /api/backtest/compare-strategies` | 单标的多策略横向对比择优（支持全选或自选策略列表、多指标排序，单次读盘零重复 IO） |
 | `POST /api/backtest/batch` | 同策略多自选标的横向回测对比择优（支持 `auto_sync=true` 与多指标排序） |
 | `POST /api/backtest/grid` | 1D/2D 参数网格寻优与热力图数据（支持 `auto_sync=true`） |
-| `GET /api/watchlist` / `POST /api/watchlist` / `DELETE /api/watchlist/{symbol}` | 查询、添加或移除三地观察池（原子写入 `universe.yaml`，与 CLI `cairn watchlist`、飞书 `/watch` 三端共享） |
+| `GET /api/watchlist` / `POST /api/watchlist` / `POST /api/watchlist/batch` / `POST /api/watchlist/batch-remove` / `DELETE /api/watchlist/{symbol}` | 查询、单个或批量添加/移除三地观察池（原子写入 `universe.yaml`，共享 `WatchlistService`） |
 | `GET /api/monitor/snapshot` / `GET /api/monitor/stream` | 实时监控看板快照与 SSE 推送流（含运行态与实时日志流） |
 | `POST /api/monitor/start` / `POST /api/monitor/stop` | 启停 `QuoteHub` 单长连接监控（Web 强制锁定 `SIGNAL_ONLY`） |
 | `POST /api/monitor/bot/start` / `POST /api/monitor/bot/stop` | 独立启停飞书 WebSocket 长连接机器人 |
 | `POST /api/monitor/notify-test` | 发送测试信号验证全推送通道并返回回执 |
+| `GET /api/backup/status` / `POST /api/backup/run` / `POST /api/backup/schedule` | 查询 Google Drive 备份与 30T 容量状态、后台触发 SQLite WAL 热快照 + Parquet 增量备份、启停 macOS `launchd` 纯脚本定时同步（0 AI） |
 
-> **安全边界**：所有 Web API 默认仅监听 `127.0.0.1`，且**绝不返回**任何 Token、App Secret、Member ID 或 Webhook 密钥，也不暴露直接下单接口。
+> **安全边界**：Web 服务默认监听 `0.0.0.0:8787` 以便局域网多设备访问（如需仅限本机，请传 `--host 127.0.0.1`）。所有 Web API **绝不返回**任何 Token、App Secret、Member ID 或 Webhook 密钥，也不暴露直接下单接口（实时监控在 Web 端强制锁定 `SIGNAL_ONLY`）。
+
+---
+
+## 5. 前端统一提示系统（Toast & Alert 规范）
+
+为保证全站暗色金融终端视觉一致且不因瞬时提示抖动布局，前端统一封装了两层反馈原语（共享 `success` / `info` / `warning` / `error` 四套语义色板与图标）：
+
+| 组件 | 位置 | 适用场景 | 交互特性 |
+| :--- | :--- | :--- | :--- |
+| **Toast（轻提示）** | `web/src/components/ui/Toast.tsx` (`toast.*` + `<ToastViewport />`) | 瞬时操作反馈：观察池增删、监控/飞书 WS 启停、数据/目录同步完成、配置保存、参数校验、请求报错、复制链接等 | 挂载于右上角 Portal（不挤压布局）、四语义左侧色条、静默自动消失（`success`/`info` 3.6s，`warning` 5s，`error` 6s）、悬停/聚焦暂停计时、同内容自动去重刷新、最多堆叠 5 条 |
+| **Alert（内联提示条）** | `web/src/components/ui/Alert.tsx` (`<Alert />`) | 与当前视图状态绑定的持久上下文提示：外部监控进程占锁只读提示、多年回补说明、横向对比跳过项明细、弹窗内表单错误等 | 复用同一套语义色板与图标，支持 `compact` 紧凑模式与可选 `dismissible` 手动关闭 |
+
+示例：
+
+```ts
+import { toast } from "../components/ui/Toast";
+
+toast.success("已添加 AAPL.US 至 US 观察池", { description: "三端同步生效，当前共 12 只标的" });
+toast.info("DIA.US 道琼斯ETF-SPDR 已在 US 观察池中");
+toast.warning("自定义区间请先选择起始日期");
+toast.error("同步失败", { description: err.message });
+```

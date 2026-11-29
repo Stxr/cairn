@@ -253,8 +253,9 @@ class BaseStrategy(ABC):
 
     DISPLAY_NAME: ClassVar[str] = ""
     DESCRIPTION: ClassVar[str] = ""
-    CATEGORY: ClassVar[str] = "classic"  # "classic" | "volume_price" | "ai"
+    CATEGORY: ClassVar[str] = "classic"  # "macro" | "volume_price" | "ai" | "classic"
     SUPPORTS_GRID: ClassVar[bool] = True
+    DYNAMIC_PORTFOLIO_ALLOCATION: ClassVar[bool] = False
     PARAM_SPECS: ClassVar[list[StrategyParamSpec]] = []
 
     @classmethod
@@ -288,6 +289,7 @@ class BaseStrategy(ABC):
         reason: str,
         indicators: dict[str, float | str] | None = None,
         strength: float = 1.0,
+        target_weight: float | None = None,
     ) -> Signal:
         return Signal(
             signal_id=f"{self.name}:{bar.symbol}:{bar.timestamp.isoformat()}:{side.value}:{uuid.uuid4().hex[:6]}",
@@ -301,4 +303,5 @@ class BaseStrategy(ABC):
             reason=reason,
             strength=strength,
             indicators=indicators or {},
+            target_weight=target_weight,
         )

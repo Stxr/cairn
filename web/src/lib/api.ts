@@ -1,20 +1,37 @@
+import { formatInTimeZone } from "./date";
 import type {
   AdjustMode,
   AiAnalysisResponse,
+  AiHistoryResponse,
   AiStatus,
   AuthStatus,
   BacktestBatchResponse,
   BacktestCompareStrategiesResponse,
   BacktestRunResponse,
+  BackupRunResponse,
+  BackupScheduleResponse,
+  BackupStatusResponse,
   BarsResponse,
   CacheResponse,
   CatalogSyncResponse,
+  Csi300EtfRatioResponse,
   DoctorReport,
+  GlobalKlinePeriod,
+  GlobalMarketKlineResponse,
+  GlobalMarketSnapshotResponse,
   GridSearchResponse,
+  MacroHistoryResponse,
   MonitorSnapshot,
   NotifyTestResponse,
   OverviewResponse,
+  OpsAlertTestResponse,
+  OpsBackgroundTaskResponse,
+  OpsErrorLogItem,
+  OpsGapsResponse,
+  OpsReportResponse,
+  OpsScheduleUpdateResponse,
   Period,
+  PortfolioBacktestResponse,
   QuotaResponse,
   RuntimeStatus,
   StrategiesResponse,
@@ -23,6 +40,8 @@ import type {
   SymbolSearchResponse,
   SyncResponse,
   TradeSessionFilter,
+  WatchlistBatchAddResponse,
+  WatchlistBatchRemoveResponse,
   WatchlistMutationResponse,
 } from "../types/api";
 
@@ -98,10 +117,17 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ markets: markets ?? ["CN", "HK", "US"] }),
     }),
-  searchSymbols: (params: { q: string; market?: string; limit?: number; allowOnline?: boolean }) => {
+  searchSymbols: (params: {
+    q: string;
+    market?: string;
+    limit?: number;
+    offset?: number;
+    allowOnline?: boolean;
+  }) => {
     const q = new URLSearchParams({
       q: params.q,
-      limit: String(params.limit ?? 15),
+      limit: String(params.limit ?? 50),
+      offset: String(params.offset ?? 0),
       allow_online: String(params.allowOnline ?? true),
     });
     if (params.market) q.set("market", params.market);
@@ -172,6 +198,19 @@ export const api = {
       method: "POST",
       body: JSON.stringify(body),
     }),
+  batchAddWatchlist: (body: {
+    items: { symbol: string; name?: string }[];
+    session?: TradeSessionFilter | null;
+  }) =>
+    requestJson<WatchlistBatchAddResponse>("/api/watchlist/batch", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  batchRemoveWatchlist: (symbols: string[]) =>
+    requestJson<WatchlistBatchRemoveResponse>("/api/watchlist/batch-remove", {
+      method: "POST",
+      body: JSON.stringify({ symbols }),
+    }),
   removeWatchlistSymbol: (symbol: string) =>
     requestJson<WatchlistMutationResponse>(`/api/watchlist/${encodeURIComponent(symbol)}`, {
       method: "DELETE",
@@ -185,6 +224,8 @@ export const api = {
     end?: string;
     days?: number;
     limit?: number;
+    indicators?: string[];
+    autoSync?: boolean;
   }) => {
     const q = new URLSearchParams({
       symbol: params.symbol,
@@ -196,6 +237,10 @@ export const api = {
     if (params.start) q.set("start", params.start);
     if (params.end) q.set("end", params.end);
     if (params.days) q.set("days", String(params.days));
+    if (params.indicators && params.indicators.length > 0) {
+      q.set("indicators", params.indicators.join(","));
+    }
+    if (params.autoSync) q.set("auto_sync", "true");
     return requestJson<BarsResponse>(`/api/bars?${q.toString()}`);
   },
   runBacktest: (body: {
@@ -208,6 +253,7 @@ export const api = {
     days?: number | null;
     capital: number;
     slippage_bps: number;
+    cash_yield_annual?: number;
     adjust: AdjustMode;
     session: TradeSessionFilter;
     auto_sync?: boolean;
@@ -217,6 +263,26 @@ export const api = {
     requestJson<BacktestRunResponse>("/api/backtest/run", {
       method: "POST",
       body: JSON.stringify({ ...body, include_bars: true, include_indicators: true }),
+    }),
+  runPortfolioBacktest: (body: {
+    allocations: { symbol: string; weight: number }[];
+    period: Period;
+    strategy_type: string;
+    params: Record<string, number>;
+    rebalance_days: number;
+    cash_yield_annual: number;
+    start?: string | null;
+    end?: string | null;
+    days?: number | null;
+    capital: number;
+    slippage_bps: number;
+    adjust: AdjustMode;
+    session: TradeSessionFilter;
+    auto_sync?: boolean;
+  }) =>
+    requestJson<PortfolioBacktestResponse>("/api/backtest/portfolio", {
+      method: "POST",
+      body: JSON.stringify(body),
     }),
   runBacktestBatch: (body: {
     symbols: string[];
@@ -323,6 +389,7 @@ export const api = {
     session?: TradeSessionFilter;
     adjust?: AdjustMode;
     auto_sync?: boolean;
+    run_backtest?: boolean;
     model?: string | null;
     thinking_level?: string | null;
     force_refresh_news?: boolean;
@@ -331,25 +398,126 @@ export const api = {
       method: "POST",
       body: JSON.stringify(body),
     }),
+  getGlobalMarkets: (params?: { asOf?: string | null; forceRefresh?: boolean }) => {
+    const q = new URLSearchParams();
+    if (params?.asOf) q.set("as_of", params.asOf);
+    if (params?.forceRefresh) q.set("force_refresh", "true");
+    const qs = q.toString();
+    return requestJson<GlobalMarketSnapshotResponse>(
+      qs ? `/api/markets/global?${qs}` : "/api/markets/global"
+    );
+  },
+  getGlobalMarketKline: (params: {
+    assetId: string;
+    period: GlobalKlinePeriod;
+    asOf?: string | null;
+    intradayOnly?: boolean;
+    indicators?: string[];
+    forceRefresh?: boolean;
+  }) => {
+    const q = new URLSearchParams({
+      asset_id: params.assetId,
+      period: params.period,
+    });
+    if (params.asOf) q.set("as_of", params.asOf);
+    if (params.intradayOnly) q.set("intraday_only", "true");
+    if (params.indicators && params.indicators.length > 0) {
+      q.set("indicators", params.indicators.join(","));
+    }
+    if (params.forceRefresh) q.set("force_refresh", "true");
+    return requestJson<GlobalMarketKlineResponse>(`/api/markets/global/kline?${q.toString()}`);
+  },
+  getGlobalMarketFavorites: () =>
+    requestJson<{ scope: string; items: string[] }>("/api/markets/global/favorites"),
+  getGlobalMacroHistory: (params: {
+    indicatorId: string;
+    asOf?: string | null;
+    days?: number;
+    forceRefresh?: boolean;
+  }) => {
+    const q = new URLSearchParams({ indicator_id: params.indicatorId });
+    if (params.asOf) q.set("as_of", params.asOf);
+    if (params.days) q.set("days", String(params.days));
+    if (params.forceRefresh) q.set("force_refresh", "true");
+    return requestJson<MacroHistoryResponse>(`/api/markets/global/macro-history?${q.toString()}`);
+  },
+  saveGlobalMarketFavorites: (items: string[]) =>
+    requestJson<{ scope: string; items: string[] }>("/api/markets/global/favorites", {
+      method: "PUT",
+      body: JSON.stringify({ items }),
+    }),
+  getAiHistory: (params?: { symbol?: string; period?: string; limit?: number }) => {
+    const q = new URLSearchParams();
+    if (params?.symbol) q.set("symbol", params.symbol);
+    if (params?.period) q.set("period", params.period);
+    if (params?.limit) q.set("limit", String(params.limit));
+    const qs = q.toString();
+    return requestJson<AiHistoryResponse>(`/api/ai/history${qs ? `?${qs}` : ""}`);
+  },
+  getCsi300EtfRatio: (params?: { start?: string; end?: string }) => {
+    const q = new URLSearchParams();
+    if (params?.start) q.set("start", params.start);
+    if (params?.end) q.set("end", params.end);
+    const qs = q.toString();
+    return requestJson<Csi300EtfRatioResponse>(`/api/macro/csi300-etf-ratio${qs ? `?${qs}` : ""}`);
+  },
+  getBackupStatus: (includeRemote = false) =>
+    requestJson<BackupStatusResponse>(`/api/backup/status?include_remote=${includeRemote ? "true" : "false"}`),
+  runBackup: (body?: { remote?: string | null; data_only?: boolean; mirror?: boolean; dry_run?: boolean; background?: boolean }) =>
+    requestJson<BackupRunResponse>("/api/backup/run", {
+      method: "POST",
+      body: JSON.stringify({ background: true, ...body }),
+    }),
+  updateBackupSchedule: (body: { enabled: boolean; interval_hours: number; remote?: string | null; data_only?: boolean }) =>
+    requestJson<BackupScheduleResponse>("/api/backup/schedule", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  getOpsReport: (hours = 24) =>
+    requestJson<OpsReportResponse>(`/api/ops/report?hours=${hours}`),
+  getOpsErrors: (params?: { source?: string; limit?: number }) => {
+    const q = new URLSearchParams();
+    if (params?.source) q.set("source", params.source);
+    if (params?.limit) q.set("limit", String(params.limit));
+    const qs = q.toString();
+    return requestJson<{ summary: OpsReportResponse["summary"]; items: OpsErrorLogItem[] }>(
+      `/api/ops/errors${qs ? `?${qs}` : ""}`
+    );
+  },
+  getOpsGaps: (params?: { lookbackDays?: number; market?: string; includeVerified?: boolean }) => {
+    const q = new URLSearchParams();
+    q.set("lookback_days", String(params?.lookbackDays ?? 14));
+    if (params?.market && params.market !== "ALL") q.set("market", params.market);
+    if (params?.includeVerified) q.set("include_verified", "true");
+    return requestJson<OpsGapsResponse>(`/api/ops/gaps?${q.toString()}`);
+  },
+  repairOpsGaps: (body?: { lookback_days?: number; market?: string | null; max_retries?: number; background?: boolean }) =>
+    requestJson<OpsBackgroundTaskResponse>("/api/ops/repair-gaps", {
+      method: "POST",
+      body: JSON.stringify({ background: true, ...body }),
+    }),
+  runOpsDailySync: (body?: { markets?: string[] | null; max_retries?: number; background?: boolean }) =>
+    requestJson<OpsBackgroundTaskResponse>("/api/ops/sync-daily", {
+      method: "POST",
+      body: JSON.stringify({ background: true, ...body }),
+    }),
+  sendOpsAlertTest: () =>
+    requestJson<OpsAlertTestResponse>("/api/ops/alert-test", { method: "POST" }),
+  updateOpsSchedule: (body: {
+    enabled: boolean;
+    apac?: string;
+    us?: string;
+    gap_check?: string;
+    max_retries?: number;
+  }) =>
+    requestJson<OpsScheduleUpdateResponse>("/api/ops/schedule", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
 };
 
 export function formatIsoShort(iso: string | null | undefined, tz?: string): string {
-  if (!iso) return "—";
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return iso;
-  try {
-    return new Intl.DateTimeFormat("zh-CN", {
-      timeZone: tz,
-      year: "numeric",
-      month: "2-digit",
-      day: "2-digit",
-      hour: "2-digit",
-      minute: "2-digit",
-      hour12: false,
-    }).format(d);
-  } catch {
-    return iso.slice(0, 16).replace("T", " ");
-  }
+  return formatInTimeZone(iso, tz, "YYYY/MM/DD HH:mm");
 }
 
 export function formatSignedPct(v: number, digits = 2): string {

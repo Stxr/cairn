@@ -125,9 +125,94 @@ def test_find_repo_root_and_upgrade_cli_worktree_priority(tmp_path: Path, monkey
 
     # 3) Explicit --source overrides both CWD worktree and installed repo
     wt3 = tmp_path / "cairn-worktree-3"
-    wt3.mkdir()
+    (wt3 / "scripts").mkdir(parents=True)
     (wt3 / "pyproject.toml").write_text('[project]\nname = "cairn"\n', encoding="utf-8")
     res3 = runner.invoke(app, ["upgrade", "--no-restart", "--source", str(wt3)])
     assert res3.exit_code == 0, res3.output
     assert calls[-1][4] == str(wt3.resolve())
+    scripts_link = tmp_path / "home" / "scripts"
+    assert scripts_link.is_symlink()
+    assert scripts_link.resolve() == (wt3 / "scripts").resolve()
+
+
+def test_upgrade_restarts_daemon_with_refreshed_global_python(tmp_path: Path, monkeypatch) -> None:
+    from cairn.live.daemon import DaemonState, DaemonStatus
+
+    repo = tmp_path / "new-worktree"
+    repo.mkdir()
+    (repo / "pyproject.toml").write_text('[project]\nname = "cairn"\n', encoding="utf-8")
+
+    fake_tool_python = tmp_path / "uv-tool-bin" / "python3"
+    fake_tool_python.parent.mkdir(parents=True)
+    fake_tool_python.write_text("", encoding="utf-8")
+
+    fake_cairn_bin = tmp_path / "bin" / "cairn"
+    fake_cairn_bin.parent.mkdir(parents=True)
+    fake_cairn_bin.write_text(f"#!{fake_tool_python}\nimport sys\n", encoding="utf-8")
+
+    monkeypatch.setenv("CAIRN_HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(
+        "cairn.cli.main.shutil.which",
+        lambda name: "/usr/local/bin/uv" if name == "uv" else (str(fake_cairn_bin) if name == "cairn" else None),
+    )
+    monkeypatch.setattr(
+        "cairn.cli.main.subprocess.run",
+        lambda cmd, check=False: SimpleNamespace(returncode=0),
+    )
+
+    prev = DaemonState(
+        pid=43210,
+        target="all",
+        mode="signal_only",
+        argv=[
+            "/old/worktree/.venv/bin/python",
+            "-m",
+            "cairn.cli.main",
+            "web",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "8787",
+            "--no-open",
+            "--auto-monitor",
+        ],
+        cwd=str(tmp_path / "home"),
+        log_file=str(tmp_path / "home" / "logs" / "cairn-daemon.log"),
+        started_at="2026-11-28T10:00:00+08:00",
+        web_url="http://127.0.0.1:8787",
+    )
+    started_argvs: list[list[str]] = []
+    stopped_calls: list[float] = []
+
+    class _FakeMgr:
+        def status(self, *, clean_stale: bool = True) -> DaemonStatus:
+            return DaemonStatus(running=True, state=prev, uptime_seconds=12.0)
+
+        def stop(self, *, timeout: float = 10.0, force: bool = False) -> DaemonState:
+            stopped_calls.append(timeout)
+            return prev
+
+        def start(self, argv: list[str], *, target: str, mode: str, web_url: str, startup_wait: float) -> DaemonState:
+            started_argvs.append(list(argv))
+            return DaemonState(
+                pid=54321,
+                target=target,
+                mode=mode,
+                argv=list(argv),
+                cwd=prev.cwd,
+                log_file=prev.log_file,
+                started_at="2026-11-28T10:01:00+08:00",
+                web_url=web_url,
+            )
+
+    monkeypatch.setattr("cairn.cli.main._build_daemon_manager", lambda: (None, _FakeMgr()))
+
+    runner = CliRunner()
+    res = runner.invoke(app, ["upgrade", "--source", str(repo)])
+    assert res.exit_code == 0, res.output
+    assert stopped_calls == [10.0]
+    assert len(started_argvs) == 1
+    assert started_argvs[0][0] == str(fake_tool_python)
+    assert started_argvs[0][1:] == prev.argv[1:]
+
 

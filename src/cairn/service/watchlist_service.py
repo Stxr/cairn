@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -215,5 +216,195 @@ class WatchlistService:
                 "symbol": sym,
                 "name": removed_name,
                 "market": removed_market,
+                "removed": removed,
+            }
+
+    def add_symbols(
+        self,
+        items: Sequence[str | dict[str, Any]],
+        *,
+        session: TradeSessionFilter | None = None,
+        tradeable: bool | None = None,
+    ) -> dict[str, Any]:
+        """Atomically add multiple symbols to `universe.yaml` in a single lock & disk write.
+
+        Each item may be a symbol string (e.g. ``"NVDA.US"``) or a dict ``{"symbol": ..., "name": ...}``.
+        Enforces identical normalization, catalog name resolution, and CN read-only invariants.
+        """
+        normalized: list[tuple[str, str]] = []
+        seen_input: set[str] = set()
+        for raw in items:
+            if isinstance(raw, str):
+                raw_sym, raw_name = raw, ""
+            else:
+                raw_sym = str(raw.get("symbol") or "")
+                raw_name = str(raw.get("name") or "")
+            sym = raw_sym.strip().upper()
+            if not sym or sym in seen_input:
+                continue
+            seen_input.add(sym)
+            normalized.append((sym, raw_name.strip()))
+
+        if not normalized:
+            raise ValueError("至少需要提供一个标的代码")
+
+        added: list[dict[str, str]] = []
+        already_exists: list[dict[str, str]] = []
+        invalid: list[dict[str, str]] = []
+
+        with self._lock:
+            uni = self._load()
+            dirty = False
+
+            for sym, explicit_name in normalized:
+                if "." not in sym:
+                    invalid.append(
+                        {
+                            "symbol": sym,
+                            "reason": f"标的代码格式无效 '{sym}'，需带市场后缀（如 700.HK / AAPL.US / 600519.SH）",
+                        }
+                    )
+                    continue
+                market = Market.from_symbol(sym)
+                if market not in SUPPORTED_MARKETS:
+                    invalid.append(
+                        {
+                            "symbol": sym,
+                            "reason": f"暂不支持的市场类型 '{market.value}'（仅支持 HK / US / CN）",
+                        }
+                    )
+                    continue
+
+                resolved_name = self._resolve_name(sym, explicit_name=explicit_name)
+                eff_tradeable = (
+                    False if market == Market.CN else (True if tradeable is None else bool(tradeable))
+                )
+
+                grp = uni.markets.get(market)
+                if grp is None:
+                    grp = _default_market_group(market)
+                    uni.markets[market] = grp
+
+                existing = next((e for e in grp.symbols if e.symbol.strip().upper() == sym), None)
+                if existing is not None:
+                    if resolved_name and not existing.name:
+                        existing.name = resolved_name
+                        dirty = True
+                    if session is not None and existing.session != session:
+                        existing.session = session
+                        dirty = True
+                    if market == Market.CN and existing.tradeable:
+                        existing.tradeable = False
+                        dirty = True
+                    already_exists.append(
+                        {"symbol": sym, "name": existing.name, "market": market.value}
+                    )
+                    continue
+
+                grp.symbols.append(
+                    SymbolEntry(
+                        symbol=sym,
+                        name=resolved_name,
+                        tradeable=eff_tradeable,
+                        session=session,
+                    )
+                )
+                dirty = True
+                added.append({"symbol": sym, "name": resolved_name, "market": market.value})
+
+            if dirty:
+                save_universe(uni, self.universe_path)
+
+            summary = self._serialize(uni)
+            return {
+                **summary,
+                "action": "batch_add",
+                "added_count": len(added),
+                "already_exists_count": len(already_exists),
+                "invalid_count": len(invalid),
+                "added": added,
+                "already_exists": already_exists,
+                "invalid": invalid,
+            }
+
+    def remove_symbols(self, symbols: Sequence[str]) -> dict[str, Any]:
+        """Atomically remove multiple symbols from `universe.yaml` in a single lock & disk write."""
+        targets: list[str] = []
+        seen: set[str] = set()
+        for raw in symbols:
+            sym = raw.strip().upper()
+            if sym and sym not in seen:
+                seen.add(sym)
+                targets.append(sym)
+
+        if not targets:
+            raise ValueError("至少需要提供一个待移除的标的代码")
+
+        target_set = set(targets)
+        removed_map: dict[str, dict[str, str]] = {}
+
+        with self._lock:
+            uni = self._load()
+            for mkt, grp in uni.markets.items():
+                kept: list[SymbolEntry] = []
+                for entry in grp.symbols:
+                    sym = entry.symbol.strip().upper()
+                    if sym in target_set:
+                        removed_map[sym] = {
+                            "symbol": sym,
+                            "name": entry.name,
+                            "market": mkt.value,
+                        }
+                    else:
+                        kept.append(entry)
+                grp.symbols = kept
+
+            if removed_map:
+                save_universe(uni, self.universe_path)
+
+            summary = self._serialize(uni)
+            removed = [removed_map[s] for s in targets if s in removed_map]
+            not_found = [s for s in targets if s not in removed_map]
+            return {
+                **summary,
+                "action": "batch_remove",
+                "removed_count": len(removed),
+                "not_found_count": len(not_found),
+                "removed": removed,
+                "not_found": not_found,
+            }
+
+    def clear_market(self, market: Market | None = None) -> dict[str, Any]:
+        """Atomically clear one market (HK/US/CN) or all markets in `universe.yaml`."""
+        if market is not None and market not in SUPPORTED_MARKETS:
+            raise ValueError(f"暂不支持的市场类型 '{market.value}'（仅支持 HK / US / CN）")
+
+        removed: list[dict[str, str]] = []
+        with self._lock:
+            uni = self._load()
+            target_markets = (market,) if market is not None else SUPPORTED_MARKETS
+            for mkt in target_markets:
+                grp = uni.markets.get(mkt)
+                if grp is None or not grp.symbols:
+                    continue
+                for entry in grp.symbols:
+                    removed.append(
+                        {
+                            "symbol": entry.symbol.strip().upper(),
+                            "name": entry.name,
+                            "market": mkt.value,
+                        }
+                    )
+                grp.symbols = []
+
+            if removed:
+                save_universe(uni, self.universe_path)
+
+            summary = self._serialize(uni)
+            return {
+                **summary,
+                "action": "clear",
+                "market": market.value if market is not None else "ALL",
+                "removed_count": len(removed),
                 "removed": removed,
             }

@@ -169,12 +169,13 @@ def compute_metrics(
     ann_ret = ((final_eq / initial_capital) ** (365.0 / days_span) - 1.0) * 100.0 if final_eq > 0 else -100.0
     calmar = (ann_ret / max_dd) if max_dd > 1e-9 else 0.0
 
-    # Round-trip PnL via FIFO buy/sell pairing
+    # Round-trip PnL via per-symbol FIFO buy/sell pairing (works for single-symbol & multi-asset portfolios)
     round_trips: list[RoundTrip] = []
-    open_lots: list[dict[str, object]] = []
+    open_lots_by_sym: dict[str, list[dict[str, object]]] = {}
     for f in fills:
+        lots = open_lots_by_sym.setdefault(f.symbol.upper(), [])
         if f.side == SignalSide.BUY and f.quantity > 0:
-            open_lots.append(
+            lots.append(
                 {
                     "qty": f.quantity,
                     "price": f.price,
@@ -183,11 +184,11 @@ def compute_metrics(
                     "reason": f.reason,
                 }
             )
-        elif f.side == SignalSide.SELL and f.quantity > 0 and open_lots:
+        elif f.side == SignalSide.SELL and f.quantity > 0 and lots:
             rem_sell = f.quantity
             exit_fee_per_share = f.total_fee / f.quantity
-            while rem_sell > 0 and open_lots:
-                lot = open_lots[0]
+            while rem_sell > 0 and lots:
+                lot = lots[0]
                 lot_qty = int(lot["qty"])  # type: ignore[arg-type]
                 matched = min(rem_sell, lot_qty)
                 entry_price = float(lot["price"])  # type: ignore[arg-type]
@@ -216,7 +217,7 @@ def compute_metrics(
                 )
                 rem_sell -= matched
                 if matched >= lot_qty:
-                    open_lots.pop(0)
+                    lots.pop(0)
                 else:
                     lot["qty"] = lot_qty - matched
 

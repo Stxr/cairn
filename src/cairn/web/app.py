@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
+import uuid
 from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import asdict
@@ -20,6 +22,7 @@ from longbridge.openapi import AsyncQuoteContext
 from cairn.backtest.engine import BacktestEngine
 from cairn.backtest.grid import SUPPORTED_OBJECTIVES, run_parameter_grid
 from cairn.backtest.metrics import BacktestResult
+from cairn.backtest.portfolio import PortfolioAllocation, PortfolioBacktestEngine
 from cairn.core.config import (
     CairnSettings,
     StrategiesConfig,
@@ -31,31 +34,48 @@ from cairn.core.config import (
 from cairn.core.errors import CairnDomainError
 from cairn.core.models import AdjustMode, Bar, ExecutionMode, Market, Period, TradeSessionFilter
 from cairn.data.catalog import suggest_symbols_online, sync_symbol_catalog
+from cairn.data.ops_log import OpsLogDatabase
 from cairn.data.quota import QuotaBudgetExceededError, StateDatabase, make_history_kline_limiter
 from cairn.data.storage import MARKET_TIMEZONES, MarketDataStore
 from cairn.data.syncer import HistorySyncer, SyncReport
-from cairn.service.ai_service import AiService
+from cairn.data.tushare import MacroDataStore
+from cairn.live.daemon import DaemonManager, read_web_runtime
+from cairn.service.ai_service import AiService, evaluate_ai_analyses_history
 from cairn.service.auth_service import AuthService
+from cairn.service.backup_service import BackupService
+from cairn.service.data_sync_service import DataSource, DataSyncService
+from cairn.service.global_market_service import GlobalMarketService
 from cairn.service.news_service import NewsService
+from cairn.service.ops_service import OpsService
 from cairn.service.runtime_manager import RuntimeManager
 from cairn.service.watchlist_service import WatchlistService
 from cairn.strategy import STRATEGY_REGISTRY, create_strategy, list_strategy_metadata
+from cairn.strategy.indicators import compute_common_indicators
 from cairn.web.schemas import (
     AiAnalyzeRequest,
     AiConfigUpdateRequest,
     BacktestBatchRequest,
     BacktestCompareStrategiesRequest,
     BacktestRunRequest,
+    BackupRunRequest,
+    BackupScheduleRequest,
     CatalogSyncRequest,
     ConnectionPrefsRequest,
+    GlobalFavoritesUpdateRequest,
     GridSearchRequest,
     MonitorStartRequest,
     NotifyTestRequest,
     OAuthStartRequest,
+    OpsRepairGapsRequest,
+    OpsScheduleRequest,
+    OpsSyncDailyRequest,
+    PortfolioBacktestRequest,
     QuotaSeedRequest,
     SyncRequest,
     TokenConfigRequest,
     WatchlistAddRequest,
+    WatchlistBatchAddRequest,
+    WatchlistBatchRemoveRequest,
 )
 
 
@@ -202,6 +222,7 @@ def _serialize_backtest_result(
     fills = [
         {
             "fill_id": f.fill_id,
+            "symbol": f.symbol,
             "time": int(f.timestamp.timestamp()),
             "timestamp": f.timestamp.isoformat(),
             "side": f.side.value,
@@ -287,6 +308,10 @@ def create_app(
     runtime_manager: RuntimeManager | None = None,
     news_service: NewsService | None = None,
     ai_service: AiService | None = None,
+    global_market_service: GlobalMarketService | None = None,
+    backup_service: BackupService | None = None,
+    data_sync_service: DataSyncService | None = None,
+    ops_log_db: OpsLogDatabase | None = None,
     syncer_factory: Callable[[], Awaitable[HistorySyncer]] | None = None,
     auto_start_monitor: bool = False,
     auto_monitor_mode: ExecutionMode = ExecutionMode.SIGNAL_ONLY,
@@ -298,17 +323,17 @@ def create_app(
     eff_strategies_path = strategies_path if strategies_path is not None else cfg.strategies_file
     eff_env_path = env_path if env_path is not None else cfg.env_file_path
     db = state_db or StateDatabase(cfg.cairn_data_dir / "cairn_state.sqlite")
+    ops_db = ops_log_db or OpsLogDatabase(cfg.cairn_data_dir / "cairn_ops.sqlite")
     data_store = store or MarketDataStore(cfg.cairn_data_dir, db)
+    macro_store = MacroDataStore(cfg.cairn_data_dir)
     static_dist = dist_dir if dist_dir is not None else _default_dist_dir()
 
-    # Lazily initialized HTTP-only HistorySyncer (never steals `monitor`'s single WebSocket)
-    history_limiter = make_history_kline_limiter()
-    syncer_lock = asyncio.Lock()
-    cached_syncer: dict[str, HistorySyncer | None] = {"instance": None}
+    data_sync_holder: dict[str, DataSyncService | None] = {"instance": None}
     news_svc_holder: dict[str, NewsService | None] = {"instance": None}
 
     def _reset_syncer() -> None:
-        cached_syncer["instance"] = None
+        if data_sync_holder["instance"] is not None:
+            data_sync_holder["instance"].reset_clients()
         if news_svc_holder["instance"] is not None:
             news_svc_holder["instance"].reset_clients()
 
@@ -332,7 +357,35 @@ def create_app(
     news_svc = news_service or NewsService(auth_service=auth_svc)
     news_svc_holder["instance"] = news_svc
     ai_svc = ai_service or AiService.from_auth_service(auth_svc)
+    global_mkt_svc = global_market_service or GlobalMarketService(ops_log=ops_db)
+    if global_market_service is not None and global_mkt_svc._ops_log is None:
+        global_mkt_svc._ops_log = ops_db
     watchlist_svc = WatchlistService(universe_path=eff_universe_path, state_db=db)
+    backup_svc = backup_service or BackupService(cfg)
+    data_sync_svc = data_sync_service or DataSyncService(
+        auth_service=auth_svc,
+        state_db=db,
+        store=data_store,
+        macro_store=macro_store,
+        ops_db=ops_db,
+        universe_path=eff_universe_path,
+        syncer_factory=syncer_factory,
+    )
+    data_sync_holder["instance"] = data_sync_svc
+    ops_svc = OpsService(
+        settings=cfg,
+        auth_service=auth_svc,
+        state_db=db,
+        store=data_store,
+        ops_db=ops_db,
+        data_sync_service=data_sync_svc,
+    )
+    daemon_mgr = DaemonManager(
+        state_file=cfg.cairn_data_dir / "daemon.json",
+        log_file=cfg.cairn_logs_dir / "cairn-daemon.log",
+        work_dir=cfg.cairn_home,
+    )
+    ops_bg_tasks: dict[str, asyncio.Task[Any]] = {}
 
     runtime_mgr = runtime_manager or RuntimeManager(
         auth_service=auth_svc,
@@ -342,35 +395,16 @@ def create_app(
         strategies_path=eff_strategies_path,
         ai_service=ai_svc,
         watchlist_service=watchlist_svc,
+        backup_service=backup_svc,
     )
     if runtime_manager is not None and ai_service is not None:
         runtime_mgr.ai_service = ai_svc
     if runtime_manager is not None:
         runtime_mgr.watchlist_service = watchlist_svc
+        runtime_mgr.backup_service = backup_svc
 
     async def _get_syncer() -> HistorySyncer:
-        if cached_syncer["instance"] is not None:
-            return cached_syncer["instance"]
-        async with syncer_lock:
-            if cached_syncer["instance"] is not None:
-                return cached_syncer["instance"]
-            if syncer_factory is not None:
-                syncer = await syncer_factory()
-            else:
-                sdk_cfg, http_cli = await auth_svc.build_http_sdk_config(
-                    allow_interactive_oauth=False
-                )
-                qctx = AsyncQuoteContext.create(sdk_cfg)
-                syncer = HistorySyncer(
-                    quote_ctx=qctx,
-                    store=data_store,
-                    state_db=db,
-                    quota_budget=auth_svc.settings.cairn_monthly_quota_budget,
-                    limiter=history_limiter,
-                    http_client=http_cli,
-                )
-            cached_syncer["instance"] = syncer
-            return syncer
+        return await data_sync_svc.get_longbridge_syncer(allow_interactive_oauth=False)
 
     async def _sync_symbol_now(
         symbol: str,
@@ -379,33 +413,19 @@ def create_app(
         start_dt: datetime | None,
         end_dt: datetime | None,
         force_refresh: bool = False,
+        source: DataSource = DataSource.AUTO,
     ) -> SyncReport:
-        now_utc = datetime.now(timezone.utc)
-        eff_end = end_dt or now_utc
-        if start_dt is not None:
-            eff_start = start_dt
-        else:
-            default_days = 15 if period.is_intraday else 365
-            eff_start = eff_end - timedelta(days=default_days)
-
-        syncer = await _get_syncer()
-        try:
-            await syncer.sync_static_info([symbol])
-        except Exception:
-            pass
-        rep = await syncer.sync_symbol(
+        return await data_sync_svc.sync_symbol(
             symbol=symbol,
             period=period,
-            start_dt=eff_start,
-            end_dt=eff_end,
             session=session,
+            start_dt=start_dt,
+            end_dt=end_dt,
             force_refresh=force_refresh,
+            source=source,
+            allow_interactive_oauth=False,
+            sync_metadata=True,
         )
-        try:
-            await syncer.sync_corp_actions(symbol)
-        except Exception:
-            pass
-        return rep
 
     async def _load_or_auto_sync_bars(
         *,
@@ -422,6 +442,19 @@ def create_app(
         start_dt, end_dt = _parse_date_bounds(
             start, end, days, latest_cached_iso=cov["latest_ts"] if cov else None
         )
+        # For CN daily ETF/index backtests under forward adjust, prefer dividend-adjusted
+        # NAV bars from local `macro/` archive when present (0 API calls, total-return accurate).
+        if period == Period.DAY and Market.from_symbol(symbol) == Market.CN:
+            macro_bars = await asyncio.to_thread(
+                macro_store.load_etf_adjusted_day_bars,
+                symbol,
+                start_dt=start_dt,
+                end_dt=end_dt,
+                forward_adjust=(adjust == AdjustMode.FORWARD),
+            )
+            if macro_bars:
+                return macro_bars, None
+
         bars = await asyncio.to_thread(
             data_store.load_bars, symbol, period, start_dt, end_dt, session, adjust
         )
@@ -478,8 +511,23 @@ def create_app(
             )
         return bars, sync_info
 
+    shutdown_event = asyncio.Event()
+    shutdown_loop: dict[str, asyncio.AbstractEventLoop | None] = {"loop": None}
+
+    def _signal_shutdown() -> None:
+        loop = shutdown_loop["loop"]
+        if loop is not None and loop.is_running():
+            loop.call_soon_threadsafe(shutdown_event.set)
+        else:
+            shutdown_event.set()
+
     @asynccontextmanager
     async def _lifespan(_app: FastAPI):
+        shutdown_loop["loop"] = asyncio.get_running_loop()
+        try:
+            ops_db.prune_old_errors()
+        except Exception:
+            pass
         if auto_start_monitor:
             try:
                 await runtime_mgr.start_monitor(
@@ -496,6 +544,7 @@ def create_app(
         try:
             yield
         finally:
+            shutdown_event.set()
             await runtime_mgr.shutdown()
             await auth_svc.cancel_oauth_flow()
 
@@ -506,10 +555,44 @@ def create_app(
         redoc_url=None,
         lifespan=_lifespan,
     )
+    app.state.shutdown_event = shutdown_event
+    app.state.signal_shutdown = _signal_shutdown
 
     @app.exception_handler(CairnDomainError)
     async def _domain_error_handler(_request: Request, exc: CairnDomainError) -> JSONResponse:
         return JSONResponse(status_code=exc.status_code, content=exc.to_payload())
+
+    @app.middleware("http")
+    async def _record_api_5xx_errors(request: Request, call_next):
+        if not request.url.path.startswith("/api/"):
+            return await call_next(request)
+        t0 = time.monotonic()
+        try:
+            response = await call_next(request)
+        except Exception as exc:
+            ops_db.safe_record_api_error(
+                source="web_api",
+                endpoint=request.url.path,
+                method=request.method,
+                status_code=500,
+                error_type=type(exc).__name__,
+                message=str(exc),
+                context={"query": str(request.url.query)},
+                duration_ms=(time.monotonic() - t0) * 1000.0,
+            )
+            raise
+        if response.status_code >= 500:
+            ops_db.safe_record_api_error(
+                source="web_api",
+                endpoint=request.url.path,
+                method=request.method,
+                status_code=response.status_code,
+                error_type="HTTP5xx",
+                message=f"HTTP {response.status_code} on {request.method} {request.url.path}",
+                context={"query": str(request.url.query)},
+                duration_ms=(time.monotonic() - t0) * 1000.0,
+            )
+        return response
     app.add_middleware(
         CORSMiddleware,
         allow_origins=[
@@ -518,6 +601,7 @@ def create_app(
             "http://localhost:4173",
             "http://127.0.0.1:4173",
         ],
+        allow_origin_regex=r"^https?://(10\.\d+\.\d+\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+|192\.168\.\d+\.\d+):(5173|4173)$",
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
@@ -816,8 +900,7 @@ def create_app(
     async def post_catalog_sync(req: CatalogSyncRequest | None = None) -> dict[str, Any]:
         markets = tuple(req.markets) if req and req.markets else ("CN", "HK", "US")
         async with catalog_sync_lock:
-            res = await sync_symbol_catalog(
-                db,
+            res = await data_sync_svc.sync_catalog(
                 markets=markets,
                 universe_path=eff_universe_path,
             )
@@ -834,7 +917,8 @@ def create_app(
     async def search_symbols(
         q: str = Query(default="", description="代码、中文简称、英文名或拼音首字母"),
         market: str | None = Query(default=None, description="可选市场过滤: CN | HK | US"),
-        limit: int = Query(default=15, ge=1, le=50),
+        limit: int = Query(default=40, ge=1, le=100),
+        offset: int = Query(default=0, ge=0),
         allow_online: bool = Query(default=True, description="本地目录未命中时自动走免费在线补全并写回缓存"),
     ) -> dict[str, Any]:
         query = q.strip()
@@ -859,41 +943,51 @@ def create_app(
                     "name": entry.name,
                 }
 
-        results: list[dict[str, Any]] = []
-        seen: set[str] = set()
-
-        def _append_item(raw: dict[str, Any]) -> None:
+        def _format_item(raw: dict[str, Any]) -> dict[str, Any]:
             sym = str(raw["symbol"]).upper()
-            if sym in seen:
-                return
-            if mkt_filter and str(raw.get("market", "")).upper() != mkt_filter:
-                return
-            seen.add(sym)
             cov = cached_map.get(sym)
             uni_row = uni_map.get(sym)
             name_zh = str(raw.get("name_zh") or "")
             name_en = str(raw.get("name_en") or "")
-            display_name = str(raw.get("name") or name_zh or (uni_row["name"] if uni_row else "") or name_en).strip()
-            results.append(
-                {
-                    "symbol": sym,
-                    "code": str(raw.get("code") or sym.split(".", 1)[0]),
-                    "market": str(raw.get("market") or "UNKNOWN"),
-                    "name": display_name,
-                    "name_zh": name_zh,
-                    "name_en": name_en,
-                    "asset_type": str(raw.get("asset_type") or "STOCK"),
-                    "cached": cov is not None,
-                    "in_universe": uni_row is not None,
-                    "cached_period": cov["period"] if cov else None,
-                    "cached_bars": int(cov["bar_count"]) if cov else 0,
-                }
-            )
+            display_name = str(
+                raw.get("name") or name_zh or (uni_row["name"] if uni_row else "") or name_en
+            ).strip()
+            return {
+                "symbol": sym,
+                "code": str(raw.get("code") or sym.split(".", 1)[0]),
+                "market": str(raw.get("market") or "UNKNOWN"),
+                "name": display_name,
+                "name_zh": name_zh,
+                "name_en": name_en,
+                "asset_type": str(raw.get("asset_type") or "STOCK"),
+                "cached": cov is not None,
+                "in_universe": uni_row is not None,
+                "cached_period": cov["period"] if cov else None,
+                "cached_bars": int(cov["bar_count"]) if cov else 0,
+            }
 
-        # 1) Prioritize matching cached & watchlist symbols first
-        priority_pool: list[dict[str, Any]] = []
+        # 1) Build filtered priority pool (cached first, then watchlist)
+        matched_priority: list[dict[str, Any]] = []
+        priority_syms: set[str] = set()
+
+        def _consider_priority(raw: dict[str, Any]) -> None:
+            sym = str(raw["symbol"]).upper()
+            if sym in priority_syms:
+                return
+            if mkt_filter and str(raw.get("market", "")).upper() != mkt_filter:
+                return
+            if query:
+                if not (
+                    q_upper in sym
+                    or q_upper in str(raw.get("code", "")).upper()
+                    or query.lower() in str(raw.get("name", "")).lower()
+                ):
+                    return
+            priority_syms.add(sym)
+            matched_priority.append(_format_item(raw))
+
         for sym, cov in cached_map.items():
-            priority_pool.append(
+            _consider_priority(
                 {
                     "symbol": sym,
                     "code": sym.split(".", 1)[0],
@@ -906,7 +1000,7 @@ def create_app(
             )
         for sym, u in uni_map.items():
             if sym not in cached_map:
-                priority_pool.append(
+                _consider_priority(
                     {
                         "symbol": sym,
                         "code": sym.split(".", 1)[0],
@@ -918,52 +1012,93 @@ def create_app(
                     }
                 )
 
-        if not query:
-            for item in priority_pool[:limit]:
-                _append_item(item)
-        else:
-            for item in priority_pool:
-                if (
-                    q_upper in item["symbol"]
-                    or q_upper in item["code"]
-                    or query.lower() in item["name"].lower()
-                ):
-                    _append_item(item)
-                    if len(results) >= limit:
-                        break
+        # Slice priority pool for current page
+        priority_count = len(matched_priority)
+        page_items: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        if offset < priority_count:
+            for item in matched_priority[offset : offset + limit]:
+                page_items.append(item)
+                seen.add(item["symbol"])
 
-        # 2) Local SQLite full symbol_catalog search
+        # 2) Continue seamlessly into local SQLite symbol_catalog (both search & full browse!)
         cat_stats = db.get_catalog_stats()
         catalog_total = int(cat_stats["total"])
-        if query and len(results) < limit:
-            for row in db.search_symbol_catalog(query, market=mkt_filter, limit=limit * 2):
-                _append_item(row)
-                if len(results) >= limit:
-                    break
+        rem = limit - len(page_items)
+        cat_offset = max(0, offset - priority_count)
+        has_more = False
 
-        # 3) Best-effort free online suggest fallback when local hits are sparse (and cache back to SQLite)
+        if rem > 0 and catalog_total > 0:
+            # Fetch `rem + 1` to determine `has_more` exactly without an extra COUNT(*) query
+            cat_rows = db.search_symbol_catalog(
+                query,
+                market=mkt_filter,
+                limit=rem + 1,
+                offset=cat_offset,
+                exclude_symbols=priority_syms,
+            )
+            if len(cat_rows) > rem:
+                has_more = True
+                cat_rows = cat_rows[:rem]
+            for row in cat_rows:
+                formatted = _format_item(row)
+                if formatted["symbol"] not in seen:
+                    seen.add(formatted["symbol"])
+                    page_items.append(formatted)
+        elif rem == 0:
+            # Priority slice filled this page completely; check if more priority or catalog rows follow
+            if offset + limit < priority_count:
+                has_more = True
+            elif catalog_total > 0:
+                probe = db.search_symbol_catalog(
+                    query,
+                    market=mkt_filter,
+                    limit=1,
+                    offset=0,
+                    exclude_symbols=priority_syms,
+                )
+                has_more = len(probe) > 0
+
+        # 3) Best-effort free online suggest fallback (first page only, when local hits are sparse)
         used_online = False
-        if query and allow_online and (len(results) < min(5, limit) or catalog_total == 0):
+        if offset == 0 and query and allow_online and (len(page_items) < min(5, limit) or catalog_total == 0):
             online_hits = await suggest_symbols_online(query, market=mkt_filter, limit=limit)
             if online_hits:
                 used_online = True
                 db.upsert_catalog_entries(online_hits)
                 for row in online_hits:
-                    _append_item(row)
-                    if len(results) >= limit:
-                        break
+                    if mkt_filter and str(row.get("market", "")).upper() != mkt_filter:
+                        continue
+                    formatted = _format_item(row)
+                    if formatted["symbol"] not in seen:
+                        seen.add(formatted["symbol"])
+                        page_items.append(formatted)
+                        if len(page_items) >= limit:
+                            break
                 catalog_total = int(db.get_catalog_stats()["total"])
 
         return {
             "query": query,
-            "items": results[:limit],
+            "items": page_items[:limit],
+            "offset": offset,
+            "limit": limit,
+            "has_more": has_more,
+            "next_offset": offset + len(page_items[:limit]),
             "catalog_total": catalog_total,
             "used_online_fallback": used_online,
         }
 
+    @app.get("/api/sync/status")
+    async def sync_status() -> dict[str, Any]:
+        """Unified multi-source inbound sync & outbound cloud-backup status snapshot."""
+        return {
+            **data_sync_svc.get_status(),
+            "backup": backup_svc.get_status(include_remote=False),
+        }
+
     @app.post("/api/sync")
     async def sync_data(req: SyncRequest) -> dict[str, Any]:
-        """Cache-first incremental sync over Longbridge HTTP transport (never disrupts monitor WS)."""
+        """Unified cache-first incremental sync across Longbridge & Tushare (never disrupts monitor WS)."""
         target_list: list[tuple[str, TradeSessionFilter]] = []
         if req.symbols:
             for raw_sym in req.symbols:
@@ -986,11 +1121,12 @@ def create_app(
         start_dt, end_dt = _parse_date_bounds(req.start, req.end, req.days, latest_cached_iso=None)
         reports: list[dict[str, Any]] = []
         try:
-            syncer = await _get_syncer()
-            try:
-                await syncer.sync_static_info([s for s, _ in target_list])
-            except Exception:
-                pass
+            if req.source != DataSource.TUSHARE:
+                try:
+                    syncer = await _get_syncer()
+                    await syncer.sync_static_info([s for s, _ in target_list])
+                except Exception:
+                    pass
             for sym, sym_sess in target_list:
                 rep = await _sync_symbol_now(
                     symbol=sym,
@@ -999,10 +1135,12 @@ def create_app(
                     start_dt=start_dt,
                     end_dt=end_dt,
                     force_refresh=req.force_refresh,
+                    source=req.source,
                 )
                 reports.append(
                     {
                         "symbol": rep.symbol,
+                        "source": rep.source,
                         "period": rep.period.value,
                         "session": rep.session.value,
                         "fetched_bars": rep.fetched_bars,
@@ -1022,6 +1160,7 @@ def create_app(
             raise HTTPException(status_code=503, detail=f"同步失败：{exc}") from exc
 
         return {
+            "source": req.source.value,
             "synced_count": len(reports),
             "total_fetched_bars": sum(r["fetched_bars"] for r in reports),
             "total_api_calls": sum(r["api_calls"] for r in reports),
@@ -1062,31 +1201,54 @@ def create_app(
         end: str | None = Query(default=None),
         days: int | None = Query(default=None, ge=1, le=3650),
         limit: int = Query(default=10000, ge=10, le=50000),
+        indicators: str | None = Query(default=None),
+        auto_sync: bool = Query(default=False),
     ) -> dict[str, Any]:
-        sym = symbol.upper()
+        sym = symbol.upper().strip()
         try:
             market = Market.from_symbol(sym)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-        cov = db.get_sync_coverage(sym, period.value, session.value)
-        start_dt, end_dt = _parse_date_bounds(
-            start, end, days, latest_cached_iso=cov["latest_ts"] if cov else None
-        )
-        bars = await asyncio.to_thread(
-            data_store.load_bars,
-            sym,
-            period,
-            start_dt,
-            end_dt,
-            session,
-            adjust,
-        )
+        sync_info: dict[str, Any] | None = None
+        if auto_sync:
+            bars, sync_info = await _load_or_auto_sync_bars(
+                symbol=sym,
+                period=period,
+                session=session,
+                adjust=adjust,
+                start=start,
+                end=end,
+                days=days,
+                auto_sync=True,
+            )
+        else:
+            cov = db.get_sync_coverage(sym, period.value, session.value)
+            start_dt, end_dt = _parse_date_bounds(
+                start, end, days, latest_cached_iso=cov["latest_ts"] if cov else None
+            )
+            bars = await asyncio.to_thread(
+                data_store.load_bars,
+                sym,
+                period,
+                start_dt,
+                end_dt,
+                session,
+                adjust,
+            )
+
         truncated = False
         if len(bars) > limit:
             bars = bars[-limit:]
             truncated = True
-        return {
+
+        requested_indicators = [x.strip() for x in (indicators or "").split(",") if x.strip()]
+        computed_indicators = (
+            await asyncio.to_thread(compute_common_indicators, bars, requested_indicators)
+            if requested_indicators and bars
+            else {}
+        )
+        payload: dict[str, Any] = {
             "symbol": sym,
             "market": market.value,
             "timezone": str(MARKET_TIMEZONES[market]),
@@ -1096,7 +1258,11 @@ def create_app(
             "count": len(bars),
             "truncated": truncated,
             "bars": [_serialize_bar(b) for b in bars],
+            "indicators": computed_indicators,
         }
+        if sync_info is not None:
+            payload["sync_info"] = sync_info
+        return payload
 
     @app.get("/api/strategies")
     async def get_strategies() -> dict[str, Any]:
@@ -1117,6 +1283,310 @@ def create_app(
                 for s in strat_cfg.strategies
             ],
         }
+
+    # --- Global Markets Dashboard (Zero Longbridge Quota, Live + Timeline + Multi-Period K-line) ---
+
+    @app.get("/api/markets/global")
+    async def get_global_markets(
+        as_of: str | None = Query(default=None, description="可选历史日期 YYYY-MM-DD，用于时间轴回溯"),
+        force_refresh: bool = Query(default=False),
+    ) -> dict[str, Any]:
+        temps: dict[str, Any] = {}
+        if not as_of and auth_svc.get_status().get("ready"):
+            try:
+                temps = await news_svc.get_market_temperatures(force_refresh=force_refresh)
+            except Exception:
+                temps = {}
+        try:
+            return await global_mkt_svc.get_snapshot(
+                as_of=as_of,
+                force_refresh=force_refresh,
+                market_temperatures=temps,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail=f"拉取全球市场行情失败：{exc}") from exc
+
+    @app.get("/api/markets/global/kline")
+    async def get_global_market_kline(
+        asset_id: str = Query(..., min_length=1),
+        period: str = Query(default="day", description="day | 1h | 5m | 1m"),
+        as_of: str | None = Query(default=None),
+        intraday_only: bool = Query(default=False),
+        indicators: str | None = Query(default=None),
+        force_refresh: bool = Query(default=False),
+    ) -> dict[str, Any]:
+        req_inds = [x.strip() for x in (indicators or "").split(",") if x.strip()]
+        try:
+            return await global_mkt_svc.get_asset_kline(
+                asset_id,
+                period=period,
+                as_of=as_of,
+                intraday_only=intraday_only,
+                indicators=req_inds,
+                force_refresh=force_refresh,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail=f"拉取全球标的 K 线失败：{exc}") from exc
+
+    @app.get("/api/markets/global/macro-history")
+    async def get_global_macro_history(
+        indicator_id: str = Query(..., min_length=1, description="TEMP_HK | TEMP_US | TEMP_CN | CNN_FNG | CRYPTO_FNG | GOLD_SILVER_RATIO | US_CN_SPREAD"),
+        as_of: str | None = Query(default=None),
+        days: int = Query(default=1095, ge=30, le=1200),
+        force_refresh: bool = Query(default=False),
+    ) -> dict[str, Any]:
+        try:
+            return await global_mkt_svc.get_macro_indicator_history(
+                indicator_id,
+                as_of=as_of,
+                days=days,
+                force_refresh=force_refresh,
+                news_service=news_svc,
+            )
+        except CairnDomainError:
+            raise
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail=f"拉取宏观情绪历史走势失败：{exc}") from exc
+
+    @app.get("/api/markets/global/favorites")
+    async def get_global_market_favorites() -> dict[str, Any]:
+        return {
+            "scope": "global_markets",
+            "items": db.list_favorites("global_markets"),
+        }
+
+    @app.put("/api/markets/global/favorites")
+    async def update_global_market_favorites(req: GlobalFavoritesUpdateRequest) -> dict[str, Any]:
+        saved = db.set_favorites(req.items, scope="global_markets")
+        return {
+            "scope": "global_markets",
+            "items": saved,
+        }
+
+    @app.get("/api/ops/errors")
+    async def get_ops_errors(
+        source: str | None = Query(default=None),
+        limit: int = Query(default=50, ge=1, le=500),
+    ) -> dict[str, Any]:
+        return {
+            "summary": ops_db.get_summary(),
+            "items": ops_db.list_api_errors(source=source, limit=limit),
+        }
+
+    def _parse_hhmm_web(raw: str) -> tuple[int, int]:
+        parts = raw.strip().split(":")
+        if len(parts) != 2 or not parts[0].isdigit() or not parts[1].isdigit():
+            raise HTTPException(status_code=400, detail=f"时间格式必须为 HH:MM，收到: {raw}")
+        h, m = int(parts[0]), int(parts[1])
+        if not (0 <= h <= 23 and 0 <= m <= 59):
+            raise HTTPException(status_code=400, detail=f"时间超出范围: {raw}")
+        return h, m
+
+    @app.get("/api/ops/report")
+    async def get_ops_report(
+        hours: int = Query(default=24, ge=1, le=720),
+    ) -> dict[str, Any]:
+        report = ops_db.get_ops_report(hours=hours)
+        ld_status = await asyncio.to_thread(daemon_mgr.get_launchd_status)
+        schedules = await asyncio.to_thread(ops_svc.get_schedules_status)
+        backup_st = await asyncio.to_thread(backup_svc.get_status, include_remote=False)
+        active_tasks = {
+            name: (not task.done())
+            for name, task in list(ops_bg_tasks.items())
+        }
+        return {
+            **report,
+            "daemon": {
+                "running": daemon_mgr.status(clean_stale=False).running or bool(ld_status.get("loaded")),
+                "launchd": ld_status,
+                "web": read_web_runtime(cfg.cairn_data_dir, clean_stale=False, probe_default_port=False),
+            },
+            "schedules": schedules,
+            "backup": backup_st,
+            "active_tasks": active_tasks,
+        }
+
+    def _resolve_symbol_names(symbols: list[str]) -> dict[str, str]:
+        normalized = list(dict.fromkeys(s.strip().upper() for s in symbols if s and s.strip()))
+        if not normalized:
+            return {}
+        uni = _safe_load_universe(eff_universe_path)
+        uni_names: dict[str, str] = {}
+        for _, grp in uni.markets.items():
+            for entry in grp.symbols:
+                if entry.name:
+                    uni_names[entry.symbol.upper()] = entry.name
+        statics = {s.symbol.upper(): s for s in db.list_all_statics()}
+        catalog_names = db.lookup_catalog_names(normalized)
+        out: dict[str, str] = {}
+        for sym in normalized:
+            st = statics.get(sym)
+            name = (
+                (st.name_zh or uni_names.get(sym, "") or catalog_names.get(sym, "") or st.name_en)
+                if st
+                else (uni_names.get(sym, "") or catalog_names.get(sym, ""))
+            )
+            if name:
+                out[sym] = name
+        return out
+
+    @app.get("/api/ops/gaps")
+    async def get_ops_gaps(
+        lookback_days: int = Query(default=14, ge=1, le=90),
+        market: str | None = Query(default=None),
+        include_verified: bool = Query(default=False),
+    ) -> dict[str, Any]:
+        mkt_set: set[Market] | None = None
+        if market and market.strip():
+            try:
+                mkt_set = {Market(market.strip().upper())}
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=f"无效市场 '{market}'") from exc
+        audit = await asyncio.to_thread(
+            data_sync_svc.audit_gaps,
+            markets=mkt_set,
+            lookback_days=lookback_days,
+            include_verified=include_verified,
+        )
+        sliced_gaps = audit["gaps"][:200]
+        name_map = _resolve_symbol_names([g.symbol for g in sliced_gaps])
+        return {
+            **{k: v for k, v in audit.items() if k != "gaps"},
+            "gaps": [
+                {**g.to_dict(), "name": name_map.get(g.symbol.upper(), "")}
+                for g in sliced_gaps
+            ],
+        }
+
+    @app.post("/api/ops/repair-gaps")
+    async def post_ops_repair_gaps(req: OpsRepairGapsRequest | None = None) -> dict[str, Any]:
+        eff = req or OpsRepairGapsRequest()
+        mkt_set: set[Market] | None = None
+        if eff.market and eff.market.strip():
+            try:
+                mkt_set = {Market(eff.market.strip().upper())}
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=f"无效市场 '{eff.market}'") from exc
+
+        existing = ops_bg_tasks.get("repair_gaps")
+        if existing is not None and not existing.done():
+            return {
+                "started": False,
+                "already_running": True,
+                "message": "已有 1m 缺口补全任务正在后台运行，请稍后刷新查看进度。",
+            }
+
+        async def _runner() -> dict[str, Any]:
+            return await ops_svc.run_gap_repair(
+                markets=mkt_set,
+                lookback_days=eff.lookback_days,
+                max_retries=eff.max_retries,
+                trigger_source="web",
+                alert_on_failure=True,
+                universe_path=eff_universe_path,
+            )
+
+        if not eff.background:
+            return await _runner()
+
+        ops_bg_tasks["repair_gaps"] = asyncio.create_task(_runner(), name="cairn-web-ops-repair-gaps")
+        return {
+            "started": True,
+            "already_running": False,
+            "message": f"已启动后台 1m 缺口精确补全（近 {eff.lookback_days} 天，最多重试 {eff.max_retries} 次）",
+        }
+
+    @app.post("/api/ops/sync-daily")
+    async def post_ops_sync_daily(req: OpsSyncDailyRequest | None = None) -> dict[str, Any]:
+        eff = req or OpsSyncDailyRequest()
+        mkt_set: set[Market] | None = None
+        if eff.markets:
+            try:
+                mkt_set = {Market(m.strip().upper()) for m in eff.markets if m.strip()}
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=f"无效市场列表: {eff.markets}") from exc
+
+        existing = ops_bg_tasks.get("sync_daily")
+        if existing is not None and not existing.done():
+            return {
+                "started": False,
+                "already_running": True,
+                "message": "已有每日增量同步任务正在后台运行，请稍后刷新。",
+            }
+
+        async def _runner() -> dict[str, Any]:
+            return await ops_svc.run_daily_sync(
+                markets=mkt_set,
+                source=DataSource.LONGBRIDGE,
+                max_retries=eff.max_retries,
+                trigger_source="web",
+                alert_on_failure=True,
+                universe_path=eff_universe_path,
+            )
+
+        if not eff.background:
+            return await _runner()
+
+        mkt_label = ",".join(sorted(m.value for m in mkt_set)) if mkt_set else "全三地"
+        ops_bg_tasks["sync_daily"] = asyncio.create_task(_runner(), name="cairn-web-ops-sync-daily")
+        return {
+            "started": True,
+            "already_running": False,
+            "message": f"已启动后台 Longbridge 增量同步（{mkt_label}，最多重试 {eff.max_retries} 次）",
+        }
+
+    @app.post("/api/ops/alert-test")
+    async def post_ops_alert_test() -> dict[str, Any]:
+        outcomes = await ops_svc.send_ops_alert(
+            title="Cairn Web 运维告警通道测试",
+            job_name="ops_alert_web_test",
+            summary="来自 Web 运维中心的测试告警卡片（验证飞书 Card 2.0 与 macOS 系统通知）。",
+            failed_items=[
+                {"target": "700.HK (1m)", "attempts": 16, "error": "模拟测试：重试 15 次后告警联调"}
+            ],
+            total_items=1,
+            failed_count=1,
+            max_retries=15,
+            retries_total=15,
+            duration_seconds=0.1,
+            trigger_source="web",
+            severity="warning",
+        )
+        return {"ok": any(outcomes.values()), "outcomes": outcomes}
+
+    @app.post("/api/ops/schedule")
+    async def post_ops_schedule(req: OpsScheduleRequest) -> dict[str, Any]:
+        try:
+            if req.enabled:
+                apac_hm = _parse_hhmm_web(req.apac)
+                us_hm = _parse_hhmm_web(req.us)
+                gap_hm = _parse_hhmm_web(req.gap_check)
+                installed = await asyncio.to_thread(
+                    ops_svc.install_schedules,
+                    apac_hm=apac_hm,
+                    us_hm=us_hm,
+                    gap_check_hm=gap_hm,
+                    max_retries=req.max_retries,
+                )
+                return {
+                    "ok": True,
+                    "enabled": True,
+                    "schedules": await asyncio.to_thread(ops_svc.get_schedules_status),
+                    "installed_count": len(installed),
+                }
+            removed = await asyncio.to_thread(ops_svc.uninstall_schedules)
+            return {
+                "ok": True,
+                "enabled": False,
+                "schedules": await asyncio.to_thread(ops_svc.get_schedules_status),
+                "removed": removed,
+            }
+        except RuntimeError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     # --- Longbridge News / Market Temperature & Pluggable AI Routes ---
 
@@ -1168,7 +1638,7 @@ def create_app(
     async def analyze_with_ai(req: AiAnalyzeRequest) -> dict[str, Any]:
         sym = req.symbol.upper().strip()
         try:
-            Market.from_symbol(sym)
+            market = Market.from_symbol(sym)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -1216,6 +1686,9 @@ def create_app(
                 detail=f"既无 {sym} 的本地 K 线缓存也未能获取到长桥资讯，请先完成 Longbridge 授权或同步数据。",
             )
 
+        st = db.get_static(sym)
+        lot_size = st.lot_size if st else None
+
         try:
             report = await ai_svc.analyze_symbol_intel(
                 symbol=sym,
@@ -1226,13 +1699,97 @@ def create_app(
                 market_temperatures=intel.get("market_temperatures", {}),
                 model=req.model,
                 thinking_level=req.thinking_level,
+                lot_size=lot_size,
+                run_backtest=req.run_backtest,
             )
         except Exception as exc:
             raise HTTPException(status_code=502, detail=f"AI 研判调用失败：{exc}") from exc
 
+        analysis_id = uuid.uuid4().hex[:16]
+        report["analysis_id"] = analysis_id
+        vp_snap = report.get("volume_price_snapshot") or {}
+        key_levels = report.get("key_levels") or {}
+        bt_ver = report.get("backtest_verification") or {}
+        bt_strats = bt_ver.get("strategies") or []
+        best_bt_ret = bt_strats[0].get("total_return_pct") if bt_strats else None
+
+        try:
+            db.log_ai_analysis(
+                {
+                    "analysis_id": analysis_id,
+                    "symbol": sym,
+                    "market": market.value,
+                    "period": req.period.value,
+                    "session": req.session.value,
+                    "provider": report.get("provider", ""),
+                    "model": report.get("model", ""),
+                    "thinking_level": report.get("thinking_level", ""),
+                    "verdict": report.get("verdict", "NEUTRAL"),
+                    "verdict_label": report.get("verdict_label", ""),
+                    "confidence": report.get("confidence", 0.5),
+                    "sentiment_score": report.get("sentiment_score", 0.0),
+                    "headline": report.get("headline", ""),
+                    "base_price": vp_snap.get("latest_close"),
+                    "base_bar_ts": vp_snap.get("latest_timestamp"),
+                    "support_level": key_levels.get("support"),
+                    "resistance_level": key_levels.get("resistance"),
+                    "recommended_strategy": (report.get("recommended_strategy") or {}).get("type", ""),
+                    "backtest_top_strategy": bt_ver.get("best_strategy") or "",
+                    "backtest_best_return_pct": best_bt_ret,
+                    "payload": {
+                        "volume_price_diagnosis": report.get("volume_price_diagnosis", ""),
+                        "recommended_strategy": report.get("recommended_strategy"),
+                        "risks": report.get("risks", []),
+                    },
+                    "created_at": report.get("generated_at"),
+                }
+            )
+        except Exception:
+            pass
+
         if sync_info is not None:
             report["sync_info"] = sync_info
         return report
+
+    @app.get("/api/ai/history")
+    async def get_ai_history(
+        symbol: str | None = None,
+        period: str | None = None,
+        limit: int = Query(default=50, ge=1, le=200),
+    ) -> dict[str, Any]:
+        sym = symbol.upper().strip() if symbol and symbol.strip() else None
+        rows = db.list_ai_analyses(symbol=sym, period=period, limit=limit)
+        return await asyncio.to_thread(evaluate_ai_analyses_history, rows, data_store)
+
+    @app.get("/api/macro/csi300-etf-ratio")
+    async def get_csi300_etf_ratio(
+        start: str | None = None,
+        end: str | None = None,
+    ) -> dict[str, Any]:
+        return await asyncio.to_thread(
+            macro_store.build_csi300_etf_ratio_report,
+            start_date=start,
+            end_date=end,
+        )
+
+    _MACRO_STRATEGY_KEYS = {"etf_flow_regime", "macro_all_weather"}
+
+    def _build_macro_initial_state(strategy_key: str) -> dict[str, Any] | None:
+        if strategy_key == "etf_flow_regime":
+            ratio_map = macro_store.get_csi300_ratio_series_map()
+            if not ratio_map:
+                return None
+            return {"macro_csi300_ratio": ratio_map}
+        if strategy_key == "macro_all_weather":
+            bundle = macro_store.get_macro_all_weather_bundle()
+            if not (
+                bundle.get("erp_by_date")
+                or bundle.get("m1_accel_by_date")
+                or bundle.get("credit_impulse_by_date")
+            ):
+                return None
+            return {"macro_all_weather": bundle}
+        return None
 
     @app.post("/api/backtest/run")
     async def run_backtest(req: BacktestRunRequest) -> dict[str, Any]:
@@ -1256,7 +1813,18 @@ def create_app(
 
         initial_state: dict[str, Any] | None = None
         ai_meta: dict[str, Any] | None = None
-        if strat_key == "ai_fusion":
+        if strat_key in _MACRO_STRATEGY_KEYS:
+            initial_state = await asyncio.to_thread(_build_macro_initial_state, strat_key)
+            if initial_state is None:
+                raise HTTPException(
+                    status_code=400,
+                    detail="本地尚未同步对应的宏观归档数据（300ETF占比 / M1 / 社融 / 国债利率），请先执行 Tushare 宏观归档同步。",
+                )
+        elif strat_key == "cross_asset_rotation":
+            prem_map = await asyncio.to_thread(macro_store.get_etf_premium_map, [sym])
+            if prem_map:
+                initial_state = {"etf_premium_by_symbol": prem_map}
+        elif strat_key == "ai_fusion":
             ai_status = ai_svc.get_status()
             if not ai_status["configured"]:
                 raise HTTPException(
@@ -1317,6 +1885,7 @@ def create_app(
                 initial_capital=req.capital,
                 slippage_bps=req.slippage_bps,
                 lot_size=st.lot_size if st else None,
+                cash_yield_annual=req.cash_yield_annual,
             )
             res = engine.run(
                 sym,
@@ -1324,7 +1893,7 @@ def create_app(
                 bars,
                 strategy,
                 record_indicators=req.include_indicators,
-                initial_state=initial_state,
+                initial_state=dict(initial_state) if initial_state else None,
             )
             payload = _serialize_backtest_result(
                 res,
@@ -1358,6 +1927,15 @@ def create_app(
         merged_params = {**strat_cls.default_params(), **req.params}
         if not strat_cls.validate_params(merged_params):
             raise HTTPException(status_code=400, detail=f"策略参数不合法: {merged_params}")
+
+        batch_initial_state: dict[str, Any] | None = None
+        if strat_key in _MACRO_STRATEGY_KEYS:
+            batch_initial_state = await asyncio.to_thread(_build_macro_initial_state, strat_key)
+            if batch_initial_state is None:
+                raise HTTPException(
+                    status_code=400,
+                    detail="本地尚未同步对应的宏观归档数据，无法运行宏观策略。",
+                )
 
         summaries: list[dict[str, Any]] = []
         missing: list[str] = []
@@ -1404,8 +1982,16 @@ def create_app(
                     initial_capital=req.capital,
                     slippage_bps=req.slippage_bps,
                     lot_size=st.lot_size if st else None,
+                    cash_yield_annual=req.cash_yield_annual,
                 )
-                res = engine.run(target_sym, req.period, target_bars, strategy, record_indicators=False)
+                res = engine.run(
+                    target_sym,
+                    req.period,
+                    target_bars,
+                    strategy,
+                    record_indicators=False,
+                    initial_state=dict(batch_initial_state) if batch_initial_state else None,
+                )
                 return _serialize_backtest_result(res, params=merged_params, include_series=False)
 
             summaries.append(await asyncio.to_thread(_run_one))
@@ -1456,7 +2042,12 @@ def create_app(
             auto_sync=req.auto_sync,
         )
 
-        # Prepare optional AI evaluator only if ai_fusion is explicitly requested
+        # Prepare optional macro / AI state only if requested
+        macro_states: dict[str, dict[str, Any] | None] = {}
+        for mk in _MACRO_STRATEGY_KEYS:
+            if mk in target_types:
+                macro_states[mk] = await asyncio.to_thread(_build_macro_initial_state, mk)
+
         ai_initial_state: dict[str, Any] | None = None
         ai_skip_reason: str | None = None
         if "ai_fusion" in target_types:
@@ -1512,6 +2103,11 @@ def create_app(
                 if strat_key == "ai_fusion" and ai_skip_reason is not None:
                     skipped.append({"strategy_type": strat_key, "reason": ai_skip_reason})
                     continue
+                if strat_key in _MACRO_STRATEGY_KEYS and macro_states.get(strat_key) is None:
+                    skipped.append(
+                        {"strategy_type": strat_key, "reason": "本地尚未同步对应的宏观归档数据"}
+                    )
+                    continue
 
                 overrides = req.params_by_strategy.get(strat_key) or {}
                 merged_params = {**strat_cls.default_params(), **overrides}
@@ -1524,14 +2120,20 @@ def create_app(
                     initial_capital=req.capital,
                     slippage_bps=req.slippage_bps,
                     lot_size=lot_size,
+                    cash_yield_annual=req.cash_yield_annual,
                 )
+                per_strat_state: dict[str, Any] | None = None
+                if strat_key == "ai_fusion" and ai_initial_state is not None:
+                    per_strat_state = ai_initial_state
+                elif strat_key in _MACRO_STRATEGY_KEYS and macro_states.get(strat_key) is not None:
+                    per_strat_state = dict(macro_states[strat_key] or {})
                 res = engine.run(
                     sym,
                     req.period,
                     bars,
                     strategy,
                     record_indicators=False,
-                    initial_state=ai_initial_state if strat_key == "ai_fusion" else None,
+                    initial_state=per_strat_state,
                 )
                 summary_row = _serialize_backtest_result(res, params=merged_params, include_series=False)
                 summary_row["strategy_type"] = strat_key
@@ -1579,6 +2181,16 @@ def create_app(
             auto_sync=req.auto_sync,
         )
 
+        grid_initial_state: dict[str, Any] | None = None
+        grid_strat_key = req.strategy_type.lower().strip()
+        if grid_strat_key in _MACRO_STRATEGY_KEYS:
+            grid_initial_state = await asyncio.to_thread(_build_macro_initial_state, grid_strat_key)
+            if grid_initial_state is None:
+                raise HTTPException(
+                    status_code=400,
+                    detail="本地尚未同步对应的宏观归档数据，无法对该策略执行参数网格寻优。",
+                )
+
         def _exec() -> dict[str, Any]:
             st = db.get_static(sym)
             try:
@@ -1596,6 +2208,7 @@ def create_app(
                     initial_capital=req.capital,
                     slippage_bps=req.slippage_bps,
                     lot_size=st.lot_size if st else None,
+                    initial_state=grid_initial_state,
                 )
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -1623,6 +2236,145 @@ def create_app(
             return payload
 
         return await asyncio.to_thread(_exec)
+
+    @app.post("/api/backtest/portfolio")
+    async def run_portfolio_backtest(req: PortfolioBacktestRequest) -> dict[str, Any]:
+        strat_key = req.strategy_type.lower().strip()
+        if strat_key not in STRATEGY_REGISTRY:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Unknown strategy_type '{req.strategy_type}'. Available: {sorted(STRATEGY_REGISTRY)}",
+            )
+        strat_cls = STRATEGY_REGISTRY[strat_key]
+        if strat_key == "ai_fusion":
+            raise HTTPException(
+                status_code=400,
+                detail="多标的组合回测暂不支持 AI 融合策略，请选择确定性策略（如 300ETF 宏观资金流双引擎）。",
+            )
+        merged_params = {**strat_cls.default_params(), **req.params}
+        if not strat_cls.validate_params(merged_params):
+            raise HTTPException(status_code=400, detail=f"策略参数不合法: {merged_params}")
+
+        port_initial_state: dict[str, Any] | None = None
+        if strat_key in _MACRO_STRATEGY_KEYS:
+            port_initial_state = await asyncio.to_thread(_build_macro_initial_state, strat_key)
+            if port_initial_state is None:
+                raise HTTPException(
+                    status_code=400,
+                    detail="本地尚未同步对应的宏观归档数据（300ETF占比 / M1 / 社融 / 国债利率），请先执行 Tushare 宏观归档同步。",
+                )
+
+        # Deduplicate & merge weights per symbol
+        weight_by_sym: dict[str, float] = {}
+        for item in req.allocations:
+            sym = item.symbol.strip().upper()
+            try:
+                Market.from_symbol(sym)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            weight_by_sym[sym] = weight_by_sym.get(sym, 0.0) + float(item.weight)
+
+        if not weight_by_sym:
+            raise HTTPException(status_code=400, detail="请至少配置一个有效标的。")
+
+        if strat_key == "cross_asset_rotation":
+            prem_map = await asyncio.to_thread(macro_store.get_etf_premium_map, list(weight_by_sym.keys()))
+            if prem_map:
+                port_initial_state = {"etf_premium_by_symbol": prem_map}
+
+        bars_by_symbol: dict[str, list[Bar]] = {}
+        synced_symbols: list[str] = []
+        for sym in weight_by_sym:
+            bars, sync_info = await _load_or_auto_sync_bars(
+                symbol=sym,
+                period=req.period,
+                session=req.session,
+                adjust=req.adjust,
+                start=req.start,
+                end=req.end,
+                days=req.days,
+                auto_sync=req.auto_sync,
+            )
+            bars_by_symbol[sym] = bars
+            if sync_info is not None:
+                synced_symbols.append(sym)
+
+        # Align start to the latest first-bar timestamp across all basket assets so
+        # every leg participates from day 1 with an apples-to-apples weighted benchmark.
+        common_start_ts = max(b[0].timestamp for b in bars_by_symbol.values() if b)
+        for sym, sym_bars in list(bars_by_symbol.items()):
+            aligned = [b for b in sym_bars if b.timestamp >= common_start_ts]
+            if not aligned:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"标的 {sym} 与组合内其它标的在所选区间无重叠交易日。",
+                )
+            bars_by_symbol[sym] = aligned
+
+        def _exec_portfolio() -> dict[str, Any]:
+            allocs: list[PortfolioAllocation] = []
+            strats: dict[str, Any] = {}
+            for sym, w in weight_by_sym.items():
+                st = db.get_static(sym)
+                allocs.append(
+                    PortfolioAllocation(
+                        symbol=sym,
+                        weight=w,
+                        lot_size=st.lot_size if st else None,
+                    )
+                )
+                strats[sym] = create_strategy(strat_key, name=strat_key, params=merged_params)
+
+            engine = PortfolioBacktestEngine(
+                initial_capital=req.capital,
+                slippage_bps=req.slippage_bps,
+                rebalance_days=req.rebalance_days,
+                cash_yield_annual=req.cash_yield_annual,
+            )
+            port_res = engine.run(
+                allocations=allocs,
+                period=req.period,
+                bars_by_symbol=bars_by_symbol,
+                strategies_by_symbol=strats,
+                strategy_label=strat_key,
+                initial_state=port_initial_state,
+                record_indicators=req.include_bars,
+            )
+            payload = _serialize_backtest_result(
+                port_res.backtest,
+                params=merged_params,
+                include_series=True,
+            )
+            bars_payload: dict[str, list[dict[str, Any]]] = {}
+            indicators_payload: dict[str, dict[str, Any]] = {}
+            if req.include_bars:
+                for sym, sym_bars in bars_by_symbol.items():
+                    bars_payload[sym] = [_serialize_bar(b) for b in sym_bars]
+                    sym_inds = port_res.indicators_by_symbol.get(sym) or {}
+                    sym_panes = port_res.indicator_panes_by_symbol.get(sym) or {}
+                    indicators_payload[sym] = {
+                        ind_name: {
+                            "pane": sym_panes.get(ind_name, "sub"),
+                            "points": [{"time": int(ts.timestamp()), "value": val} for ts, val in series],
+                        }
+                        for ind_name, series in sym_inds.items()
+                    }
+            payload["portfolio"] = {
+                "strategy_type": strat_key,
+                "display_name": strat_cls.DISPLAY_NAME or strat_key,
+                "rebalance_days": port_res.rebalance_days,
+                "cash_yield_annual": port_res.cash_yield_annual,
+                "avg_total_exposure_pct": port_res.avg_total_exposure_pct,
+                "final_cash": port_res.final_cash,
+                "final_cash_pct": port_res.final_cash_pct,
+                "assets": [asdict(a) for a in port_res.asset_summaries],
+                "synced_symbols": synced_symbols,
+                "bars_by_symbol": bars_payload,
+                "indicators_by_symbol": indicators_payload,
+            }
+            return payload
+
+        return await asyncio.to_thread(_exec_portfolio)
 
     @app.get("/api/monitor/snapshot")
     async def monitor_snapshot(
@@ -1652,6 +2404,28 @@ def create_app(
                 name=req.name,
                 session=req.session,
             )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/watchlist/batch")
+    async def batch_add_watchlist_symbols(req: WatchlistBatchAddRequest) -> dict[str, Any]:
+        try:
+            res = await asyncio.to_thread(
+                watchlist_svc.add_symbols,
+                [{"symbol": it.symbol, "name": it.name} for it in req.items],
+                session=req.session,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if res["added_count"] == 0 and res["already_exists_count"] == 0 and res["invalid_count"] > 0:
+            reasons = "；".join(item["reason"] for item in res["invalid"][:3])
+            raise HTTPException(status_code=400, detail=reasons)
+        return res
+
+    @app.post("/api/watchlist/batch-remove")
+    async def batch_remove_watchlist_symbols(req: WatchlistBatchRemoveRequest) -> dict[str, Any]:
+        try:
+            return await asyncio.to_thread(watchlist_svc.remove_symbols, req.symbols)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -1706,16 +2480,73 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    # --- Google Drive Cloud Incremental Backup (rclone + macOS launchd, 0 AI) ---
+
+    @app.get("/api/backup/status")
+    async def backup_status(
+        include_remote: bool = Query(default=False, description="是否向 Google Drive 实时查询剩余空间与云端体积"),
+    ) -> dict[str, Any]:
+        return await asyncio.to_thread(backup_svc.get_status, include_remote=include_remote)
+
+    @app.post("/api/backup/run")
+    async def backup_run(req: BackupRunRequest) -> dict[str, Any]:
+        try:
+            if req.background:
+                return await asyncio.to_thread(
+                    backup_svc.start_backup_background,
+                    source="web",
+                    remote=req.remote,
+                    data_only=req.data_only,
+                    mirror=req.mirror,
+                    dry_run=req.dry_run,
+                )
+            return await asyncio.to_thread(
+                backup_svc.run_backup,
+                source="web",
+                remote=req.remote,
+                data_only=req.data_only,
+                mirror=req.mirror,
+                dry_run=req.dry_run,
+            )
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/backup/schedule")
+    async def backup_schedule(req: BackupScheduleRequest) -> dict[str, Any]:
+        try:
+            sched = await asyncio.to_thread(
+                backup_svc.configure_schedule,
+                enabled=req.enabled,
+                interval_hours=req.interval_hours,
+                remote=req.remote,
+                data_only=req.data_only,
+            )
+            return {
+                "schedule": sched,
+                "status": await asyncio.to_thread(backup_svc.get_status, include_remote=False),
+            }
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @app.get("/api/monitor/stream")
     async def monitor_stream(request: Request, interval: float = Query(default=3.0, ge=1.0, le=30.0)) -> StreamingResponse:
         async def _event_gen():
-            while True:
-                if await request.is_disconnected():
-                    break
-                snap = await asyncio.to_thread(_build_monitor_snapshot, 100, 100)
-                payload = json.dumps(snap, ensure_ascii=False)
-                yield f"event: snapshot\ndata: {payload}\n\n"
-                await asyncio.sleep(interval)
+            try:
+                while not shutdown_event.is_set():
+                    if await request.is_disconnected():
+                        break
+                    snap = await asyncio.to_thread(_build_monitor_snapshot, 100, 100)
+                    if shutdown_event.is_set():
+                        break
+                    payload = json.dumps(snap, ensure_ascii=False)
+                    yield f"event: snapshot\ndata: {payload}\n\n"
+                    try:
+                        await asyncio.wait_for(shutdown_event.wait(), timeout=interval)
+                        break
+                    except asyncio.TimeoutError:
+                        pass
+            except asyncio.CancelledError:
+                return
 
         return StreamingResponse(
             _event_gen(),
@@ -1735,7 +2566,7 @@ def create_app(
 
     @app.get("/{full_path:path}", include_in_schema=False)
     async def serve_spa(full_path: str):
-        if full_path.startswith("api/"):
+        if full_path == "api" or full_path.startswith("api/"):
             raise HTTPException(status_code=404, detail="API endpoint not found")
         if index_html.exists():
             candidate = (static_dist / full_path).resolve()

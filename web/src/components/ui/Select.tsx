@@ -1,12 +1,15 @@
 import { type ReactNode, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Check, ChevronDown } from "lucide-react";
+import type { HelpEntry } from "../../lib/glossary";
+import { HelpPopover } from "./HelpPopover";
 
 export interface SelectOption<T extends string = string> {
   value: T;
   label: string;
   hint?: string;
   icon?: ReactNode;
+  help?: HelpEntry;
 }
 
 interface SelectProps<T extends string = string> {
@@ -59,10 +62,10 @@ export function Select<T extends string = string>({
     const viewportW = window.innerWidth;
     const spaceBelow = viewportH - rect.bottom - 12;
     const spaceAbove = rect.top - 12;
-    const estimatedHeight = Math.min(264, options.length * 34 + 12);
+    const estimatedHeight = Math.min(300, options.length * 36 + 12);
     const openUpward = spaceBelow < estimatedHeight && spaceAbove > spaceBelow;
-    const maxHeight = Math.max(120, Math.min(272, openUpward ? spaceAbove : spaceBelow));
-    const menuWidth = Math.max(rect.width, 148);
+    const maxHeight = Math.max(120, Math.min(300, openUpward ? spaceAbove : spaceBelow));
+    const menuWidth = Math.max(rect.width, 168);
     let left = align === "right" ? rect.right - menuWidth : rect.left;
     if (left + menuWidth > viewportW - 8) {
       left = Math.max(8, viewportW - menuWidth - 8);
@@ -88,8 +91,13 @@ export function Select<T extends string = string>({
     if (!open) return;
 
     const handlePointerDown = (e: MouseEvent) => {
-      const target = e.target as Node;
-      if (triggerRef.current?.contains(target) || menuRef.current?.contains(target)) {
+      const target = e.target as Element | null;
+      if (!target) return;
+      if (
+        triggerRef.current?.contains(target) ||
+        menuRef.current?.contains(target) ||
+        target.closest?.('[data-help-popover="true"]')
+      ) {
         return;
       }
       setOpen(false);
@@ -147,7 +155,6 @@ export function Select<T extends string = string>({
     };
   }, [open, options, onChange]);
 
-  // Keep active item visible inside scrollable menu
   useEffect(() => {
     if (!open || activeIdx < 0 || !menuRef.current) return;
     const activeEl = menuRef.current.querySelector<HTMLElement>(`[data-option-idx="${activeIdx}"]`);
@@ -205,7 +212,7 @@ export function Select<T extends string = string>({
               bottom: pos.openUpward ? window.innerHeight - pos.top : undefined,
               left: pos.left,
               minWidth: pos.width,
-              maxWidth: "min(360px, calc(100vw - 16px))",
+              maxWidth: "min(380px, calc(100vw - 16px))",
               maxHeight: pos.maxHeight,
               zIndex: 9999,
             }}
@@ -215,10 +222,10 @@ export function Select<T extends string = string>({
               const isSelected = opt.value === value;
               const isActive = idx === activeIdx;
               return (
-                <button
+                <div
                   key={opt.value}
-                  type="button"
                   role="option"
+                  tabIndex={-1}
                   aria-selected={isSelected}
                   data-option-idx={idx}
                   onMouseEnter={() => setActiveIdx(idx)}
@@ -227,7 +234,7 @@ export function Select<T extends string = string>({
                     setOpen(false);
                     triggerRef.current?.focus();
                   }}
-                  className={`flex w-full items-center justify-between gap-3 rounded-lg px-2.5 py-1.5 text-left text-xs transition cursor-pointer ${
+                  className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition cursor-pointer select-none ${
                     isSelected
                       ? "bg-cyan-500/15 text-cyan-200 font-medium"
                       : isActive
@@ -242,16 +249,19 @@ export function Select<T extends string = string>({
                     {opt.icon}
                     <span className="truncate">{opt.label}</span>
                   </span>
-                  {opt.hint && (
-                    <span
-                      className={`shrink-0 text-[10px] font-mono-num ${
-                        isSelected ? "text-cyan-300/80" : "text-slate-500"
-                      }`}
-                    >
-                      {opt.hint}
-                    </span>
-                  )}
-                </button>
+                  <span className="flex items-center gap-1.5 shrink-0">
+                    {opt.hint && (
+                      <span
+                        className={`text-[10px] font-mono-num ${
+                          isSelected ? "text-cyan-300/80" : "text-slate-500"
+                        }`}
+                      >
+                        {opt.hint}
+                      </span>
+                    )}
+                    {opt.help && <HelpPopover entry={opt.help} size="xs" />}
+                  </span>
+                </div>
               );
             })}
           </div>,

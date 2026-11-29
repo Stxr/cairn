@@ -123,6 +123,45 @@ class StateDatabase:
                     ON symbol_catalog(market);
                 CREATE INDEX IF NOT EXISTS idx_symbol_catalog_code
                     ON symbol_catalog(code);
+
+                CREATE TABLE IF NOT EXISTS ai_analyses (
+                    analysis_id TEXT PRIMARY KEY,
+                    symbol TEXT NOT NULL,
+                    market TEXT NOT NULL,
+                    period TEXT NOT NULL,
+                    session TEXT NOT NULL DEFAULT 'intraday',
+                    provider TEXT NOT NULL,
+                    model TEXT NOT NULL,
+                    thinking_level TEXT NOT NULL DEFAULT 'medium',
+                    verdict TEXT NOT NULL,
+                    verdict_label TEXT NOT NULL DEFAULT '',
+                    confidence REAL NOT NULL DEFAULT 0.5,
+                    sentiment_score REAL NOT NULL DEFAULT 0.0,
+                    headline TEXT NOT NULL DEFAULT '',
+                    base_price REAL,
+                    base_bar_ts TEXT,
+                    support_level REAL,
+                    resistance_level REAL,
+                    recommended_strategy TEXT NOT NULL DEFAULT '',
+                    backtest_top_strategy TEXT NOT NULL DEFAULT '',
+                    backtest_best_return_pct REAL,
+                    payload_json TEXT NOT NULL DEFAULT '{}',
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS user_favorites (
+                    scope TEXT NOT NULL,
+                    item_id TEXT NOT NULL,
+                    sort_order INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY (scope, item_id)
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_user_favorites_scope_order
+                    ON user_favorites(scope, sort_order ASC, created_at ASC);
+
+                CREATE INDEX IF NOT EXISTS idx_ai_analyses_symbol_created
+                    ON ai_analyses(symbol, created_at DESC);
                 """
             )
 
@@ -468,80 +507,124 @@ class StateDatabase:
         *,
         market: str | None = None,
         limit: int = 20,
+        offset: int = 0,
+        exclude_symbols: set[str] | tuple[str, ...] | None = None,
     ) -> list[dict[str, Any]]:
-        """Search cached CN/HK/US symbols by code, symbol, Chinese/English name, or pinyin."""
+        """Search or browse cached CN/HK/US symbols with deterministic offset pagination."""
         q = query.strip()
-        if not q:
-            return []
-        q_upper = q.upper()
-        q_like = f"%{q}%"
-        q_upper_like = f"%{q_upper}%"
-        q_prefix = f"{q}%"
-        q_upper_prefix = f"{q_upper}%"
-        # For HK numeric queries like "00700" also match stripped code "700"
-        q_stripped = q_upper.lstrip("0") or q_upper
+        eff_limit = max(1, min(limit, 200))
+        eff_offset = max(0, int(offset))
 
-        where_parts = [
-            "(symbol LIKE ? OR code LIKE ? OR code = ? OR name_zh LIKE ? OR UPPER(name_en) LIKE ? OR pinyin LIKE ?)"
-        ]
-        params: list[Any] = [q_upper_like, q_upper_like, q_stripped, q_like, q_upper_like, q_upper_like]
+        where_parts: list[str] = []
+        params: list[Any] = []
+
+        if q:
+            q_upper = q.upper()
+            q_like = f"%{q}%"
+            q_upper_like = f"%{q_upper}%"
+            q_prefix = f"{q}%"
+            q_upper_prefix = f"{q_upper}%"
+            # For HK numeric queries like "00700" also match stripped code "700"
+            q_stripped = q_upper.lstrip("0") or q_upper
+            where_parts.append(
+                "(symbol LIKE ? OR code LIKE ? OR code = ? OR name_zh LIKE ? OR UPPER(name_en) LIKE ? OR pinyin LIKE ?)"
+            )
+            params.extend([q_upper_like, q_upper_like, q_stripped, q_like, q_upper_like, q_upper_like])
+
         if market and market.upper() in ("CN", "HK", "US"):
             where_parts.append("market = ?")
             params.append(market.upper())
 
-        sql = f"""
-            SELECT symbol, code, market, name_zh, name_en, pinyin, asset_type, source
-            FROM symbol_catalog
-            WHERE {' AND '.join(where_parts)}
-            ORDER BY
-                CASE
-                    WHEN symbol = ? OR code = ? OR code = ? OR name_zh = ? THEN 0
-                    WHEN pinyin = ? THEN 1
-                    WHEN code LIKE ? OR symbol LIKE ? OR name_zh LIKE ? OR pinyin LIKE ? THEN 2
-                    WHEN UPPER(name_en) LIKE ? THEN 3
-                    ELSE 4
-                END ASC,
-                CASE asset_type
-                    WHEN 'STOCK' THEN 0
-                    WHEN 'ETF' THEN 1
-                    WHEN 'INDEX' THEN 2
-                    ELSE 3
-                END ASC,
-                LENGTH(symbol) ASC,
-                symbol ASC
-            LIMIT ?
-        """
-        params.extend(
-            [
-                q_upper,
-                q_upper,
-                q_stripped,
-                q,
-                q_upper,
-                q_upper_prefix,
-                q_upper_prefix,
-                q_prefix,
-                q_upper_prefix,
-                q_upper_prefix,
-                max(1, min(limit, 100)),
-            ]
-        )
+        excl_list = sorted({s.upper() for s in (exclude_symbols or ()) if s})
+        # SQLite handles thousands of bound params easily; guard only extreme sizes
+        if excl_list and len(excl_list) <= 900:
+            placeholders = ",".join("?" for _ in excl_list)
+            where_parts.append(f"symbol NOT IN ({placeholders})")
+            params.extend(excl_list)
+            post_exclude: set[str] = set()
+        else:
+            post_exclude = set(excl_list)
+
+        where_sql = f"WHERE {' AND '.join(where_parts)}" if where_parts else ""
+
+        if q:
+            sql = f"""
+                SELECT symbol, code, market, name_zh, name_en, pinyin, asset_type, source
+                FROM symbol_catalog
+                {where_sql}
+                ORDER BY
+                    CASE
+                        WHEN symbol = ? OR code = ? OR code = ? OR name_zh = ? THEN 0
+                        WHEN pinyin = ? THEN 1
+                        WHEN code LIKE ? OR symbol LIKE ? OR name_zh LIKE ? OR pinyin LIKE ? THEN 2
+                        WHEN UPPER(name_en) LIKE ? THEN 3
+                        ELSE 4
+                    END ASC,
+                    CASE asset_type
+                        WHEN 'STOCK' THEN 0
+                        WHEN 'ETF' THEN 1
+                        WHEN 'INDEX' THEN 2
+                        ELSE 3
+                    END ASC,
+                    LENGTH(symbol) ASC,
+                    symbol ASC
+                LIMIT ? OFFSET ?
+            """
+            params.extend(
+                [
+                    q_upper,
+                    q_upper,
+                    q_stripped,
+                    q,
+                    q_upper,
+                    q_upper_prefix,
+                    q_upper_prefix,
+                    q_prefix,
+                    q_upper_prefix,
+                    q_upper_prefix,
+                    eff_limit,
+                    eff_offset,
+                ]
+            )
+        else:
+            sql = f"""
+                SELECT symbol, code, market, name_zh, name_en, pinyin, asset_type, source
+                FROM symbol_catalog
+                {where_sql}
+                ORDER BY
+                    CASE asset_type
+                        WHEN 'INDEX' THEN 0
+                        WHEN 'STOCK' THEN 1
+                        WHEN 'ETF' THEN 2
+                        ELSE 3
+                    END ASC,
+                    symbol ASC
+                LIMIT ? OFFSET ?
+            """
+            params.extend([eff_limit, eff_offset])
+
         with self._connect() as conn:
             rows = conn.execute(sql, params).fetchall()
-        return [
-            {
-                "symbol": str(r["symbol"]),
-                "code": str(r["code"]),
-                "market": str(r["market"]),
-                "name": (str(r["name_zh"]) or str(r["name_en"])).strip(),
-                "name_zh": str(r["name_zh"]),
-                "name_en": str(r["name_en"]),
-                "pinyin": str(r["pinyin"]),
-                "asset_type": str(r["asset_type"]),
-                "source": str(r["source"]),
-            }
-            for r in rows
-        ]
+
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            sym = str(r["symbol"])
+            if post_exclude and sym.upper() in post_exclude:
+                continue
+            out.append(
+                {
+                    "symbol": sym,
+                    "code": str(r["code"]),
+                    "market": str(r["market"]),
+                    "name": (str(r["name_zh"]) or str(r["name_en"])).strip(),
+                    "name_zh": str(r["name_zh"]),
+                    "name_en": str(r["name_en"]),
+                    "pinyin": str(r["pinyin"]),
+                    "asset_type": str(r["asset_type"]),
+                    "source": str(r["source"]),
+                }
+            )
+        return out
 
     # --- Corporate Actions ---
 
@@ -751,6 +834,134 @@ class StateDatabase:
             "by_side": by_side,
             "latest_signal_at": latest_row["created_at"] if latest_row else None,
         }
+
+    # --- AI Research Analysis Audit & Accuracy Tracking ---
+
+    def log_ai_analysis(self, record: dict[str, Any]) -> str:
+        """Persist an AI research analysis snapshot for forward accuracy evaluation."""
+        analysis_id = str(record["analysis_id"])
+        created_at = str(record.get("created_at") or datetime.now(timezone.utc).isoformat())
+        payload_json = json.dumps(record.get("payload") or {}, ensure_ascii=False)
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO ai_analyses (
+                    analysis_id, symbol, market, period, session,
+                    provider, model, thinking_level,
+                    verdict, verdict_label, confidence, sentiment_score, headline,
+                    base_price, base_bar_ts, support_level, resistance_level,
+                    recommended_strategy, backtest_top_strategy, backtest_best_return_pct,
+                    payload_json, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    analysis_id,
+                    str(record["symbol"]).upper(),
+                    str(record.get("market") or "UNKNOWN").upper(),
+                    str(record.get("period") or "5m"),
+                    str(record.get("session") or "intraday"),
+                    str(record.get("provider") or ""),
+                    str(record.get("model") or ""),
+                    str(record.get("thinking_level") or ""),
+                    str(record.get("verdict") or "NEUTRAL").upper(),
+                    str(record.get("verdict_label") or ""),
+                    float(record.get("confidence", 0.5) or 0.5),
+                    float(record.get("sentiment_score", 0.0) or 0.0),
+                    str(record.get("headline") or ""),
+                    record.get("base_price"),
+                    record.get("base_bar_ts"),
+                    record.get("support_level"),
+                    record.get("resistance_level"),
+                    str(record.get("recommended_strategy") or ""),
+                    str(record.get("backtest_top_strategy") or ""),
+                    record.get("backtest_best_return_pct"),
+                    payload_json,
+                    created_at,
+                ),
+            )
+        return analysis_id
+
+    def list_ai_analyses(
+        self,
+        *,
+        symbol: str | None = None,
+        period: str | None = None,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        clauses = ["1=1"]
+        params: list[Any] = []
+        if symbol:
+            clauses.append("symbol = ?")
+            params.append(symbol.upper().strip())
+        if period:
+            clauses.append("period = ?")
+            params.append(period.strip())
+        params.append(max(1, min(limit, 500)))
+
+        sql = f"""
+            SELECT analysis_id, symbol, market, period, session,
+                   provider, model, thinking_level,
+                   verdict, verdict_label, confidence, sentiment_score, headline,
+                   base_price, base_bar_ts, support_level, resistance_level,
+                   recommended_strategy, backtest_top_strategy, backtest_best_return_pct,
+                   payload_json, created_at
+            FROM ai_analyses
+            WHERE {' AND '.join(clauses)}
+            ORDER BY created_at DESC
+            LIMIT ?
+        """
+        with self._connect() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            item = dict(r)
+            try:
+                item["payload"] = json.loads(item.pop("payload_json", "{}") or "{}")
+            except json.JSONDecodeError:
+                item["payload"] = {}
+            out.append(item)
+        return out
+
+    # --- User Favorites (persisted in cairn_state.sqlite & included in Google Drive WAL hot backup) ---
+
+    def list_favorites(self, scope: str = "global_markets") -> list[str]:
+        eff_scope = scope.strip() or "global_markets"
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT item_id
+                FROM user_favorites
+                WHERE scope = ?
+                ORDER BY sort_order ASC, created_at ASC
+                """,
+                (eff_scope,),
+            ).fetchall()
+        return [str(r["item_id"]) for r in rows]
+
+    def set_favorites(self, item_ids: list[str], scope: str = "global_markets") -> list[str]:
+        eff_scope = scope.strip() or "global_markets"
+        deduped: list[str] = []
+        seen: set[str] = set()
+        for raw in item_ids:
+            cleaned = str(raw).strip()
+            if not cleaned or cleaned in seen:
+                continue
+            seen.add(cleaned)
+            deduped.append(cleaned)
+
+        now = datetime.now(timezone.utc).isoformat()
+        with self._connect() as conn:
+            conn.execute("DELETE FROM user_favorites WHERE scope = ?", (eff_scope,))
+            if deduped:
+                conn.executemany(
+                    """
+                    INSERT INTO user_favorites (scope, item_id, sort_order, created_at)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    [(eff_scope, item_id, idx, now) for idx, item_id in enumerate(deduped)],
+                )
+        return deduped
 
 
 class AsyncSlidingWindowLimiter:

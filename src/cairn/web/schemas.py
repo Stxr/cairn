@@ -7,6 +7,7 @@ from typing import Any
 from pydantic import BaseModel, Field
 
 from cairn.core.models import AdjustMode, Period, TradeSessionFilter
+from cairn.service.data_sync_service import DataSource
 
 
 class BacktestRunRequest(BaseModel):
@@ -19,6 +20,7 @@ class BacktestRunRequest(BaseModel):
     days: int | None = Field(default=None, ge=1, le=3650, description="未传 start 时向前回溯天数；留空表示使用全部本地缓存")
     capital: float = Field(default=100_000.0, gt=0)
     slippage_bps: float = Field(default=2.0, ge=0.0, le=500.0)
+    cash_yield_annual: float = Field(default=0.0, ge=0.0, le=0.2, description="空仓闲置资金年化收益率（如 0.02 表示 2% 货基）")
     adjust: AdjustMode = AdjustMode.FORWARD
     session: TradeSessionFilter = TradeSessionFilter.INTRADAY
     include_bars: bool = True
@@ -39,8 +41,10 @@ class BacktestBatchRequest(BaseModel):
     days: int | None = Field(default=None, ge=1, le=3650)
     capital: float = Field(default=100_000.0, gt=0)
     slippage_bps: float = Field(default=2.0, ge=0.0, le=500.0)
+    cash_yield_annual: float = Field(default=0.0, ge=0.0, le=0.2, description="空仓闲置资金年化收益率（如 0.02 表示 2% 货基）")
     adjust: AdjustMode = AdjustMode.FORWARD
     session: TradeSessionFilter = TradeSessionFilter.INTRADAY
+    include_bars: bool = True
     auto_sync: bool = True
 
 
@@ -61,8 +65,10 @@ class BacktestCompareStrategiesRequest(BaseModel):
     days: int | None = Field(default=None, ge=1, le=3650)
     capital: float = Field(default=100_000.0, gt=0)
     slippage_bps: float = Field(default=2.0, ge=0.0, le=500.0)
+    cash_yield_annual: float = Field(default=0.0, ge=0.0, le=0.2, description="空仓闲置资金年化收益率（如 0.02 表示 2% 货基）")
     adjust: AdjustMode = AdjustMode.FORWARD
     session: TradeSessionFilter = TradeSessionFilter.INTRADAY
+    include_bars: bool = True
     auto_sync: bool = True
     ai_model: str | None = None
     ai_thinking_level: str | None = None
@@ -83,8 +89,33 @@ class GridSearchRequest(BaseModel):
     days: int | None = Field(default=None, ge=1, le=3650)
     capital: float = Field(default=100_000.0, gt=0)
     slippage_bps: float = Field(default=2.0, ge=0.0, le=500.0)
+    cash_yield_annual: float = Field(default=0.0, ge=0.0, le=0.2, description="空仓闲置资金年化收益率（如 0.02 表示 2% 货基）")
     adjust: AdjustMode = AdjustMode.FORWARD
     session: TradeSessionFilter = TradeSessionFilter.INTRADAY
+    include_bars: bool = True
+    auto_sync: bool = True
+
+
+class PortfolioAllocationItem(BaseModel):
+    symbol: str = Field(..., min_length=3, description="如 510300.SH / 159915.SZ / 588000.SH")
+    weight: float = Field(..., gt=0.0, le=100.0, description="配置权重（系统自动归一化）")
+
+
+class PortfolioBacktestRequest(BaseModel):
+    allocations: list[PortfolioAllocationItem] = Field(..., min_length=1, max_length=12)
+    period: Period = Period.DAY
+    strategy_type: str = "etf_flow_regime"
+    params: dict[str, Any] = Field(default_factory=dict)
+    rebalance_days: int = Field(default=60, ge=0, le=365, description="周期再平衡间隔交易日数（0 表示仅信号驱动）")
+    cash_yield_annual: float = Field(default=0.02, ge=0.0, le=0.2, description="空仓闲置资金年化收益率（如 0.02 表示 2% 货基）")
+    start: str | None = None
+    end: str | None = None
+    days: int | None = Field(default=None, ge=1, le=5500, description="未传 start 时向前回溯天数；留空表示全部共同历史")
+    capital: float = Field(default=100_000.0, gt=0)
+    slippage_bps: float = Field(default=3.0, ge=0.0, le=500.0)
+    adjust: AdjustMode = AdjustMode.FORWARD
+    session: TradeSessionFilter = TradeSessionFilter.INTRADAY
+    include_bars: bool = True
     auto_sync: bool = True
 
 
@@ -96,6 +127,10 @@ class SyncRequest(BaseModel):
     end: str | None = None
     session: TradeSessionFilter = TradeSessionFilter.INTRADAY
     force_refresh: bool = False
+    source: DataSource = Field(
+        default=DataSource.AUTO,
+        description="数据源路由: auto（默认智能路由）| longbridge | tushare",
+    )
 
 
 class OAuthStartRequest(BaseModel):
@@ -136,6 +171,7 @@ class AiAnalyzeRequest(BaseModel):
     session: TradeSessionFilter = TradeSessionFilter.INTRADAY
     adjust: AdjustMode = AdjustMode.FORWARD
     auto_sync: bool = True
+    run_backtest: bool = Field(default=True, description="自动对全部内置确定性策略执行本地回测验证并注入研判上下文")
     model: str | None = Field(default=None, description="可选覆盖默认 AI 模型")
     thinking_level: str | None = Field(default=None, description="可选覆盖推理思考档位: low | medium | high | off")
     force_refresh_news: bool = False
@@ -155,3 +191,57 @@ class WatchlistAddRequest(BaseModel):
     symbol: str = Field(..., min_length=3, description="如 700.HK / AAPL.US / 600519.SH")
     name: str = Field(default="", description="可选显示名称；留空自动从本地目录/元数据补全")
     session: TradeSessionFilter | None = Field(default=None, description="可选交易时段覆写: intraday | all")
+
+
+class WatchlistBatchItem(BaseModel):
+    symbol: str = Field(..., min_length=1, description="如 700.HK / AAPL.US / 600519.SH")
+    name: str = Field(default="", description="可选显示名称")
+
+
+class WatchlistBatchAddRequest(BaseModel):
+    items: list[WatchlistBatchItem] = Field(..., min_length=1, max_length=200)
+    session: TradeSessionFilter | None = Field(default=None, description="可选交易时段覆写: intraday | all")
+
+
+class WatchlistBatchRemoveRequest(BaseModel):
+    symbols: list[str] = Field(..., min_length=1, max_length=500)
+
+
+class BackupRunRequest(BaseModel):
+    remote: str | None = Field(default=None, description="可选覆盖 rclone 目标路径，如 gdrive:cairn-backup")
+    data_only: bool = Field(default=False, description="仅备份 ~/.cairn/data（不含 config 和 reports）")
+    mirror: bool = Field(default=False, description="使用 rclone sync 镜像删除远端多余文件（默认 copy 安全增量）")
+    dry_run: bool = Field(default=False, description="仅预演变更，不实际上传")
+    background: bool = Field(default=True, description="后台异步执行，立即返回（推荐 Web 端保持 true）")
+
+
+class BackupScheduleRequest(BaseModel):
+    enabled: bool = Field(..., description="是否开启自动定时增量同步")
+    interval_hours: int = Field(default=6, description="定时间隔小时数（支持 1 / 2 / 4 / 6 / 12 / 24）")
+    remote: str | None = Field(default=None, description="可选覆盖目标路径")
+    data_only: bool = Field(default=False, description="定时任务是否仅备份 data/")
+
+
+class GlobalFavoritesUpdateRequest(BaseModel):
+    items: list[str] = Field(default_factory=list, max_length=200)
+
+
+class OpsRepairGapsRequest(BaseModel):
+    lookback_days: int = Field(default=14, ge=1, le=90)
+    market: str | None = Field(default=None, description="可选市场过滤: CN | HK | US")
+    max_retries: int = Field(default=15, ge=0, le=30)
+    background: bool = Field(default=True, description="后台异步执行，立即返回")
+
+
+class OpsSyncDailyRequest(BaseModel):
+    markets: list[str] | None = Field(default=None, description="可选市场列表，如 ['CN', 'HK'] 或 ['US']")
+    max_retries: int = Field(default=15, ge=0, le=30)
+    background: bool = Field(default=True, description="后台异步执行，立即返回")
+
+
+class OpsScheduleRequest(BaseModel):
+    enabled: bool = Field(..., description="true=安装/刷新定时任务，false=卸载")
+    apac: str = Field(default="16:45", description="亚太 (CN/HK) 盘后增量时间 HH:MM")
+    us: str = Field(default="06:45", description="美股 (US) 盘后增量时间 HH:MM")
+    gap_check: str = Field(default="07:30", description="每日 1m 缺口巡检补全时间 HH:MM")
+    max_retries: int = Field(default=15, ge=0, le=30)

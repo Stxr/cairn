@@ -15,10 +15,14 @@ import {
   type UTCTimestamp,
 } from "lightweight-charts";
 import { Eye, EyeOff, Maximize2 } from "lucide-react";
+import { formatInTimeZone } from "../../lib/date";
+import { getIndicatorHelp } from "../../lib/glossary";
 import type { BarPoint, FillRecord, IndicatorSeriesData } from "../../types/api";
+import { HelpPopover } from "../ui/HelpPopover";
 
 const EMPTY_FILLS: FillRecord[] = [];
 const EMPTY_INDICATORS: Record<string, IndicatorSeriesData> = {};
+const VOL_SERIES_KEY = "__vol__";
 
 interface KlineChartProps {
   symbol: string;
@@ -30,6 +34,7 @@ interface KlineChartProps {
   indicators?: Record<string, IndicatorSeriesData>;
   focusTime?: number | null;
   height?: number;
+  showVolume?: boolean;
 }
 
 const OVERLAY_COLORS = [
@@ -38,23 +43,75 @@ const OVERLAY_COLORS = [
   "#a78bfa", // violet
   "#2dd4bf", // teal
   "#fb7185", // rose
+  "#eab308", // yellow
 ];
 
-function formatBarTime(epochSec: number, tz?: string): string {
-  const d = new Date(epochSec * 1000);
-  try {
-    return new Intl.DateTimeFormat("zh-CN", {
-      timeZone: tz,
-      year: "numeric",
-      month: "2-digit",
-      day: "2-digit",
-      hour: "2-digit",
-      minute: "2-digit",
-      hour12: false,
-    }).format(d);
-  } catch {
-    return d.toISOString().slice(0, 16).replace("T", " ");
+const SUB_COLORS = ["#c084fc", "#38bdf8", "#f59e0b", "#2dd4bf", "#f472b6"];
+
+function inferSubGroup(name: string, explicitGroup?: string): string {
+  if (explicitGroup) return explicitGroup.toLowerCase();
+  const low = name.toLowerCase();
+  if (low.startsWith("macd")) return "macd";
+  if (low.startsWith("kdj")) return "kdj";
+  if (low.startsWith("rsi")) return "rsi";
+  if (low.startsWith("mfi")) return "mfi";
+  if (low.startsWith("rvol") || low === "vol_ratio") return "rvol";
+  if (low.startsWith("cmf")) return "cmf";
+  if (low.startsWith("obv")) return "obv";
+  return low;
+}
+
+function subGroupLabel(group: string): string {
+  switch (group) {
+    case "macd":
+      return "MACD";
+    case "kdj":
+      return "KDJ";
+    case "rsi":
+      return "RSI";
+    case "mfi":
+      return "MFI";
+    case "rvol":
+      return "量比";
+    case "cmf":
+      return "CMF";
+    case "obv":
+      return "OBV";
+    default:
+      return group.toUpperCase();
   }
+}
+
+function formatBarTime(epochSec: number, tz?: string): string {
+  return formatInTimeZone(epochSec, tz, "YYYY/MM/DD HH:mm");
+}
+
+function formatIndicatorVal(name: string, val: number): string {
+  const low = name.toLowerCase();
+  if (low.startsWith("vol_ma")) {
+    if (Math.abs(val) >= 1_000_000) return `${(val / 1_000_000).toFixed(2)}M`;
+    if (Math.abs(val) >= 1_000) return `${(val / 1_000).toFixed(1)}K`;
+    return val.toFixed(0);
+  }
+  if (Math.abs(val) >= 1000) return val.toFixed(2);
+  if (Math.abs(val) >= 10) return val.toFixed(2);
+  return val.toFixed(3);
+}
+
+interface HoverState {
+  bar: BarPoint;
+  x: number;
+  y: number;
+  chartW: number;
+  chartH: number;
+}
+
+function formatCompactVolume(vol: number): string {
+  const abs = Math.abs(vol);
+  if (abs >= 1_000_000_000) return `${(vol / 1_000_000_000).toFixed(2)}B`;
+  if (abs >= 1_000_000) return `${(vol / 1_000_000).toFixed(2)}M`;
+  if (abs >= 1_000) return `${(vol / 1_000).toFixed(1)}K`;
+  return vol.toLocaleString();
 }
 
 export function KlineChart({
@@ -66,7 +123,8 @@ export function KlineChart({
   fills = EMPTY_FILLS,
   indicators = EMPTY_INDICATORS,
   focusTime = null,
-  height = 500,
+  height = 460,
+  showVolume = true,
 }: KlineChartProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const chartRef = useRef<IChartApi | null>(null);
@@ -74,11 +132,21 @@ export function KlineChart({
   const savedRangeRef = useRef<LogicalRange | null>(null);
   const [showMarkers, setShowMarkers] = useState(true);
   const [showIndicators, setShowIndicators] = useState(true);
-  const [hoverBar, setHoverBar] = useState<BarPoint | null>(null);
+  const [hiddenSeries, setHiddenSeries] = useState<Set<string>>(() => new Set());
+  const [hoverState, setHoverState] = useState<HoverState | null>(null);
 
   const firstBarTime = bars.length > 0 ? bars[0].time : "";
   const lastBarTime = bars.length > 0 ? bars[bars.length - 1].time : "";
   const seriesKey = `${symbol}|${period}|${bars.length}|${firstBarTime}|${lastBarTime}`;
+
+  const toggleSeries = (name: string) => {
+    setHiddenSeries((prev) => {
+      const next = new Set(prev);
+      if (next.has(name)) next.delete(name);
+      else next.add(name);
+      return next;
+    });
+  };
 
   const barMap = useMemo(() => {
     const map = new Map<number, BarPoint>();
@@ -86,24 +154,110 @@ export function KlineChart({
     return map;
   }, [bars]);
 
+  // O(1) lookup of any indicator's value at any bar timestamp (plus fallback latest value)
+  const { indicatorValueMap, indicatorLatestMap } = useMemo(() => {
+    const valMap = new Map<string, Map<number, number>>();
+    const latestMap = new Map<string, number>();
+    for (const [name, data] of Object.entries(indicators)) {
+      if (!data.points.length) continue;
+      const pts = new Map<number, number>();
+      for (const p of data.points) pts.set(p.time, p.value);
+      valMap.set(name, pts);
+      latestMap.set(name, data.points[data.points.length - 1].value);
+    }
+    return { indicatorValueMap: valMap, indicatorLatestMap: latestMap };
+  }, [indicators]);
+
   const indicatorEntries = useMemo(() => Object.entries(indicators), [indicators]);
+
   const mainIndicators = useMemo(
     () => indicatorEntries.filter(([, v]) => v.pane === "main" && v.points.length > 0),
     [indicatorEntries]
   );
-  const subIndicators = useMemo(
-    () => indicatorEntries.filter(([, v]) => v.pane === "sub" && v.points.length > 0),
+
+  const volumeIndicators = useMemo(
+    () => indicatorEntries.filter(([, v]) => v.pane === "volume" && v.points.length > 0),
     [indicatorEntries]
   );
 
-  const activeBar = hoverBar ?? (bars.length > 0 ? bars[bars.length - 1] : null);
+  const subGroups = useMemo(() => {
+    const map = new Map<string, [string, IndicatorSeriesData][]>();
+    for (const entry of indicatorEntries) {
+      const [name, data] = entry;
+      if (data.pane !== "sub" || data.points.length === 0) continue;
+      const g = inferSubGroup(name, data.group);
+      const list = map.get(g) ?? [];
+      list.push(entry);
+      map.set(g, list);
+    }
+    return Array.from(map.entries());
+  }, [indicatorEntries]);
+
+  // Consistent color map for every indicator (shared by chart series, legend chips, and crosshair HUD)
+  const colorMap = useMemo(() => {
+    const map = new Map<string, string>();
+    mainIndicators.forEach(([name, data], idx) => {
+      map.set(name, data.color || OVERLAY_COLORS[idx % OVERLAY_COLORS.length]);
+    });
+    volumeIndicators.forEach(([name, data], idx) => {
+      map.set(name, data.color || OVERLAY_COLORS[(idx + 1) % OVERLAY_COLORS.length]);
+    });
+    subGroups.forEach(([, entries]) => {
+      entries.forEach(([name, data], idx) => {
+        map.set(name, data.color || SUB_COLORS[idx % SUB_COLORS.length]);
+      });
+    });
+    return map;
+  }, [mainIndicators, volumeIndicators, subGroups]);
+
+  const effectiveShowVolume = showVolume && !hiddenSeries.has(VOL_SERIES_KEY);
+
+  const visibleMainIndicators = useMemo(
+    () => (showIndicators ? mainIndicators.filter(([name]) => !hiddenSeries.has(name)) : []),
+    [showIndicators, mainIndicators, hiddenSeries]
+  );
+
+  const visibleVolumeIndicators = useMemo(
+    () =>
+      showIndicators && effectiveShowVolume
+        ? volumeIndicators.filter(([name]) => !hiddenSeries.has(name))
+        : [],
+    [showIndicators, effectiveShowVolume, volumeIndicators, hiddenSeries]
+  );
+
+  const visibleSubGroups = useMemo(() => {
+    if (!showIndicators) return [];
+    const out: [string, [string, IndicatorSeriesData][]][] = [];
+    for (const [group, entries] of subGroups) {
+      const vis = entries.filter(([name]) => !hiddenSeries.has(name));
+      if (vis.length > 0) out.push([group, vis]);
+    }
+    return out;
+  }, [showIndicators, subGroups, hiddenSeries]);
+
+  const visibleIndicatorCount =
+    visibleMainIndicators.length +
+    visibleVolumeIndicators.length +
+    visibleSubGroups.reduce((sum, [, e]) => sum + e.length, 0);
+
+  const activeBar = hoverState?.bar ?? (bars.length > 0 ? bars[bars.length - 1] : null);
+  const hoverTime = hoverState?.bar.time ?? null;
+
+  const getDisplayIndicatorVal = (name: string): number | undefined => {
+    if (hoverTime !== null) {
+      return indicatorValueMap.get(name)?.get(hoverTime);
+    }
+    return indicatorLatestMap.get(name);
+  };
 
   useEffect(() => {
     const el = containerRef.current;
     if (!el || bars.length === 0) return;
 
-    const hasSubPane = showIndicators && subIndicators.length > 0;
-    const totalHeight = hasSubPane ? Math.max(height, 540) : height;
+    const volPaneIndex = effectiveShowVolume ? 1 : -1;
+    const subPaneStartIndex = effectiveShowVolume ? 2 : 1;
+    const extraSubHeight = visibleSubGroups.length * 108;
+    const totalHeight = Math.max(height, 360) + (effectiveShowVolume ? 88 : 0) + extraSubHeight;
 
     const chart = createChart(el, {
       width: el.clientWidth,
@@ -181,40 +335,40 @@ export function KlineChart({
       }))
     );
 
-    // Main overlays on Pane 0
-    if (showIndicators) {
-      mainIndicators.forEach(([name, data], idx) => {
-        const lowerName = name.toLowerCase();
-        const isBandEdge =
-          lowerName.includes("upper") ||
-          lowerName.includes("lower") ||
-          lowerName.startsWith("orb_") ||
-          lowerName.startsWith("dc_");
-        const color = OVERLAY_COLORS[idx % OVERLAY_COLORS.length];
-        const line = chart.addSeries(
-          LineSeries,
-          {
-            color,
-            lineWidth: isBandEdge ? 1 : 2,
-            lineStyle: isBandEdge ? LineStyle.Dashed : LineStyle.Solid,
-            priceLineVisible: false,
-            lastValueVisible: true,
-            title: name.toUpperCase(),
-          },
-          0
-        );
-        line.setData(
-          data.points.map((p) => ({
-            time: p.time as UTCTimestamp,
-            value: p.value,
-          }))
-        );
-      });
-    }
+    // Main overlays on Pane 0 (hide static right-axis clutter; live crosshair values show in legend + tooltip!)
+    visibleMainIndicators.forEach(([name, data]) => {
+      const lowerName = name.toLowerCase();
+      const isBandEdge =
+        lowerName.includes("upper") ||
+        lowerName.includes("lower") ||
+        lowerName.startsWith("orb_") ||
+        lowerName.startsWith("dc_");
+      const color = colorMap.get(name) ?? "#38bdf8";
+      const line = chart.addSeries(
+        LineSeries,
+        {
+          color,
+          lineWidth: isBandEdge ? 1 : 2,
+          lineStyle: isBandEdge ? LineStyle.Dashed : LineStyle.Solid,
+          priceLineVisible: false,
+          lastValueVisible: false,
+          crosshairMarkerVisible: true,
+          crosshairMarkerRadius: 3,
+          title: "",
+        },
+        0
+      );
+      line.setData(
+        data.points.map((p) => ({
+          time: p.time as UTCTimestamp,
+          value: p.value,
+        }))
+      );
+    });
 
     // Trade execution markers on Pane 0
     if (showMarkers && fills.length > 0) {
-      const sortedFills = [...fills].sort((a, b) => a.time - b.time);
+      const sortedFills = fills.toSorted((a, b) => a.time - b.time);
       const markers: SeriesMarker<Time>[] = sortedFills.map((f) => ({
         time: f.time as UTCTimestamp,
         position: f.side === "BUY" ? "belowBar" : "aboveBar",
@@ -225,37 +379,94 @@ export function KlineChart({
       createSeriesMarkers(candleSeries, markers);
     }
 
-    // Pane 1: Volume Histogram
-    const volumeSeries = chart.addSeries(
-      HistogramSeries,
-      {
-        priceFormat: { type: "volume" },
-        priceLineVisible: false,
-        lastValueVisible: false,
-      },
-      1
-    );
-    volumeSeries.setData(
-      bars.map((b) => ({
-        time: b.time as UTCTimestamp,
-        value: b.volume,
-        color: b.close >= b.open ? "rgba(16, 185, 129, 0.42)" : "rgba(244, 63, 94, 0.42)",
-      }))
-    );
+    // Pane 1 (optional): Volume Histogram + Volume MAs
+    if (effectiveShowVolume && volPaneIndex >= 0) {
+      const volumeSeries = chart.addSeries(
+        HistogramSeries,
+        {
+          priceFormat: { type: "volume" },
+          priceLineVisible: false,
+          lastValueVisible: false,
+        },
+        volPaneIndex
+      );
+      volumeSeries.setData(
+        bars.map((b) => ({
+          time: b.time as UTCTimestamp,
+          value: b.volume,
+          color: b.close >= b.open ? "rgba(16, 185, 129, 0.42)" : "rgba(244, 63, 94, 0.42)",
+        }))
+      );
 
-    // Pane 2: Sub-pane oscillator (RSI / vol_ratio)
-    if (hasSubPane) {
-      subIndicators.forEach(([name, data], idx) => {
+      visibleVolumeIndicators.forEach(([name, data]) => {
+        const line = chart.addSeries(
+          LineSeries,
+          {
+            color: colorMap.get(name) ?? "#f59e0b",
+            lineWidth: 1,
+            priceFormat: { type: "volume" },
+            priceLineVisible: false,
+            lastValueVisible: false,
+            title: "",
+          },
+          volPaneIndex
+        );
+        line.setData(
+          data.points.map((p) => ({
+            time: p.time as UTCTimestamp,
+            value: p.value,
+          }))
+        );
+      });
+    }
+
+    // Pane 2+: Independent Sub-panes per Oscillator Group
+    visibleSubGroups.forEach(([group, entries], groupIdx) => {
+      const paneIdx = subPaneStartIndex + groupIdx;
+      let priceLinesAttached = false;
+
+      entries.forEach(([name, data]) => {
+        if (data.series_type === "histogram") {
+          const hist = chart.addSeries(
+            HistogramSeries,
+            {
+              priceLineVisible: false,
+              lastValueVisible: false,
+              title: "",
+            },
+            paneIdx
+          );
+          hist.setData(
+            data.points.map((p) => ({
+              time: p.time as UTCTimestamp,
+              value: p.value,
+              color: p.value >= 0 ? "rgba(16, 185, 129, 0.72)" : "rgba(244, 63, 94, 0.72)",
+            }))
+          );
+          if (!priceLinesAttached && group === "macd") {
+            priceLinesAttached = true;
+            hist.createPriceLine({
+              price: 0,
+              color: "rgba(148, 163, 184, 0.35)",
+              lineWidth: 1,
+              lineStyle: LineStyle.Dashed,
+              axisLabelVisible: true,
+              title: "0",
+            });
+          }
+          return;
+        }
+
         const subLine = chart.addSeries(
           LineSeries,
           {
-            color: idx === 0 ? "#c084fc" : "#38bdf8",
+            color: colorMap.get(name) ?? "#c084fc",
             lineWidth: 2,
             priceLineVisible: false,
-            lastValueVisible: true,
-            title: name.toUpperCase(),
+            lastValueVisible: false,
+            title: "",
           },
-          2
+          paneIdx
         );
         subLine.setData(
           data.points.map((p) => ({
@@ -263,74 +474,95 @@ export function KlineChart({
             value: p.value,
           }))
         );
-        const lowerSub = name.toLowerCase();
-        if (lowerSub.startsWith("rsi")) {
-          subLine.createPriceLine({
-            price: 70,
-            color: "rgba(244, 63, 94, 0.45)",
-            lineWidth: 1,
-            lineStyle: LineStyle.Dashed,
-            axisLabelVisible: true,
-            title: "70",
-          });
-          subLine.createPriceLine({
-            price: 30,
-            color: "rgba(16, 185, 129, 0.45)",
-            lineWidth: 1,
-            lineStyle: LineStyle.Dashed,
-            axisLabelVisible: true,
-            title: "30",
-          });
-        } else if (lowerSub.startsWith("mfi")) {
-          subLine.createPriceLine({
-            price: 80,
-            color: "rgba(244, 63, 94, 0.45)",
-            lineWidth: 1,
-            lineStyle: LineStyle.Dashed,
-            axisLabelVisible: true,
-            title: "80",
-          });
-          subLine.createPriceLine({
-            price: 20,
-            color: "rgba(16, 185, 129, 0.45)",
-            lineWidth: 1,
-            lineStyle: LineStyle.Dashed,
-            axisLabelVisible: true,
-            title: "20",
-          });
-        } else if (lowerSub === "cmf") {
-          subLine.createPriceLine({
-            price: 0,
-            color: "rgba(148, 163, 184, 0.4)",
-            lineWidth: 1,
-            lineStyle: LineStyle.Dashed,
-            axisLabelVisible: true,
-            title: "0",
-          });
+
+        if (!priceLinesAttached) {
+          if (group === "rsi") {
+            priceLinesAttached = true;
+            subLine.createPriceLine({
+              price: 70,
+              color: "rgba(244, 63, 94, 0.45)",
+              lineWidth: 1,
+              lineStyle: LineStyle.Dashed,
+              axisLabelVisible: true,
+              title: "70",
+            });
+            subLine.createPriceLine({
+              price: 30,
+              color: "rgba(16, 185, 129, 0.45)",
+              lineWidth: 1,
+              lineStyle: LineStyle.Dashed,
+              axisLabelVisible: true,
+              title: "30",
+            });
+          } else if (group === "mfi" || group === "kdj") {
+            priceLinesAttached = true;
+            subLine.createPriceLine({
+              price: 80,
+              color: "rgba(244, 63, 94, 0.45)",
+              lineWidth: 1,
+              lineStyle: LineStyle.Dashed,
+              axisLabelVisible: true,
+              title: "80",
+            });
+            subLine.createPriceLine({
+              price: 20,
+              color: "rgba(16, 185, 129, 0.45)",
+              lineWidth: 1,
+              lineStyle: LineStyle.Dashed,
+              axisLabelVisible: true,
+              title: "20",
+            });
+          } else if (group === "cmf" || group === "macd") {
+            priceLinesAttached = true;
+            subLine.createPriceLine({
+              price: 0,
+              color: "rgba(148, 163, 184, 0.4)",
+              lineWidth: 1,
+              lineStyle: LineStyle.Dashed,
+              axisLabelVisible: true,
+              title: "0",
+            });
+          } else if (group === "rvol") {
+            priceLinesAttached = true;
+            subLine.createPriceLine({
+              price: 1.5,
+              color: "rgba(245, 158, 11, 0.45)",
+              lineWidth: 1,
+              lineStyle: LineStyle.Dashed,
+              axisLabelVisible: true,
+              title: "1.5x",
+            });
+            subLine.createPriceLine({
+              price: 1.0,
+              color: "rgba(148, 163, 184, 0.35)",
+              lineWidth: 1,
+              lineStyle: LineStyle.Dotted,
+              axisLabelVisible: true,
+              title: "1.0x",
+            });
+          }
         }
       });
-    }
+    });
 
     // Configure pane heights proportionally
     const panes = chart.panes();
-    if (panes.length >= 2) {
-      panes[1].setHeight(92);
+    if (effectiveShowVolume && panes.length >= 2) {
+      panes[1].setHeight(88);
     }
-    if (panes.length >= 3) {
-      panes[2].setHeight(110);
+    for (let i = subPaneStartIndex; i < panes.length; i++) {
+      panes[i].setHeight(106);
     }
 
-    // Preserve user zoom/pan when rebuilding the same series (e.g. toggling indicators/markers or adjust mode);
-    // otherwise initialize to last ~240 bars for intraday clarity, or fit all if smaller.
     const isSameSeries = lastSeriesKeyRef.current === seriesKey;
     lastSeriesKeyRef.current = seriesKey;
     if (isSameSeries && savedRangeRef.current) {
       chart.timeScale().setVisibleLogicalRange(savedRangeRef.current);
     } else {
       savedRangeRef.current = null;
-      if (bars.length > 260) {
+      if (bars.length > 265) {
         chart.timeScale().setVisibleLogicalRange({
-          from: bars.length - 240,
+          from: bars.length - 252,
           to: bars.length + 6,
         });
       } else {
@@ -339,12 +571,28 @@ export function KlineChart({
     }
 
     chart.subscribeCrosshairMove((param) => {
-      if (!param.time || typeof param.time !== "number") {
-        setHoverBar((prev) => (prev === null ? prev : null));
+      if (!param.time || typeof param.time !== "number" || !param.point) {
+        setHoverState((prev) => (prev === null ? prev : null));
         return;
       }
       const found = barMap.get(param.time) ?? null;
-      setHoverBar((prev) => (prev?.time === found?.time ? prev : found));
+      if (!found) {
+        setHoverState((prev) => (prev === null ? prev : null));
+        return;
+      }
+      const x = param.point.x;
+      const y = param.point.y;
+      if (x < 0 || y < 0 || x > el.clientWidth || y > totalHeight) {
+        setHoverState((prev) => (prev === null ? prev : null));
+        return;
+      }
+      setHoverState({
+        bar: found,
+        x,
+        y,
+        chartW: el.clientWidth,
+        chartH: totalHeight,
+      });
     });
 
     const observer = new ResizeObserver((entries) => {
@@ -365,7 +613,20 @@ export function KlineChart({
       chart.remove();
       chartRef.current = null;
     };
-  }, [seriesKey, bars, fills, mainIndicators, subIndicators, showIndicators, showMarkers, timezone, height, barMap]);
+  }, [
+    seriesKey,
+    bars,
+    fills,
+    visibleMainIndicators,
+    visibleVolumeIndicators,
+    visibleSubGroups,
+    effectiveShowVolume,
+    showMarkers,
+    timezone,
+    height,
+    barMap,
+    colorMap,
+  ]);
 
   // Smooth jump to clicked trade/signal timestamp
   useEffect(() => {
@@ -384,26 +645,87 @@ export function KlineChart({
       ? ((activeBar.close - activeBar.open) / activeBar.open) * 100
       : 0;
 
+  const hasLegendItems =
+    showVolume || mainIndicators.length > 0 || volumeIndicators.length > 0 || subGroups.length > 0;
+
+  // Floating crosshair tooltip data (visible indicators at the hovered vertical line)
+  const tooltipIndicators = useMemo(() => {
+    if (!hoverState) return [];
+    const list: { name: string; label: string; color: string; value: number }[] = [];
+    for (const [name] of visibleMainIndicators) {
+      const val = indicatorValueMap.get(name)?.get(hoverState.bar.time);
+      if (val !== undefined) {
+        list.push({
+          name,
+          label: name.toUpperCase(),
+          color: colorMap.get(name) ?? "#38bdf8",
+          value: val,
+        });
+      }
+    }
+    for (const [name] of visibleVolumeIndicators) {
+      const val = indicatorValueMap.get(name)?.get(hoverState.bar.time);
+      if (val !== undefined) {
+        list.push({
+          name,
+          label: name.toUpperCase(),
+          color: colorMap.get(name) ?? "#f59e0b",
+          value: val,
+        });
+      }
+    }
+    for (const [, entries] of visibleSubGroups) {
+      for (const [name] of entries) {
+        const val = indicatorValueMap.get(name)?.get(hoverState.bar.time);
+        if (val !== undefined) {
+          list.push({
+            name,
+            label: name.toUpperCase(),
+            color: colorMap.get(name) ?? "#c084fc",
+            value: val,
+          });
+        }
+      }
+    }
+    return list;
+  }, [
+    hoverState,
+    visibleMainIndicators,
+    visibleVolumeIndicators,
+    visibleSubGroups,
+    indicatorValueMap,
+    colorMap,
+  ]);
+
+  // Smart left/right positioning for crosshair tooltip so it never covers the hovered candle
+  const tooltipStyle = useMemo(() => {
+    if (!hoverState) return null;
+    const tipWidth = 212;
+    const estHeight = 112 + tooltipIndicators.length * 18;
+    const placeLeft = hoverState.x > hoverState.chartW * 0.58;
+    const left = placeLeft
+      ? Math.max(10, hoverState.x - tipWidth - 18)
+      : Math.min(hoverState.chartW - tipWidth - 76, hoverState.x + 18);
+    const top = Math.max(10, Math.min(hoverState.y - 24, hoverState.chartH - estHeight - 12));
+    return { left, top, width: tipWidth };
+  }, [hoverState, tooltipIndicators.length]);
+
   return (
     <div className="relative flex flex-col rounded-xl border border-slate-800/80 bg-[#0b1120] overflow-hidden">
-      {/* Top Legend & Controls HUD */}
-      <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 border-b border-slate-800/70 bg-slate-900/50">
-        <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs">
-          <div className="flex items-center gap-2">
+      {/* Top Legend & Controls HUD — strictly single-line flex-nowrap so hover digit width never shifts chart height */}
+      <div className="flex items-center justify-between gap-3 px-4 h-11 border-b border-slate-800/70 bg-slate-900/50">
+        <div className="flex items-center gap-x-3.5 min-w-0 flex-1 overflow-x-auto whitespace-nowrap text-xs">
+          <div className="flex items-center gap-2 shrink-0">
             <span className="font-semibold text-slate-100 tracking-wide font-mono-num">{symbol}</span>
-            {symbolName && (
-              <span className="text-slate-300 font-medium">{symbolName}</span>
-            )}
+            {symbolName && <span className="text-slate-300 font-medium">{symbolName}</span>}
             <span className="px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 font-mono-num text-[11px]">
               {period}
             </span>
-            {timezone && (
-              <span className="text-slate-500 text-[11px]">{timezone}</span>
-            )}
+            {timezone && <span className="text-slate-500 text-[11px] hidden xl:inline">{timezone}</span>}
           </div>
 
           {activeBar && (
-            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono-num text-[11px]">
+            <div className="flex items-center gap-x-3 font-mono-num text-[11px] shrink-0">
               <span className="text-slate-400">{formatBarTime(activeBar.time, timezone)}</span>
               <span className="text-slate-400">
                 O <strong className="text-slate-200 font-medium">{activeBar.open.toFixed(3)}</strong>
@@ -421,33 +743,46 @@ export function KlineChart({
                   {changePct.toFixed(2)}%)
                 </strong>
               </span>
-              <span className="text-slate-400">
-                V <strong className="text-slate-300 font-medium">{activeBar.volume.toLocaleString()}</strong>
+              <span className="text-slate-400" title={`成交量: ${activeBar.volume.toLocaleString()}`}>
+                V <strong className="text-slate-300 font-medium">{formatCompactVolume(activeBar.volume)}</strong>
               </span>
             </div>
           )}
         </div>
 
-        <div className="flex items-center gap-1.5">
+        <div className="flex items-center gap-1.5 shrink-0">
           {indicatorEntries.length > 0 && (
             <button
               type="button"
-              onClick={() => setShowIndicators((v) => !v)}
-              className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-medium border transition ${
-                showIndicators
+              onClick={() => {
+                if (!showIndicators) {
+                  setShowIndicators(true);
+                } else if (visibleIndicatorCount === 0) {
+                  setHiddenSeries(new Set());
+                } else {
+                  setShowIndicators(false);
+                }
+              }}
+              className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-medium border transition cursor-pointer ${
+                showIndicators && visibleIndicatorCount > 0
                   ? "bg-cyan-500/15 text-cyan-300 border-cyan-500/30"
                   : "bg-slate-800/70 text-slate-400 border-slate-700/60 hover:text-slate-200"
               }`}
+              title="一键显示/隐藏全部指标"
             >
-              {showIndicators ? <Eye className="w-3 h-3" /> : <EyeOff className="w-3 h-3" />}
-              指标 ({indicatorEntries.length})
+              {showIndicators && visibleIndicatorCount > 0 ? (
+                <Eye className="w-3 h-3" />
+              ) : (
+                <EyeOff className="w-3 h-3" />
+              )}
+              指标 ({visibleIndicatorCount}/{indicatorEntries.length})
             </button>
           )}
           {fills.length > 0 && (
             <button
               type="button"
               onClick={() => setShowMarkers((v) => !v)}
-              className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-medium border transition ${
+              className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-medium border transition cursor-pointer ${
                 showMarkers
                   ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/30"
                   : "bg-slate-800/70 text-slate-400 border-slate-700/60 hover:text-slate-200"
@@ -459,7 +794,7 @@ export function KlineChart({
           <button
             type="button"
             onClick={() => chartRef.current?.timeScale().fitContent()}
-            className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] bg-slate-800/70 text-slate-300 border border-slate-700/60 hover:bg-slate-700/70 transition"
+            className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] bg-slate-800/70 text-slate-300 border border-slate-700/60 hover:bg-slate-700/70 transition cursor-pointer"
             title="自适应全部区间"
           >
             <Maximize2 className="w-3 h-3" />
@@ -468,27 +803,186 @@ export function KlineChart({
         </div>
       </div>
 
-      {/* Indicator Color Chips */}
-      {showIndicators && mainIndicators.length > 0 && (
-        <div className="flex flex-wrap items-center gap-3 px-4 py-1.5 bg-[#0b1120] border-b border-slate-800/40 text-[11px] font-mono-num">
-          {mainIndicators.map(([name], idx) => (
-            <span key={name} className="inline-flex items-center gap-1.5 text-slate-300">
+      {/* Interactive Indicator Legend Bar: click each pill to toggle individually, live crosshair value, `?` help */}
+      {hasLegendItems && (
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-1.5 px-4 py-1.5 bg-[#0b1120] border-b border-slate-800/40 text-[11px] font-mono-num">
+          {mainIndicators.map(([name]) => {
+            const isHidden = !showIndicators || hiddenSeries.has(name);
+            const color = colorMap.get(name) ?? "#38bdf8";
+            const liveVal = getDisplayIndicatorVal(name);
+            return (
               <span
-                className="w-2.5 h-0.5 rounded-full"
-                style={{ backgroundColor: OVERLAY_COLORS[idx % OVERLAY_COLORS.length] }}
-              />
-              {name.toUpperCase()}
+                key={name}
+                className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 transition ${
+                  isHidden
+                    ? "opacity-45 text-slate-500 bg-slate-900/50"
+                    : "text-slate-200 hover:bg-slate-800/70"
+                }`}
+              >
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (!showIndicators) {
+                      setShowIndicators(true);
+                      setHiddenSeries((prev) => {
+                        const next = new Set(prev);
+                        next.delete(name);
+                        return next;
+                      });
+                    } else {
+                      toggleSeries(name);
+                    }
+                  }}
+                  title={isHidden ? `点击显示 ${name.toUpperCase()}` : `点击隐藏 ${name.toUpperCase()}`}
+                  className="inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <span
+                    className="w-2.5 h-0.5 rounded-full shrink-0"
+                    style={{ backgroundColor: isHidden ? "#475569" : color }}
+                  />
+                  <span className={isHidden ? "line-through" : ""}>{name.toUpperCase()}</span>
+                  {!isHidden && liveVal !== undefined && (
+                    <span className="font-semibold" style={{ color }}>
+                      {formatIndicatorVal(name, liveVal)}
+                    </span>
+                  )}
+                </button>
+                <HelpPopover entry={getIndicatorHelp(name)} />
+              </span>
+            );
+          })}
+
+          {showVolume && (
+            <span
+              className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 transition ${
+                !effectiveShowVolume
+                  ? "opacity-45 text-slate-500 bg-slate-900/50"
+                  : "text-slate-300 hover:bg-slate-800/70"
+              }`}
+            >
+              <button
+                type="button"
+                onClick={() => toggleSeries(VOL_SERIES_KEY)}
+                title={effectiveShowVolume ? "点击隐藏成交量副图" : "点击显示成交量副图"}
+                className="inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <span
+                  className={`w-2.5 h-2 rounded-[2px] shrink-0 ${
+                    effectiveShowVolume ? "bg-emerald-400/65" : "bg-slate-600"
+                  }`}
+                />
+                <span className={!effectiveShowVolume ? "line-through" : ""}>[成交量] VOL</span>
+                {effectiveShowVolume && activeBar && (
+                  <span
+                    className="text-slate-200 font-semibold inline-block min-w-[6ch] text-right"
+                    title={activeBar.volume.toLocaleString()}
+                  >
+                    {formatCompactVolume(activeBar.volume)}
+                  </span>
+                )}
+              </button>
+              <HelpPopover entry={getIndicatorHelp("vol")} />
             </span>
-          ))}
-          {subIndicators.map(([name], idx) => (
-            <span key={name} className="inline-flex items-center gap-1.5 text-slate-400">
+          )}
+
+          {volumeIndicators.map(([name]) => {
+            const isHidden = !showIndicators || !effectiveShowVolume || hiddenSeries.has(name);
+            const color = colorMap.get(name) ?? "#f59e0b";
+            const liveVal = getDisplayIndicatorVal(name);
+            return (
               <span
-                className="w-2.5 h-0.5 rounded-full"
-                style={{ backgroundColor: idx === 0 ? "#c084fc" : "#38bdf8" }}
-              />
-              [副图] {name.toUpperCase()}
-            </span>
-          ))}
+                key={name}
+                className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 transition ${
+                  isHidden
+                    ? "opacity-45 text-slate-500 bg-slate-900/50"
+                    : "text-slate-300 hover:bg-slate-800/70"
+                }`}
+              >
+                <button
+                  type="button"
+                  onClick={() => toggleSeries(name)}
+                  title={isHidden ? `点击显示 ${name.toUpperCase()}` : `点击隐藏 ${name.toUpperCase()}`}
+                  className="inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <span
+                    className="w-2.5 h-0.5 rounded-full shrink-0"
+                    style={{ backgroundColor: isHidden ? "#475569" : color }}
+                  />
+                  <span className={isHidden ? "line-through" : ""}>{name.toUpperCase()}</span>
+                  {!isHidden && liveVal !== undefined && (
+                    <span className="font-semibold" style={{ color }}>
+                      {formatIndicatorVal(name, liveVal)}
+                    </span>
+                  )}
+                </button>
+                <HelpPopover entry={getIndicatorHelp(name)} />
+              </span>
+            );
+          })}
+
+          {subGroups.map(([group, entries]) =>
+            entries.map(([name, data]) => {
+              const isHidden = !showIndicators || hiddenSeries.has(name);
+              const color = colorMap.get(name) ?? "#c084fc";
+              const liveVal = getDisplayIndicatorVal(name);
+              return (
+                <span
+                  key={name}
+                  className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 transition ${
+                    isHidden
+                      ? "opacity-45 text-slate-500 bg-slate-900/50"
+                      : "text-slate-300 hover:bg-slate-800/70"
+                  }`}
+                >
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (!showIndicators) {
+                        setShowIndicators(true);
+                        setHiddenSeries((prev) => {
+                          const next = new Set(prev);
+                          next.delete(name);
+                          return next;
+                        });
+                      } else {
+                        toggleSeries(name);
+                      }
+                    }}
+                    title={isHidden ? `点击显示 ${name.toUpperCase()}` : `点击隐藏 ${name.toUpperCase()}`}
+                    className="inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <span
+                      className={
+                        data.series_type === "histogram"
+                          ? "w-2 h-2 rounded-[2px] shrink-0"
+                          : "w-2.5 h-0.5 rounded-full shrink-0"
+                      }
+                      style={{ backgroundColor: isHidden ? "#475569" : color }}
+                    />
+                    <span className={isHidden ? "line-through" : ""}>
+                      [副图·{subGroupLabel(group)}] {name.toUpperCase()}
+                    </span>
+                    {!isHidden && liveVal !== undefined && (
+                      <span
+                        className="font-semibold"
+                        style={{
+                          color:
+                            data.series_type === "histogram"
+                              ? liveVal >= 0
+                                ? "#10b981"
+                                : "#f43f5e"
+                              : color,
+                        }}
+                      >
+                        {formatIndicatorVal(name, liveVal)}
+                      </span>
+                    )}
+                  </button>
+                  <HelpPopover entry={getIndicatorHelp(name)} />
+                </span>
+              );
+            })
+          )}
         </div>
       )}
 
@@ -497,7 +991,74 @@ export function KlineChart({
           暂无 K 线数据
         </div>
       ) : (
-        <div ref={containerRef} className="w-full" />
+        <div className="relative w-full">
+          <div ref={containerRef} className="w-full" />
+
+          {/* Floating Crosshair Readout HUD (follows mouse vertical line with exact OHLCV + indicator values) */}
+          {hoverState && tooltipStyle && (
+            <div
+              style={{
+                left: tooltipStyle.left,
+                top: tooltipStyle.top,
+                width: tooltipStyle.width,
+              }}
+              className="pointer-events-none absolute z-20 rounded-xl border border-slate-700/80 bg-[#080f1e]/92 backdrop-blur-md px-3 py-2 shadow-xl shadow-black/60 text-[11px] font-mono-num space-y-1.5"
+            >
+              <div className="flex items-center justify-between border-b border-slate-800/80 pb-1 text-[10px] text-slate-400">
+                <span>{formatBarTime(hoverState.bar.time, timezone)}</span>
+                <span className={changePct >= 0 ? "text-emerald-400 font-semibold" : "text-rose-400 font-semibold"}>
+                  {changePct >= 0 ? "+" : ""}
+                  {changePct.toFixed(2)}%
+                </span>
+              </div>
+
+              <div className="grid grid-cols-2 gap-x-3 gap-y-0.5 text-[11px]">
+                <div className="flex justify-between">
+                  <span className="text-slate-500">开</span>
+                  <span className="text-slate-200">{hoverState.bar.open.toFixed(2)}</span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-slate-500">高</span>
+                  <span className="text-emerald-400">{hoverState.bar.high.toFixed(2)}</span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-slate-500">低</span>
+                  <span className="text-rose-400">{hoverState.bar.low.toFixed(2)}</span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-slate-500">收</span>
+                  <span className={changePct >= 0 ? "text-emerald-400 font-semibold" : "text-rose-400 font-semibold"}>
+                    {hoverState.bar.close.toFixed(2)}
+                  </span>
+                </div>
+              </div>
+
+              <div className="flex justify-between text-[10px] text-slate-400">
+                <span className="text-slate-500">量</span>
+                <span>{hoverState.bar.volume.toLocaleString()}</span>
+              </div>
+
+              {tooltipIndicators.length > 0 && (
+                <div className="border-t border-slate-800/80 pt-1 space-y-0.5">
+                  {tooltipIndicators.map((ind) => (
+                    <div key={ind.name} className="flex items-center justify-between gap-2 text-[11px]">
+                      <span className="inline-flex items-center gap-1.5 text-slate-300 truncate">
+                        <span
+                          className="w-2 h-2 rounded-full shrink-0"
+                          style={{ backgroundColor: ind.color }}
+                        />
+                        <span className="truncate">{ind.label}</span>
+                      </span>
+                      <span className="font-semibold shrink-0" style={{ color: ind.color }}>
+                        {formatIndicatorVal(ind.name, ind.value)}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
       )}
     </div>
   );

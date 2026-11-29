@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import shutil
 import signal
 import subprocess
+import sys
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import FrameType
 from typing import Optional
 
 import typer
@@ -32,20 +35,28 @@ from cairn.core.errors import CairnDomainError
 from cairn.core.models import (
     AdjustMode,
     ExecutionMode,
+    Market,
     Period,
     TradeSessionFilter,
 )
 from cairn.data.catalog import sync_symbol_catalog
+from cairn.data.ops_log import OpsLogDatabase
 from cairn.data.quota import QuotaBudgetExceededError, StateDatabase
 from cairn.data.storage import MarketDataStore
 from cairn.data.syncer import HistorySyncer
 from cairn.live.daemon import (
+    DEFAULT_WEB_HOST,
+    DEFAULT_WEB_PORT,
     DaemonError,
     DaemonManager,
     DaemonTarget,
+    extract_web_bind_from_argv,
+    format_lan_web_urls,
     format_uptime,
     format_web_url,
+    is_loopback_host,
     is_port_in_use,
+    is_wildcard_host,
     probe_local_cairn_web,
     read_web_runtime,
     remove_web_runtime,
@@ -54,6 +65,9 @@ from cairn.live.daemon import (
 from cairn.notify.slash_commands import CAIRN_SLASH_COMMANDS
 from cairn.service.ai_service import AiService
 from cairn.service.auth_service import AuthService
+from cairn.service.backup_service import BackupService
+from cairn.service.data_sync_service import DataSource, DataSyncService
+from cairn.service.ops_service import OpsService
 from cairn.service.runtime_manager import RuntimeManager
 from cairn.service.watchlist_service import WatchlistService
 from cairn.strategy import STRATEGY_REGISTRY, create_strategy
@@ -80,6 +94,21 @@ app.add_typer(watchlist_app, name="watchlist")
 
 bot_app = typer.Typer(help="飞书自建应用 WebSocket 机器人与斜杠命令（/）补全同步")
 app.add_typer(bot_app, name="bot")
+
+backup_app = typer.Typer(help="Google Drive 云端增量备份与定时同步（rclone + launchd · 0 AI）", no_args_is_help=True)
+app.add_typer(backup_app, name="backup")
+
+ops_app = typer.Typer(
+    help="常态化运维：Longbridge 每日增量同步（15次重试+飞书告警）、launchd 定时管理与 cairn_ops.sqlite 诊断",
+    no_args_is_help=True,
+)
+app.add_typer(ops_app, name="ops")
+
+factor_app = typer.Typer(
+    help="量化因子打分面板：申万 31 行业月频景气-拥挤度排雷与跨资产 ETF 抗溢价轮动（离线零网络）",
+    no_args_is_help=True,
+)
+app.add_typer(factor_app, name="factor")
 
 console = Console()
 
@@ -134,6 +163,51 @@ def init_cmd(
     )
 
 
+def _resolve_installed_cairn_python() -> str:
+    """Return the Python interpreter backing the global `cairn` executable after upgrade."""
+    cairn_bin = shutil.which("cairn")
+    if cairn_bin:
+        try:
+            lines = Path(cairn_bin).read_text(encoding="utf-8", errors="ignore").splitlines()
+            if lines and lines[0].startswith("#!"):
+                shebang = lines[0][2:].strip()
+                if shebang and not shebang.startswith("/usr/bin/env "):
+                    interp = shebang.split()[0]
+                    if Path(interp).is_file():
+                        return interp
+        except Exception:
+            pass
+    return sys.executable
+
+
+def _rewrite_daemon_argv_python(argv: list[str], python_exe: str) -> list[str]:
+    """Ensure restarted daemon uses the refreshed global interpreter instead of an old worktree .venv."""
+    if argv and "-m" in argv and "cairn.cli.main" in argv:
+        return [python_exe, *argv[1:]]
+    return list(argv)
+
+
+def _sync_home_scripts_link(repo: Path, cairn_home: Path) -> Path | None:
+    """Keep `~/.cairn/scripts` symlinked to the active repo's `scripts/` directory."""
+    src_scripts = (repo / "scripts").resolve()
+    if not src_scripts.is_dir():
+        return None
+    link_path = cairn_home / "scripts"
+    try:
+        if link_path.is_symlink():
+            if link_path.resolve() == src_scripts:
+                return link_path
+            link_path.unlink()
+        elif link_path.exists():
+            # Respect a user-managed physical directory
+            return None
+        link_path.parent.mkdir(parents=True, exist_ok=True)
+        link_path.symlink_to(src_scripts)
+        return link_path
+    except OSError:
+        return None
+
+
 @app.command("upgrade")
 def upgrade_cmd(
     source: Optional[Path] = typer.Option(
@@ -182,10 +256,15 @@ def upgrade_cmd(
         console.print(f"[dim]目标源码 ({origin}): {repo}[/dim]")
 
     _, mgr = _build_daemon_manager()
+    launchd_st = (
+        mgr.get_launchd_status()
+        if (restart_daemon and hasattr(mgr, "get_launchd_status"))
+        else {"loaded": False}
+    )
     st = mgr.status(clean_stale=True)
     prev_state = st.state if (st.running and st.state is not None) else None
 
-    if prev_state is not None and restart_daemon:
+    if prev_state is not None and restart_daemon and not launchd_st["loaded"]:
         console.print(f"[dim]检测到后台 daemon 运行中 (PID={prev_state.pid}, target={prev_state.target})，先优雅停止...[/dim]")
         try:
             mgr.stop(timeout=10.0)
@@ -201,11 +280,30 @@ def upgrade_cmd(
         raise typer.Exit(code=res.returncode)
 
     console.print(f"[bold green]✓ 全局 cairn 已强制刷新[/bold green]（源码: [dim]{repo}[/dim]）")
+    scripts_link = _sync_home_scripts_link(repo, load_settings().cairn_home)
+    if scripts_link is not None:
+        console.print(f"[dim]运维脚本入口已链接: {scripts_link} -> {repo / 'scripts'}[/dim]")
 
-    if prev_state is not None and restart_daemon:
+    if launchd_st["loaded"] and restart_daemon:
         try:
-            new_state = mgr.start(
+            new_ld = mgr.restart_launchd_agent()
+            console.print(
+                f"[bold green]✓ 已通过 launchd 平滑重启常驻 daemon[/bold green] "
+                f"(label=[bold cyan]{new_ld['label']}[/bold cyan], PID={new_ld.get('pid') or '-'})"
+            )
+            if new_ld.get("web_host") is not None and new_ld.get("web_port") is not None:
+                console.print("\n".join(_format_web_access_lines(str(new_ld["web_host"]), int(new_ld["web_port"]))))
+        except DaemonError as exc:
+            console.print(f"[bold red]✗ 全局命令已更新，但重启 launchd daemon 失败：{exc}[/bold red]")
+            raise typer.Exit(code=1)
+    elif prev_state is not None and restart_daemon:
+        try:
+            restart_argv = _rewrite_daemon_argv_python(
                 prev_state.argv,
+                _resolve_installed_cairn_python(),
+            )
+            new_state = mgr.start(
+                restart_argv,
                 target=prev_state.target,
                 mode=prev_state.mode,
                 web_url=prev_state.web_url,
@@ -214,8 +312,12 @@ def upgrade_cmd(
             console.print(
                 f"[bold green]✓ 已自动重启后台 daemon[/bold green] "
                 f"(PID=[bold cyan]{new_state.pid}[/bold cyan], target={new_state.target})"
-                + (f" · Web: [cyan]{new_state.web_url}[/cyan]" if new_state.web_url else "")
             )
+            bind = extract_web_bind_from_argv(new_state.argv)
+            if bind is not None:
+                console.print("\n".join(_format_web_access_lines(bind[0], bind[1])))
+            elif new_state.web_url:
+                console.print(f"  本机访问:   [bold cyan]{new_state.web_url}[/bold cyan]")
         except DaemonError as exc:
             console.print(f"[bold red]✗ 全局命令已更新，但重启 daemon 失败：{exc}[/bold red]")
             raise typer.Exit(code=1)
@@ -347,10 +449,48 @@ def sync_cmd(
     end: Optional[str] = typer.Option(None, help="结束日期 YYYY-MM-DD"),
     session: TradeSessionFilter = typer.Option(TradeSessionFilter.INTRADAY, help="交易时段: intraday | all"),
     force_refresh: bool = typer.Option(False, help="忽略缓存命中判断强制重拉"),
+    source: DataSource = typer.Option(
+        DataSource.AUTO,
+        "--source",
+        help="数据源: auto（默认智能路由）| longbridge | tushare",
+    ),
+    phases: str = typer.Option(
+        "1,2,3,4,5,6",
+        "--phases",
+        help="仅 `--source tushare` 且未指定 `--symbols` 时生效：多阶段归档 (1..6)",
+    ),
+    years: int = typer.Option(8, "--years", help="Tushare 归档日线回溯年数"),
+    min_years: int = typer.Option(8, "--min-years", help="Tushare Phase 6 1m 回溯年数"),
+    interval: float = typer.Option(1.65, "--interval", help="Tushare 请求最小间隔（秒）"),
+    backoff: float = typer.Option(65.0, "--backoff", help="Tushare 429 限频退避（秒）"),
     universe_file: Optional[Path] = typer.Option(None, help="观察池配置文件（默认 ~/.cairn/config/universe.yaml）"),
 ) -> None:
-    """缓存优先增量同步历史分钟/日线到本地 Parquet 数据库（使用 HTTP 拉取，不干扰实盘长连接）。"""
-    settings, state_db, store, _, _ = _load_runtime()
+    """统一数据入库入口：缓存优先增量同步历史行情（自动或显式路由 Longbridge / Tushare，不干扰实盘长连接）。"""
+    settings, state_db, store, auth_svc, _ = _load_runtime(universe_file=universe_file)
+    eff_uni_path = universe_file.expanduser().resolve() if universe_file is not None else settings.universe_file
+    sync_svc = DataSyncService(
+        auth_service=auth_svc,
+        state_db=state_db,
+        store=store,
+        universe_path=eff_uni_path,
+    )
+
+    # Full resumable multi-phase Tushare archive mode (`cairn sync --source tushare`)
+    if source == DataSource.TUSHARE and not symbols and start is None and end is None:
+        phase_set = {p.strip() for p in phases.split(",") if p.strip()}
+        try:
+            sync_svc.run_tushare_archive(
+                phases=phase_set,
+                years=years,
+                min_years=min_years,
+                interval=interval,
+                backoff=backoff,
+                universe_path=eff_uni_path,
+            )
+        except Exception as exc:
+            console.print(f"[bold red]✗ Tushare 归档同步失败：{exc}[/bold red]")
+            raise typer.Exit(code=1) from exc
+        return
 
     target_list: list[tuple[str, TradeSessionFilter]] = []
     if symbols:
@@ -358,7 +498,7 @@ def sync_cmd(
             if s.strip():
                 target_list.append((s.strip().upper(), session))
     else:
-        uni = load_universe(universe_file or settings.universe_file)
+        uni = load_universe(eff_uni_path)
         for sym, _, sym_sess, _ in uni.all_symbols():
             target_list.append((sym, sym_sess))
 
@@ -374,25 +514,20 @@ def sync_cmd(
     )
 
     async def _run() -> None:
-        cfg, http_cli = await build_sdk_config_and_http(settings, use_http_pull=True)
-        qctx = AsyncQuoteContext.create(cfg)
-        syncer = HistorySyncer(
-            quote_ctx=qctx,
-            store=store,
-            state_db=state_db,
-            quota_budget=settings.cairn_monthly_quota_budget,
-            http_client=http_cli,
+        # Pre-batch static info via Longbridge only when at least one symbol uses Longbridge
+        if source != DataSource.TUSHARE:
+            try:
+                lb_syncer = await sync_svc.get_longbridge_syncer(allow_interactive_oauth=True)
+                await lb_syncer.sync_static_info([s for s, _ in target_list])
+            except Exception as exc:
+                console.print(f"[yellow]静态信息同步警告: {exc}[/yellow]")
+
+        tbl = Table(
+            title=f"同步结果 ({period.value} · source={source.value} · "
+            f"{start_dt.strftime('%Y-%m-%d')} → {end_dt.strftime('%Y-%m-%d')})"
         )
-
-        # Sync static info (for HK lot_size, currency, names) in a single batch
-        sym_only = [s for s, _ in target_list]
-        try:
-            await syncer.sync_static_info(sym_only)
-        except Exception as exc:
-            console.print(f"[yellow]静态信息同步警告: {exc}[/yellow]")
-
-        tbl = Table(title=f"同步结果 ({period.value} · {start_dt.strftime('%Y-%m-%d')} → {end_dt.strftime('%Y-%m-%d')})")
         tbl.add_column("标的", style="bold cyan")
+        tbl.add_column("数据源")
         tbl.add_column("缓存命中")
         tbl.add_column("本次拉取", justify="right")
         tbl.add_column("本地总条数", justify="right")
@@ -404,17 +539,20 @@ def sync_cmd(
         for idx, (sym, sym_sess) in enumerate(target_list, 1):
             t0 = time.monotonic()
             try:
-                rep = await syncer.sync_symbol(
+                rep = await sync_svc.sync_symbol(
                     symbol=sym,
                     period=period,
+                    session=sym_sess,
                     start_dt=start_dt,
                     end_dt=end_dt,
-                    session=sym_sess,
                     force_refresh=force_refresh,
+                    source=source,
+                    allow_interactive_oauth=True,
+                    sync_metadata=True,
                 )
-                await syncer.sync_corp_actions(sym)
                 tbl.add_row(
                     rep.symbol,
+                    rep.source,
                     "[green]HIT[/green]" if rep.cache_hit_only else "[yellow]SYNC[/yellow]",
                     f"{rep.fetched_bars:,}",
                     f"{rep.total_cached_bars:,}",
@@ -427,7 +565,7 @@ def sync_cmd(
                     status_tag = "HIT" if rep.cache_hit_only else "SYNC"
                     console.print(
                         f"[dim][{idx}/{total_targets}][/dim] [cyan]{rep.symbol}[/cyan] "
-                        f"{status_tag} · +{rep.fetched_bars:,} (总 {rep.total_cached_bars:,}) · "
+                        f"[{rep.source}] {status_tag} · +{rep.fetched_bars:,} (总 {rep.total_cached_bars:,}) · "
                         f"API {rep.api_calls} · {elapsed:.1f}s · {rep.note}"
                     )
             except QuotaBudgetExceededError as exc:
@@ -435,7 +573,7 @@ def sync_cmd(
                 break
             except Exception as exc:
                 err_msg = str(exc).replace("\n", " ")[:120]
-                tbl.add_row(sym, "[red]ERR[/red]", "0", "-", "-", "-", err_msg)
+                tbl.add_row(sym, source.value, "[red]ERR[/red]", "0", "-", "-", "-", err_msg)
                 console.print(f"[bold red][{idx}/{total_targets}] {sym} 同步失败（已跳过继续）: {err_msg}[/bold red]")
 
         console.print(tbl)
@@ -700,10 +838,47 @@ def monitor_cmd(
     asyncio.run(_run())
 
 
+def _format_web_access_lines(
+    host: str,
+    port: int,
+    *,
+    indent: str = "  ",
+    include_api_docs: bool = True,
+    lan_ips: list[str] | None = None,
+) -> list[str]:
+    """Render local and LAN access URL lines for CLI startup banners."""
+    local_url = format_web_url(host, port)
+    lan_urls = format_lan_web_urls(host, port, lan_ips=lan_ips)
+    docs_suffix = f"  [dim](API 文档: {local_url}/api/docs )[/dim]" if include_api_docs else ""
+    if is_wildcard_host(host):
+        lines = [f"{indent}本机访问:   [bold cyan]{local_url}[/bold cyan]{docs_suffix}"]
+        if lan_urls:
+            lan_display = "  /  ".join(f"[bold cyan]{u}[/bold cyan]" for u in lan_urls)
+            lines.append(f"{indent}局域网访问: {lan_display}")
+        else:
+            lines.append(f"{indent}局域网访问: [yellow]暂未检测到可用局域网 IP（已监听 {host}:{port}）[/yellow]")
+        return lines
+    if is_loopback_host(host):
+        return [
+            f"{indent}本机访问:   [bold cyan]{local_url}[/bold cyan]{docs_suffix}",
+            f"{indent}局域网访问: [dim]未开启（仅本机监听；如需局域网访问请传 --host 0.0.0.0）[/dim]",
+        ]
+    return [f"{indent}服务访问:   [bold cyan]{local_url}[/bold cyan]{docs_suffix}"]
+
+
+def _format_lan_status_cell(host: str, port: int) -> str:
+    if is_loopback_host(host):
+        return "[dim]未开启（仅本机 127.0.0.1 监听）[/dim]"
+    lan_urls = format_lan_web_urls(host, port)
+    if lan_urls:
+        return "  /  ".join(f"[bold cyan]{u}[/bold cyan]" for u in lan_urls)
+    return f"[yellow]暂未检测到可用局域网 IP（监听 {host}:{port}）[/yellow]"
+
+
 @app.command("web")
 def web_cmd(
-    host: str = typer.Option("127.0.0.1", help="监听地址（默认仅本机 127.0.0.1）"),
-    port: int = typer.Option(8787, help="监听端口"),
+    host: str = typer.Option(DEFAULT_WEB_HOST, help="监听地址（默认 0.0.0.0，支持本机与局域网访问；仅本机可传 127.0.0.1）"),
+    port: int = typer.Option(DEFAULT_WEB_PORT, help="监听端口"),
     open_browser: bool = typer.Option(True, "--open/--no-open", help="启动后自动打开浏览器"),
     auto_monitor: bool = typer.Option(False, "--auto-monitor/--no-auto-monitor", help="启动时自动开启实时监控与飞书 WS 机器人"),
     mode: ExecutionMode = typer.Option(ExecutionMode.SIGNAL_ONLY, help="auto-monitor 执行模式: signal_only | paper | live"),
@@ -735,16 +910,34 @@ def web_cmd(
         auto_monitor_mode=mode,
     )
     url = format_web_url(host, port)
-    console.print(f"[bold cyan]Cairn Web 工作台已启动：[/bold cyan]{url}")
-    console.print(f"[dim]主目录: {settings.cairn_home} · API 文档: {url}/api/docs · 按 Ctrl+C 停止[/dim]")
+    banner_lines = [
+        "[bold cyan]Cairn Web 工作台已启动：[/bold cyan]",
+        *_format_web_access_lines(host, port),
+        f"  [dim]主目录: {settings.cairn_home} · 按 Ctrl+C 停止[/dim]",
+    ]
+    console.print("\n".join(banner_lines))
 
     if open_browser:
         threading.Timer(0.8, lambda: webbrowser.open(url)).start()
 
+    class _GracefulUvicornServer(uvicorn.Server):
+        def handle_exit(self, sig: int, frame: FrameType | None) -> None:
+            signal_shutdown = getattr(web_app.state, "signal_shutdown", None)
+            if callable(signal_shutdown):
+                signal_shutdown()
+            super().handle_exit(sig, frame)
+
     my_pid = os.getpid()
     write_web_runtime(settings.cairn_data_dir, pid=my_pid, host=host, port=port)
     try:
-        uvicorn.run(web_app, host=host, port=port, log_level="warning")
+        uv_config = uvicorn.Config(
+            web_app,
+            host=host,
+            port=port,
+            log_level="warning",
+            timeout_graceful_shutdown=3,
+        )
+        _GracefulUvicornServer(uv_config).run()
     finally:
         remove_web_runtime(settings.cairn_data_dir, pid=my_pid)
 
@@ -799,8 +992,8 @@ def daemon_start(
         ExecutionMode.SIGNAL_ONLY,
         help="实时监控执行模式: signal_only | paper | live（all / monitor 生效）",
     ),
-    host: str = typer.Option("127.0.0.1", help="Web 服务监听地址（all / web 生效）"),
-    port: int = typer.Option(8787, help="Web 服务监听端口（all / web 生效）"),
+    host: str = typer.Option(DEFAULT_WEB_HOST, help="Web 服务监听地址（默认 0.0.0.0 支持局域网访问，all / web 生效）"),
+    port: int = typer.Option(DEFAULT_WEB_PORT, help="Web 服务监听端口（all / web 生效）"),
     universe_file: Optional[Path] = typer.Option(None, help="观察池配置（默认 ~/.cairn/config/universe.yaml）"),
     strategies_file: Optional[Path] = typer.Option(None, help="策略配置（默认 ~/.cairn/config/strategies.yaml）"),
     startup_wait: float = typer.Option(1.5, help="启动健康检查等待秒数"),
@@ -838,7 +1031,7 @@ def daemon_start(
         + (f" · 模式: [bold]{state.mode}[/bold]" if state.target in (DaemonTarget.ALL.value, DaemonTarget.MONITOR.value) else ""),
     ]
     if state.web_url:
-        lines.append(f"  Web 工作台: [bold cyan]{state.web_url}[/bold cyan]  [dim](API 文档: {state.web_url}/api/docs )[/dim]")
+        lines.extend(_format_web_access_lines(host, port))
     lines.append(f"  主目录: [dim]{settings.cairn_home}[/dim]")
     lines.append(f"  日志: [dim]{state.log_file}[/dim]")
     lines.append("  查看状态: `cairn daemon status` · 实时日志: `cairn daemon logs -f`")
@@ -850,8 +1043,15 @@ def daemon_stop(
     timeout: float = typer.Option(10.0, help="优雅退出（SIGTERM）等待秒数"),
     force: bool = typer.Option(False, "--force", "-f", help="超时后发送 SIGKILL 强制终止"),
 ) -> None:
-    """优雅停止后台 Cairn 守护进程。"""
+    """优雅停止后台 Cairn 守护进程（若已由 launchd KeepAlive 托管会自动卸载避免被拉起）。"""
     _, mgr = _build_daemon_manager()
+    ld = mgr.get_launchd_status()
+    if ld["loaded"]:
+        mgr.uninstall_launchd_agent()
+        console.print(
+            f"[bold green]✓ 已停止并卸载 launchd 常驻守护[/bold green] ({ld['label']})"
+        )
+        return
     try:
         stopped = mgr.stop(timeout=timeout, force=force)
     except DaemonError as exc:
@@ -876,7 +1076,7 @@ def daemon_restart(
         None,
         help="可选切换执行模式: signal_only | paper | live（留空沿用上次配置）",
     ),
-    host: Optional[str] = typer.Option(None, help="可选覆盖 Web 监听地址（默认 127.0.0.1）"),
+    host: Optional[str] = typer.Option(None, help="可选覆盖 Web 监听地址（默认 0.0.0.0）"),
     port: Optional[int] = typer.Option(None, help="可选覆盖 Web 监听端口（默认 8787）"),
     universe_file: Optional[Path] = typer.Option(None, help="可选覆盖观察池配置"),
     strategies_file: Optional[Path] = typer.Option(None, help="可选覆盖策略配置"),
@@ -886,18 +1086,62 @@ def daemon_restart(
 ) -> None:
     """重启后台 Cairn 守护进程（默认沿用上次目标与参数，支持按需覆盖）。"""
     settings, mgr = _build_daemon_manager()
+    ld = mgr.get_launchd_status()
     prev = mgr.read_state()
 
     explicit_override = any(
         x is not None for x in (target, mode, host, port, universe_file, strategies_file)
     )
+    if ld["loaded"] and not explicit_override:
+        try:
+            new_ld = mgr.restart_launchd_agent()
+        except DaemonError as exc:
+            console.print(f"[bold red]✗ {exc}[/bold red]")
+            raise typer.Exit(code=1)
+        lines = [
+            f"[bold green]✓ 已通过 launchd 平滑重启常驻 daemon[/bold green] "
+            f"(label=[bold cyan]{new_ld['label']}[/bold cyan], PID={new_ld.get('pid') or '重启中'})",
+        ]
+        if new_ld.get("web_host") is not None and new_ld.get("web_port") is not None:
+            lines.extend(_format_web_access_lines(str(new_ld["web_host"]), int(new_ld["web_port"])))
+        console.print("\n".join(lines))
+        return
+    if ld["loaded"] and explicit_override:
+        eff_target = target or DaemonTarget.ALL
+        eff_mode = mode.value if mode else ExecutionMode.SIGNAL_ONLY.value
+        eff_host = host or (str(ld["web_host"]) if ld.get("web_host") else DEFAULT_WEB_HOST)
+        eff_port = port or (int(ld["web_port"]) if ld.get("web_port") else DEFAULT_WEB_PORT)
+        uni_path = universe_file.expanduser().resolve() if universe_file else settings.universe_file
+        strat_path = strategies_file.expanduser().resolve() if strategies_file else settings.strategies_file
+        try:
+            new_ld = mgr.install_launchd_agent(
+                target=eff_target,
+                mode=eff_mode,
+                universe_file=uni_path,
+                strategies_file=strat_path,
+                host=eff_host,
+                port=eff_port,
+                cairn_home=settings.cairn_home,
+            )
+        except DaemonError as exc:
+            console.print(f"[bold red]✗ {exc}[/bold red]")
+            raise typer.Exit(code=1)
+        lines = [
+            f"[bold green]✓ 已更新并重启 launchd 常驻 daemon[/bold green] "
+            f"(label=[bold cyan]{new_ld['label']}[/bold cyan], target={eff_target.value}, PID={new_ld.get('pid') or '启动中'})",
+        ]
+        if eff_target in (DaemonTarget.ALL, DaemonTarget.WEB):
+            lines.extend(_format_web_access_lines(eff_host, eff_port))
+        console.print("\n".join(lines))
+        return
     argv: list[str] | None = None
     eff_target_str: str | None = None
     eff_mode_str: str | None = None
     eff_web_url: str | None = None
 
-    eff_host = host or "127.0.0.1"
-    eff_port = port or 8787
+    prev_bind = extract_web_bind_from_argv(prev.argv) if prev and prev.argv else None
+    eff_host = host or (prev_bind[0] if prev_bind else DEFAULT_WEB_HOST)
+    eff_port = port or (prev_bind[1] if prev_bind else DEFAULT_WEB_PORT)
     if explicit_override:
         valid_targets = {t.value for t in DaemonTarget}
         eff_target = target or (
@@ -949,8 +1193,11 @@ def daemon_restart(
         f"  PID: [bold cyan]{started.pid}[/bold cyan] · 目标: [bold]{started.target}[/bold]"
         + (f" · 模式: [bold]{started.mode}[/bold]" if started.target in (DaemonTarget.ALL.value, DaemonTarget.MONITOR.value) else ""),
     ]
-    if started.web_url:
-        lines.append(f"  Web 工作台: [bold cyan]{started.web_url}[/bold cyan]  [dim](API 文档: {started.web_url}/api/docs )[/dim]")
+    started_bind = extract_web_bind_from_argv(started.argv)
+    if started_bind is not None:
+        lines.extend(_format_web_access_lines(started_bind[0], started_bind[1]))
+    elif started.web_url:
+        lines.append(f"  本机访问:   [bold cyan]{started.web_url}[/bold cyan]  [dim](API 文档: {started.web_url}/api/docs )[/dim]")
     lines.append(f"  日志: [dim]{started.log_file}[/dim]")
     console.print("\n".join(lines))
 
@@ -960,18 +1207,39 @@ def daemon_status() -> None:
     """查看后台 Cairn 守护进程运行状态与本地 Web 服务链接。"""
     settings, mgr = _build_daemon_manager()
     st = mgr.status(clean_stale=True)
+    ld = mgr.get_launchd_status()
     live_web = read_web_runtime(settings.cairn_data_dir, clean_stale=True, probe_default_port=True)
 
     tbl = Table(title="Cairn 后台守护进程状态")
     tbl.add_column("项目", style="bold cyan")
     tbl.add_column("值")
 
+    ld_str = (
+        f"[bold green]已开启 (KeepAlive · {ld['label']})[/bold green]"
+        + (f" · PID={ld['pid']}" if ld.get("pid") else "")
+        if ld["loaded"]
+        else "[yellow]未开启[/yellow]（运行 `cairn daemon install-launchd` 开启开机自启与崩溃保活）"
+    )
+
     if not st.running or st.state is None:
-        tbl.add_row("状态", "[yellow]未运行 (STOPPED)[/yellow]")
-        if st.stale_cleaned:
-            tbl.add_row("清理记录", "已自动清理残留的过期 PID 文件")
+        if ld["loaded"]:
+            tbl.add_row("状态", "[bold green]运行中 (launchd KeepAlive)[/bold green]")
+            if ld.get("pid"):
+                tbl.add_row("PID", str(ld["pid"]))
+        else:
+            tbl.add_row("状态", "[yellow]未运行 (STOPPED)[/yellow]")
+            if st.stale_cleaned:
+                tbl.add_row("清理记录", "已自动清理残留的过期 PID 文件")
+        tbl.add_row("开机自启/保活", ld_str)
         if live_web is not None:
-            tbl.add_row("Web 工作台", _format_external_web_row(live_web))
+            tbl.add_row("Web 工作台 (本机)", _format_external_web_row(live_web))
+            tbl.add_row(
+                "局域网访问",
+                _format_lan_status_cell(
+                    str(live_web.get("host", DEFAULT_WEB_HOST)),
+                    int(live_web.get("port", DEFAULT_WEB_PORT)),
+                ),
+            )
             tbl.add_row("API 文档", f"[dim]{live_web['api_docs_url']}[/dim]")
         else:
             tbl.add_row("Web 工作台", "[dim]未运行（执行 `cairn daemon start` 启动）[/dim]")
@@ -984,20 +1252,39 @@ def daemon_status() -> None:
 
     s = st.state
     tbl.add_row("状态", "[bold green]运行中 (RUNNING)[/bold green]")
+    tbl.add_row("开机自启/保活", ld_str)
     tbl.add_row("PID", str(s.pid))
     tbl.add_row("运行目标", s.target)
     if s.target in (DaemonTarget.ALL.value, DaemonTarget.MONITOR.value):
         tbl.add_row("执行模式", s.mode)
 
-    # Resolve local Web URL from daemon state or live `.web.json` / health probe
+    # Resolve local & LAN Web URLs from daemon state or live `.web.json` / health probe
     daemon_web_url = s.web_url or (
         str(live_web["url"]) if live_web is not None and int(live_web.get("pid", 0)) == s.pid else ""
     )
+    daemon_bind = extract_web_bind_from_argv(s.argv)
     if daemon_web_url:
-        tbl.add_row("Web 工作台", f"[bold cyan]{daemon_web_url}[/bold cyan]")
+        tbl.add_row("Web 工作台 (本机)", f"[bold cyan]{daemon_web_url}[/bold cyan]")
+        if daemon_bind is not None:
+            tbl.add_row("局域网访问", _format_lan_status_cell(daemon_bind[0], daemon_bind[1]))
+        elif live_web is not None and int(live_web.get("pid", 0)) == s.pid:
+            tbl.add_row(
+                "局域网访问",
+                _format_lan_status_cell(
+                    str(live_web.get("host", DEFAULT_WEB_HOST)),
+                    int(live_web.get("port", DEFAULT_WEB_PORT)),
+                ),
+            )
         tbl.add_row("API 文档", f"[dim]{daemon_web_url}/api/docs[/dim]")
     elif live_web is not None:
-        tbl.add_row("Web 工作台", _format_external_web_row(live_web))
+        tbl.add_row("Web 工作台 (本机)", _format_external_web_row(live_web))
+        tbl.add_row(
+            "局域网访问",
+            _format_lan_status_cell(
+                str(live_web.get("host", DEFAULT_WEB_HOST)),
+                int(live_web.get("port", DEFAULT_WEB_PORT)),
+            ),
+        )
         tbl.add_row("API 文档", f"[dim]{live_web['api_docs_url']}[/dim]")
     else:
         tbl.add_row(
@@ -1043,6 +1330,50 @@ def daemon_logs(
                     time.sleep(0.25)
     except KeyboardInterrupt:
         pass
+
+
+@daemon_app.command("install-launchd")
+def daemon_install_launchd(
+    target: DaemonTarget = typer.Option(DaemonTarget.ALL, help="常驻运行目标: all | web | monitor | bot"),
+    mode: ExecutionMode = typer.Option(ExecutionMode.SIGNAL_ONLY, help="执行模式: signal_only | paper | live"),
+    host: str = typer.Option(DEFAULT_WEB_HOST, help="Web 监听地址（默认 0.0.0.0，支持本机与局域网访问）"),
+    port: int = typer.Option(DEFAULT_WEB_PORT, help="Web 监听端口"),
+    prevent_sleep: bool = typer.Option(True, "--prevent-sleep/--allow-sleep", help="启用 caffeinate -i 防止空闲休眠断开行情长连接"),
+) -> None:
+    """安装 macOS LaunchAgent（RunAtLoad + KeepAlive），实现开机自启与崩溃自动拉起。"""
+    settings, mgr = _build_daemon_manager()
+    try:
+        res = mgr.install_launchd_agent(
+            target=target,
+            mode=mode.value,
+            universe_file=settings.universe_file,
+            strategies_file=settings.strategies_file,
+            host=host,
+            port=port,
+            prevent_idle_sleep=prevent_sleep,
+            cairn_home=settings.cairn_home,
+        )
+    except DaemonError as exc:
+        console.print(f"[bold red]✗ {exc}[/bold red]")
+        raise typer.Exit(code=1) from exc
+
+    lines = [
+        f"[bold green]✓ 已启用 macOS launchd 常驻保活[/bold green] ({res['label']})",
+        f"  PID: [bold cyan]{res.get('pid') or '启动中'}[/bold cyan] · 目标: [bold]{target.value}[/bold] · 防空闲休眠: [bold]{prevent_sleep}[/bold]",
+    ]
+    if target in (DaemonTarget.ALL, DaemonTarget.WEB):
+        lines.extend(_format_web_access_lines(host, port))
+    lines.append(f"  Plist: [dim]{res['plist_path']}[/dim]")
+    lines.append(f"  日志: [dim]{res['log_path']}[/dim]")
+    console.print("\n".join(lines))
+
+
+@daemon_app.command("uninstall-launchd")
+def daemon_uninstall_launchd() -> None:
+    """卸载 macOS LaunchAgent（关闭开机自启与 KeepAlive 保活）。"""
+    _, mgr = _build_daemon_manager()
+    res = mgr.uninstall_launchd_agent()
+    console.print(f"[yellow]✓ 已卸载 launchd 常驻守护 ({res['label']})。[/yellow]")
 
 
 def _render_ai_status_table(st: dict, env_path: Path, title: str = "Cairn AI 引擎配置") -> None:
@@ -1095,12 +1426,17 @@ def catalog_sync_cmd(
     markets: str = typer.Option("CN,HK,US", "--markets", "-m", help="逗号分隔市场列表，如 CN,HK,US"),
 ) -> None:
     """拉取全市场（A 股 / 港股 / 美股）股票与 ETF 名称目录到本地 SQLite（零 Longbridge 配额消耗）。"""
-    settings, state_db, _, _, _ = _load_runtime()
+    settings, state_db, store, auth_svc, _ = _load_runtime()
+    sync_svc = DataSyncService(
+        auth_service=auth_svc,
+        state_db=state_db,
+        store=store,
+        universe_path=settings.universe_file,
+    )
     mkt_tuple = tuple(m.strip().upper() for m in markets.split(",") if m.strip())
     console.print(f"[cyan]正在同步三地证券目录 ({', '.join(mkt_tuple or ('CN', 'HK', 'US'))})...[/cyan]")
     res = asyncio.run(
-        sync_symbol_catalog(
-            state_db,
+        sync_svc.sync_catalog(
             markets=mkt_tuple or ("CN", "HK", "US"),
             universe_path=settings.universe_file,
         )
@@ -1173,51 +1509,1026 @@ def watchlist_list_cmd(
     console.print(f"[dim]配置文件: {data['universe_path']}[/dim]")
 
 
+def _flatten_symbol_args(raw_args: list[str]) -> list[str]:
+    """Split space/comma-separated CLI symbol arguments into clean uppercase tickers."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in raw_args:
+        for part in raw.replace("，", ",").split(","):
+            sym = part.strip().upper()
+            if sym and sym not in seen:
+                seen.add(sym)
+                out.append(sym)
+    return out
+
+
 @watchlist_app.command("add")
 def watchlist_add_cmd(
-    symbol: str = typer.Argument(..., help="标的代码，如 700.HK / NVDA.US / 600519.SH"),
-    name: str = typer.Option("", "--name", "-n", help="可选名称（留空自动从本地目录补全）"),
+    symbols: list[str] = typer.Argument(..., help="一个或多个标的代码（空格或逗号分隔），如 700.HK NVDA.US 600519.SH"),
+    name: str = typer.Option("", "--name", "-n", help="仅单标的添加时生效的可选名称（留空自动从本地目录补全）"),
     session: Optional[TradeSessionFilter] = typer.Option(None, "--session", "-s", help="交易时段: intraday | all"),
     universe_file: Optional[Path] = typer.Option(None, "--universe-file", help="可选覆盖观察池文件"),
 ) -> None:
-    """向三地观察池添加标的（原子写入 universe.yaml，与 Web 和飞书三端同步）。"""
+    """向三地观察池添加单个或多个标的（原子写入 universe.yaml，与 Web 和飞书三端同步）。"""
     settings, state_db, _, _, _ = _load_runtime(universe_file=universe_file)
     eff_uni = universe_file.expanduser().resolve() if universe_file is not None else settings.universe_file
     svc = WatchlistService(universe_path=eff_uni, state_db=state_db)
+    parsed = _flatten_symbol_args(symbols)
+    if not parsed:
+        console.print("[bold red]✗ 请至少提供一个标的代码[/bold red]")
+        raise typer.Exit(code=1)
+
+    if len(parsed) == 1:
+        try:
+            res = svc.add_symbol(parsed[0], name=name, session=session)
+        except ValueError as exc:
+            console.print(f"[bold red]✗ {exc}[/bold red]")
+            raise typer.Exit(code=1) from exc
+        label = f"{res['symbol']} {res['name']}".strip()
+        if res["added"]:
+            console.print(f"[bold green]✓ 已添加到 {res['market']} 观察池：{label}[/bold green]（共 {res['total_count']} 只）")
+        else:
+            console.print(f"[yellow]ℹ {label} 已在 {res['market']} 观察池中[/yellow]（共 {res['total_count']} 只）")
+        return
+
     try:
-        res = svc.add_symbol(symbol, name=name, session=session)
+        res = svc.add_symbols(parsed, session=session)
     except ValueError as exc:
         console.print(f"[bold red]✗ {exc}[/bold red]")
         raise typer.Exit(code=1) from exc
-    label = f"{res['symbol']} {res['name']}".strip()
-    if res["added"]:
-        console.print(f"[bold green]✓ 已添加到 {res['market']} 观察池：{label}[/bold green]（共 {res['total_count']} 只）")
-    else:
-        console.print(f"[yellow]ℹ {label} 已在 {res['market']} 观察池中[/yellow]（共 {res['total_count']} 只）")
+
+    if res["added_count"] > 0:
+        added_labels = "、".join(f"{x['symbol']}({x['market']})" for x in res["added"])
+        console.print(
+            f"[bold green]✓ 已批量添加 {res['added_count']} 只标的[/bold green]：{added_labels}（共 {res['total_count']} 只）"
+        )
+    if res["already_exists_count"] > 0:
+        dup_labels = "、".join(x["symbol"] for x in res["already_exists"])
+        console.print(f"[yellow]ℹ 已跳过 {res['already_exists_count']} 只已存在标的[/yellow]：{dup_labels}")
+    if res["invalid_count"] > 0:
+        for inv in res["invalid"]:
+            console.print(f"[bold red]✗ {inv['symbol']}：{inv['reason']}[/bold red]")
+        if res["added_count"] == 0 and res["already_exists_count"] == 0:
+            raise typer.Exit(code=1)
 
 
 @watchlist_app.command("remove")
 @watchlist_app.command("rm", hidden=True)
 def watchlist_remove_cmd(
-    symbol: str = typer.Argument(..., help="待移除的标的代码，如 700.HK / NVDA.US"),
+    symbols: Optional[list[str]] = typer.Argument(None, help="一个或多个待移除的标的代码（空格或逗号分隔）"),
+    market: Optional[str] = typer.Option(None, "--market", "-m", help="搭配 --all 清空指定市场: HK | US | CN"),
+    all_items: bool = typer.Option(False, "--all", help="清空指定市场（或全部三地）观察池"),
+    yes: bool = typer.Option(False, "--yes", "-y", help="跳过清空确认提示"),
     universe_file: Optional[Path] = typer.Option(None, "--universe-file", help="可选覆盖观察池文件"),
 ) -> None:
-    """从三地观察池移除标的（原子写入 universe.yaml，与 Web 和飞书三端同步）。"""
+    """从三地观察池移除单个/多个标的，或清空指定市场（原子写入 universe.yaml，与 Web 和飞书三端同步）。"""
     settings, state_db, _, _, _ = _load_runtime(universe_file=universe_file)
     eff_uni = universe_file.expanduser().resolve() if universe_file is not None else settings.universe_file
     svc = WatchlistService(universe_path=eff_uni, state_db=state_db)
+
+    if all_items:
+        mkt_enum = None
+        if market and market.strip():
+            try:
+                from cairn.core.models import Market as _Market
+
+                mkt_enum = _Market(market.strip().upper())
+            except ValueError as exc:
+                console.print(f"[bold red]✗ 无效市场 '{market}'（仅支持 HK / US / CN）[/bold red]")
+                raise typer.Exit(code=1) from exc
+        scope = mkt_enum.value if mkt_enum is not None else "全部三地"
+        if not yes and not typer.confirm(f"确认清空 {scope} 观察池？", default=False):
+            console.print("[dim]已取消操作[/dim]")
+            return
+        res = svc.clear_market(mkt_enum)
+        if res["removed_count"] > 0:
+            console.print(
+                f"[bold green]✓ 已清空 {scope} 观察池，共移除 {res['removed_count']} 只标的[/bold green]（剩余 {res['total_count']} 只）"
+            )
+        else:
+            console.print(f"[yellow]ℹ {scope} 观察池当前为空[/yellow]")
+        return
+
+    parsed = _flatten_symbol_args(symbols or [])
+    if not parsed:
+        console.print("[bold red]✗ 请提供待移除的标的代码，或使用 --all [--market HK|US|CN] 清空观察池[/bold red]")
+        raise typer.Exit(code=1)
+
+    if len(parsed) == 1:
+        try:
+            res = svc.remove_symbol(parsed[0])
+        except ValueError as exc:
+            console.print(f"[bold red]✗ {exc}[/bold red]")
+            raise typer.Exit(code=1) from exc
+        if res["removed"]:
+            console.print(
+                f"[bold green]✓ 已从 {res['market']} 观察池移除：{res['symbol']}[/bold green]（剩余 {res['total_count']} 只）"
+            )
+        else:
+            console.print(f"[yellow]⚠ 观察池中未找到 {res['symbol']}[/yellow]")
+            raise typer.Exit(code=1)
+        return
+
     try:
-        res = svc.remove_symbol(symbol)
+        res = svc.remove_symbols(parsed)
     except ValueError as exc:
         console.print(f"[bold red]✗ {exc}[/bold red]")
         raise typer.Exit(code=1) from exc
-    if res["removed"]:
+
+    if res["removed_count"] > 0:
+        rm_labels = "、".join(x["symbol"] for x in res["removed"])
         console.print(
-            f"[bold green]✓ 已从 {res['market']} 观察池移除：{res['symbol']}[/bold green]（剩余 {res['total_count']} 只）"
+            f"[bold green]✓ 已批量移除 {res['removed_count']} 只标的[/bold green]：{rm_labels}（剩余 {res['total_count']} 只）"
+        )
+    if res["not_found_count"] > 0:
+        console.print(f"[yellow]⚠ 未找到 {res['not_found_count']} 只标的[/yellow]：{'、'.join(res['not_found'])}")
+    if res["removed_count"] == 0:
+        raise typer.Exit(code=1)
+
+
+def _fmt_backup_bytes(num_bytes: int | float | None) -> str:
+    if num_bytes is None:
+        return "—"
+    val = float(num_bytes)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if abs(val) < 1024.0 or unit == "TB":
+            return f"{val:.2f} {unit}" if unit != "B" else f"{int(val)} B"
+        val /= 1024.0
+    return f"{val:.2f} TB"
+
+
+@backup_app.command("status")
+def backup_status_cmd(
+    remote: Optional[str] = typer.Option(None, "--remote", help="覆盖 rclone 目标路径（默认 gdrive:cairn-backup）"),
+    remote_info: bool = typer.Option(False, "--remote-info", "-r", help="同时向 Google Drive 查询云端配额与已备份体积"),
+) -> None:
+    """查看 Google Drive 云端增量备份与定时任务状态。"""
+    settings = load_settings()
+    settings.ensure_dirs()
+    svc = BackupService(settings, remote=remote)
+    st = svc.get_status(include_remote=remote_info)
+    sched = st["schedule"]
+
+    tbl = Table(title="Cairn Google Drive 云端增量备份状态")
+    tbl.add_column("项目", style="bold cyan")
+    tbl.add_column("状态 / 值")
+    tbl.add_row("rclone 工具", st["rclone_bin"] or "[red]未安装[/red]")
+    tbl.add_row(
+        "目标云端路径",
+        f"{st['remote']} ({'[green]已就绪[/green]' if st['remote_configured'] else '[red]未配置[/red]'})",
+    )
+    tbl.add_row("当前状态", "[bold cyan]同步中...[/bold cyan]" if st["running"] else str(st["last_status"]))
+    tbl.add_row("本地数据库体积", f"{st['local_data_mb']:.2f} MB")
+    tbl.add_row("上次同步完成", str(st["last_finished_at"] or st["last_run_at"] or "尚未同步"))
+    if st["last_duration_seconds"] is not None:
+        tbl.add_row("上次耗时 / 来源", f"{st['last_duration_seconds']}s · {st['last_source'] or '-'}")
+    if st["last_error"]:
+        tbl.add_row("最近错误", f"[red]{st['last_error']}[/red]")
+    if st["quota_total_bytes"] is not None:
+        tbl.add_row(
+            "Drive 剩余 / 总空间",
+            f"{_fmt_backup_bytes(st['quota_free_bytes'])} / {_fmt_backup_bytes(st['quota_total_bytes'])}",
+        )
+    if st["backup_bytes"] is not None:
+        fc = st["backup_file_count"]
+        tbl.add_row(
+            "云端已备份体积",
+            f"{_fmt_backup_bytes(st['backup_bytes'])}" + (f" ({int(fc):,} 文件)" if fc is not None else ""),
+        )
+    sched_str = (
+        f"[green]已开启[/green] · 每 {sched['interval_hours']} 小时自动增量同步（macOS launchd 纯脚本 · 0 AI）"
+        if sched["enabled"]
+        else f"[yellow]未开启[/yellow]（默认 {sched['interval_hours']} 小时 · 运行 `cairn backup schedule --enable --hours 6` 开启）"
+    )
+    tbl.add_row("定时增量同步", sched_str)
+    tbl.add_row("备份日志", st["log_file"])
+    console.print(tbl)
+
+
+@backup_app.command("run")
+def backup_run_cmd(
+    remote: Optional[str] = typer.Option(None, "--remote", help="覆盖 rclone 目标路径（默认 gdrive:cairn-backup）"),
+    data_only: bool = typer.Option(False, "--data-only", help="仅备份 ~/.cairn/data（跳过 config 和 reports）"),
+    mirror: bool = typer.Option(False, "--mirror", help="使用 rclone sync 镜像删除远端多余文件（默认安全 copy）"),
+    dry_run: bool = typer.Option(False, "--dry-run", help="仅预演变更，不上传文件"),
+    source: str = typer.Option("cli", "--source", hidden=True, help="触发来源标识 (cli|launchd|web|feishu)"),
+    alert_on_failure: Optional[bool] = typer.Option(
+        None,
+        "--alert/--no-alert",
+        help="失败时是否推送飞书运维告警（默认 launchd 自动触发开启，手动 CLI 关闭）",
+    ),
+) -> None:
+    """执行一次 SQLite WAL 热快照 + Parquet 增量备份到 Google Drive（纯本地脚本 · 0 AI）。"""
+    settings, state_db, store, auth_svc, _ = _load_runtime()
+    ops_db = OpsLogDatabase(settings.cairn_data_dir / "cairn_ops.sqlite")
+    svc = BackupService(settings, remote=remote)
+    mode_tag = "DRY-RUN" if dry_run else ("mirror/sync" if mirror else "incremental copy")
+    console.print(f"[cyan]开始备份至 {svc.remote}[/cyan]（模式={mode_tag} · SQLite WAL 热快照 + Parquet 增量）...")
+
+    run_id = ops_db.start_job_run(
+        job_name="gdrive_backup",
+        trigger_source=source,
+        total_items=1,
+        meta={"remote": svc.remote, "mode": mode_tag, "dry_run": dry_run},
+    )
+    t0 = time.monotonic()
+    should_alert = (source == "launchd") if alert_on_failure is None else alert_on_failure
+
+    try:
+        res = svc.run_backup(
+            source=source,
+            remote=remote,
+            data_only=data_only,
+            mirror=mirror,
+            dry_run=dry_run,
+        )
+    except (RuntimeError, ValueError) as exc:
+        dur = round(time.monotonic() - t0, 2)
+        err_msg = str(exc)
+        ops_db.safe_record_api_error(
+            source="ops_backup",
+            endpoint=f"gdrive:{svc.remote}",
+            error_type=type(exc).__name__,
+            message=err_msg,
+            duration_ms=dur * 1000.0,
+            context={"job_name": "gdrive_backup", "run_id": run_id, "trigger": source},
+        )
+        alert_sent = False
+        if should_alert:
+            ops_svc = OpsService(
+                settings=settings,
+                auth_service=auth_svc,
+                state_db=state_db,
+                store=store,
+                ops_db=ops_db,
+                console=console,
+            )
+            outcomes = asyncio.run(
+                ops_svc.send_ops_alert(
+                    title="Cairn 云端备份告警",
+                    job_name="gdrive_backup",
+                    summary=f"Google Drive 增量备份失败：{err_msg[:140]}",
+                    failed_items=[{"target": svc.remote, "attempts": 1, "error": err_msg}],
+                    total_items=1,
+                    failed_count=1,
+                    max_retries=1,
+                    duration_seconds=dur,
+                    trigger_source=source,
+                )
+            )
+            alert_sent = any(outcomes.values())
+        ops_db.finish_job_run(
+            run_id,
+            status="failed",
+            total_items=1,
+            succeeded_items=0,
+            failed_items=1,
+            alert_sent=alert_sent,
+            summary="Google Drive 备份失败",
+            error_message=err_msg,
+            duration_seconds=dur,
+        )
+        console.print(f"[bold red]✗ 备份失败：{exc}[/bold red]")
+        raise typer.Exit(code=1) from exc
+
+    stage_names = ", ".join(s["name"] for s in res["stages"])
+    ops_db.finish_job_run(
+        run_id,
+        status="ok",
+        total_items=len(res["stages"]),
+        succeeded_items=len(res["stages"]),
+        failed_items=0,
+        summary=f"云端备份完成 ({stage_names})",
+        duration_seconds=float(res["duration_seconds"]),
+    )
+    console.print(
+        f"[bold green]✓ 云端增量备份完成[/bold green] · 耗时 [bold]{res['duration_seconds']}s[/bold] · "
+        f"SQLite 快照 {_fmt_backup_bytes(res['sqlite_snapshot_bytes'])} · 本地数据 {res['local_data_mb']:.2f} MB\n"
+        f"[dim]已完成阶段：{stage_names} · 目标：{res['remote']}[/dim]"
+    )
+
+
+@backup_app.command("schedule")
+def backup_schedule_cmd(
+    enable: Optional[bool] = typer.Option(None, "--enable/--disable", help="开启或关闭 macOS launchd 定时增量备份"),
+    hours: int = typer.Option(6, "--hours", "-H", help="自动同步间隔（小时，支持 1 / 2 / 4 / 6 / 12 / 24）"),
+    remote: Optional[str] = typer.Option(None, "--remote", help="覆盖目标路径（默认 gdrive:cairn-backup）"),
+    data_only: bool = typer.Option(False, "--data-only", help="定时任务仅同步 ~/.cairn/data"),
+) -> None:
+    """配置或查看 macOS launchd 定时增量同步（纯脚本守护 · 0 AI、0 Token 消耗）。"""
+    settings = load_settings()
+    settings.ensure_dirs()
+    svc = BackupService(settings, remote=remote)
+
+    if enable is None:
+        sched = svc.get_schedule_status()
+        state = "[green]已开启[/green]" if sched["enabled"] else "[yellow]未开启[/yellow]"
+        console.print(
+            f"定时同步状态: {state} · 间隔: [bold]{sched['interval_hours']} 小时[/bold] · "
+            f"目标: [cyan]{sched['remote']}[/cyan]\n"
+            f"Plist: [dim]{sched['plist_path']}[/dim]"
+        )
+        return
+
+    try:
+        sched = svc.configure_schedule(
+            enabled=enable,
+            interval_hours=hours,
+            remote=remote,
+            data_only=data_only,
+        )
+    except (RuntimeError, ValueError) as exc:
+        console.print(f"[bold red]✗ 配置定时任务失败：{exc}[/bold red]")
+        raise typer.Exit(code=1) from exc
+
+    if sched["enabled"]:
+        console.print(
+            f"[bold green]✓ 已开启 macOS launchd 定时增量同步[/bold green]：每 [bold]{sched['interval_hours']} 小时[/bold] 自动备份至 [cyan]{sched['remote']}[/cyan]\n"
+            f"[dim]Plist: {sched['plist_path']} · 日志: {sched['log_path']}[/dim]"
         )
     else:
-        console.print(f"[yellow]⚠ 观察池中未找到 {res['symbol']}[/yellow]")
+        console.print("[yellow]✓ 已关闭并卸载 macOS launchd 定时增量同步任务。[/yellow]")
+
+
+# --- Unified Ops: Daily Resilient Sync (15x Retry + Feishu Alert + cairn_ops.sqlite) ---
+
+
+def _parse_hhmm(raw: str) -> tuple[int, int]:
+    parts = raw.strip().split(":")
+    if len(parts) != 2 or not parts[0].isdigit() or not parts[1].isdigit():
+        raise ValueError(f"时间格式必须为 HH:MM，收到: {raw}")
+    h, m = int(parts[0]), int(parts[1])
+    if not (0 <= h <= 23 and 0 <= m <= 59):
+        raise ValueError(f"时间超出范围: {raw}")
+    return h, m
+
+
+@ops_app.command("sync-daily")
+def ops_sync_daily_cmd(
+    markets: Optional[str] = typer.Option(None, "--markets", "-m", help="逗号分隔市场，如 CN,HK 或 US（留空同步全部三地）"),
+    periods: str = typer.Option("1m,day", "--periods", "-p", help="逗号分隔周期，默认 1m,day"),
+    days_intraday: int = typer.Option(5, "--days-intraday", help="分钟线增量回看天数（缓存优先，仅补最新缺口）"),
+    days_daily: int = typer.Option(15, "--days-daily", help="日线增量回看天数（缓存优先，仅补最新缺口）"),
+    source: DataSource = typer.Option(
+        DataSource.LONGBRIDGE,
+        "--source",
+        help="数据源（默认 longbridge，不依赖可能到期的 Tushare）",
+    ),
+    max_retries: int = typer.Option(15, "--max-retries", "-r", help="单个标的失败后最大重试次数（默认 15）"),
+    symbols: Optional[str] = typer.Option(None, "--symbols", help="可选：仅同步指定逗号分隔标的"),
+    trigger: str = typer.Option("cli", "--trigger", help="触发来源标识 (cli|launchd|orca)"),
+    alert: bool = typer.Option(True, "--alert/--no-alert", help="重试耗尽仍有失败时发送飞书+macOS告警"),
+    universe_file: Optional[Path] = typer.Option(None, "--universe-file", help="观察池配置文件"),
+) -> None:
+    """Longbridge 优先的每日盘后增量同步（1m + 日线 + 静态信息 + 除权），失败最多重试 15 次并落库 cairn_ops.sqlite + 飞书告警。"""
+    settings, state_db, store, auth_svc, _ = _load_runtime(universe_file=universe_file)
+    eff_uni = universe_file.expanduser().resolve() if universe_file is not None else settings.universe_file
+    ops_db = OpsLogDatabase(settings.cairn_data_dir / "cairn_ops.sqlite")
+    ops_svc = OpsService(
+        settings=settings,
+        auth_service=auth_svc,
+        state_db=state_db,
+        store=store,
+        ops_db=ops_db,
+        console=console,
+    )
+
+    mkt_set: set[Market] | None = None
+    if markets and markets.strip():
+        try:
+            mkt_set = {Market(m.strip().upper()) for m in markets.split(",") if m.strip()}
+        except ValueError as exc:
+            console.print(f"[bold red]✗ 无效市场参数 '{markets}'（仅支持 CN / HK / US）[/bold red]")
+            raise typer.Exit(code=1) from exc
+
+    try:
+        period_tuple = tuple(Period(p.strip().lower()) for p in periods.split(",") if p.strip())
+    except ValueError as exc:
+        console.print(f"[bold red]✗ 无效周期参数 '{periods}'：{exc}[/bold red]")
+        raise typer.Exit(code=1) from exc
+
+    sym_list = [s.strip().upper() for s in symbols.split(",") if s.strip()] if symbols else None
+
+    res = asyncio.run(
+        ops_svc.run_daily_sync(
+            markets=mkt_set,
+            periods=period_tuple or (Period.MIN_1, Period.DAY),
+            days_intraday=days_intraday,
+            days_daily=days_daily,
+            source=source,
+            max_retries=max_retries,
+            trigger_source=trigger,
+            alert_on_failure=alert,
+            symbols=sym_list,
+            universe_path=eff_uni,
+        )
+    )
+
+    if res["ok"]:
+        console.print(f"[bold green]✓ {res['job_name']} 完成[/bold green] · {res['summary']} · 耗时 {res['duration_seconds']}s")
+    else:
+        console.print(
+            f"[bold red]✗ {res['job_name']} 结束 ({res['status']})[/bold red] · {res['summary']} · "
+            f"飞书/系统告警={'已发送' if res['alert_sent'] else '未发送'} · 故障已写入 {ops_db.db_path}"
+        )
         raise typer.Exit(code=1)
+
+
+@ops_app.command("sync-catalog")
+def ops_sync_catalog_cmd(
+    markets: str = typer.Option("CN,HK,US", "--markets", "-m", help="逗号分隔市场列表"),
+    max_retries: int = typer.Option(15, "--max-retries", "-r", help="失败最大重试次数"),
+    trigger: str = typer.Option("cli", "--trigger", help="触发来源标识"),
+    alert: bool = typer.Option(True, "--alert/--no-alert", help="失败时是否推送飞书告警"),
+) -> None:
+    """带重试、cairn_ops.sqlite 记录与飞书告警的全市场证券名称目录同步（零 Longbridge 配额）。"""
+    settings, state_db, store, auth_svc, _ = _load_runtime()
+    ops_db = OpsLogDatabase(settings.cairn_data_dir / "cairn_ops.sqlite")
+    ops_svc = OpsService(
+        settings=settings,
+        auth_service=auth_svc,
+        state_db=state_db,
+        store=store,
+        ops_db=ops_db,
+        console=console,
+    )
+    mkt_tuple = tuple(m.strip().upper() for m in markets.split(",") if m.strip()) or ("CN", "HK", "US")
+    res = asyncio.run(
+        ops_svc.run_catalog_sync(
+            markets=mkt_tuple,
+            max_retries=max_retries,
+            trigger_source=trigger,
+            alert_on_failure=alert,
+        )
+    )
+    if res["ok"]:
+        console.print(f"[bold green]✓ {res['summary']}[/bold green] · 耗时 {res['duration_seconds']}s")
+    else:
+        console.print(f"[bold red]✗ 证券目录同步失败：{res.get('error')}[/bold red]")
+        raise typer.Exit(code=1)
+
+
+@ops_app.command("schedule")
+def ops_schedule_cmd(
+    install: bool = typer.Option(False, "--install", help="安装/更新每日盘后 Longbridge 增量同步、每日缺口补全与每周目录刷新 launchd 定时任务"),
+    uninstall: bool = typer.Option(False, "--uninstall", help="卸载上述 launchd 定时任务"),
+    apac: str = typer.Option("16:45", "--apac", help="每天 A股+港股 盘后增量同步时间 (HH:MM)"),
+    us: str = typer.Option("06:45", "--us", help="每天 美股 盘后增量同步时间 (HH:MM)"),
+    gap_check: str = typer.Option("07:30", "--gap-check", help="每天三地 1m 缺口巡检与精确补洞时间 (HH:MM)"),
+    max_retries: int = typer.Option(15, "--max-retries", help="定时任务单标的失败最大重试次数"),
+) -> None:
+    """管理 Cairn 每日盘后增量同步、每日缺口补全与每周目录刷新的 macOS launchd 定时任务（不干扰正在跑的历史补录）。"""
+    settings, state_db, store, auth_svc, _ = _load_runtime()
+    ops_svc = OpsService(
+        settings=settings,
+        auth_service=auth_svc,
+        state_db=state_db,
+        store=store,
+        console=console,
+    )
+
+    if install and uninstall:
+        console.print("[bold red]✗ 不能同时指定 --install 和 --uninstall。[/bold red]")
+        raise typer.Exit(code=1)
+
+    if install:
+        try:
+            apac_hm = _parse_hhmm(apac)
+            us_hm = _parse_hhmm(us)
+            gap_hm = _parse_hhmm(gap_check)
+            installed = ops_svc.install_schedules(
+                apac_hm=apac_hm,
+                us_hm=us_hm,
+                gap_check_hm=gap_hm,
+                max_retries=max_retries,
+            )
+        except (RuntimeError, ValueError) as exc:
+            console.print(f"[bold red]✗ 安装定时任务失败：{exc}[/bold red]")
+            raise typer.Exit(code=1) from exc
+        tbl = Table(title="✓ 已启用 macOS launchd 常态化数据同步定时任务")
+        tbl.add_column("任务", style="bold cyan")
+        tbl.add_column("Label")
+        tbl.add_column("计划")
+        tbl.add_column("日志路径", style="dim")
+        for it in installed:
+            tbl.add_row(it["name"], it["label"], it["description"], it["log_path"])
+        console.print(tbl)
+        return
+
+    if uninstall:
+        removed = ops_svc.uninstall_schedules()
+        console.print(f"[yellow]✓ 已卸载 {len(removed)} 个定时任务：{', '.join(removed) or '无'}[/yellow]")
+        return
+
+    statuses = ops_svc.get_schedules_status()
+    tbl = Table(title="Cairn macOS launchd 常态化数据同步定时任务状态")
+    tbl.add_column("任务", style="bold cyan")
+    tbl.add_column("Label")
+    tbl.add_column("状态")
+    tbl.add_column("定时计划")
+    tbl.add_column("日志路径", style="dim")
+    for st in statuses:
+        badge = "[green]已加载 (LOADED)[/green]" if st["loaded"] else "[yellow]未启用[/yellow]"
+        tbl.add_row(st["name"], st["label"], badge, st["schedule"], st["log_path"])
+    console.print(tbl)
+
+
+@ops_app.command("report")
+def ops_report_cmd(
+    hours: int = typer.Option(24, "--hours", "-H", help="统计最近 N 小时的运维情况（默认 24）"),
+    as_json: bool = typer.Option(False, "--json", help="输出结构化 JSON（便于 Orca 每日巡检自动解析）"),
+) -> None:
+    """汇总 cairn_ops.sqlite 错误热点、近期定时任务执行状态、守护进程与备份健康度。"""
+    settings, state_db, store, auth_svc, _ = _load_runtime()
+    ops_db = OpsLogDatabase(settings.cairn_data_dir / "cairn_ops.sqlite")
+    ops_svc = OpsService(
+        settings=settings,
+        auth_service=auth_svc,
+        state_db=state_db,
+        store=store,
+        ops_db=ops_db,
+        console=console,
+    )
+    _, mgr = _build_daemon_manager(settings)
+    backup_svc = BackupService(settings)
+
+    report = ops_db.get_ops_report(hours=hours)
+    payload = {
+        **report,
+        "daemon": {
+            "running": mgr.status(clean_stale=False).running,
+            "launchd": mgr.get_launchd_status(),
+            "web": read_web_runtime(settings.cairn_data_dir, clean_stale=False, probe_default_port=True),
+        },
+        "schedules": ops_svc.get_schedules_status(),
+        "backup": backup_svc.get_status(include_remote=False),
+    }
+
+    if as_json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2, default=str))
+        return
+
+    console.print(
+        f"\n[bold cyan]Cairn 运维健康报告[/bold cyan] · 窗口: 最近 [bold]{hours}h[/bold] · "
+        f"库: [dim]{ops_db.db_path}[/dim]"
+    )
+    console.print(
+        f"窗口内错误总数: [bold]{report['window_error_count']}[/bold] · "
+        f"历史累计错误: [bold]{report['summary']['total']}[/bold] · "
+        f"Daemon launchd: {'[green]已加载[/green]' if payload['daemon']['launchd']['loaded'] else '[yellow]未启用[/yellow]'}"
+    )
+
+    if report["hotspots"]:
+        ht = Table(title=f"错误热点 Top（最近 {hours}h，按频次降序）")
+        ht.add_column("次数", justify="right", style="bold red")
+        ht.add_column("来源", style="cyan")
+        ht.add_column("端点/标的")
+        ht.add_column("错误类型")
+        ht.add_column("最近时间 (UTC)")
+        ht.add_column("示例消息")
+        for h in report["hotspots"]:
+            ht.add_row(
+                str(h["count"]),
+                h["source"],
+                h["endpoint"],
+                h["error_type"],
+                str(h["last_at"] or "")[:19],
+                h["sample_message"][:80],
+            )
+        console.print(ht)
+    else:
+        console.print(f"[green]✓ 最近 {hours}h 内 cairn_ops.sqlite 无错误记录。[/green]")
+
+    if report["latest_by_job"]:
+        jt = Table(title="各运维任务最近一次执行记录")
+        jt.add_column("任务", style="bold cyan")
+        jt.add_column("状态")
+        jt.add_column("来源")
+        jt.add_column("成功/总数", justify="right")
+        jt.add_column("重试", justify="right")
+        jt.add_column("耗时", justify="right")
+        jt.add_column("开始时间 (UTC)")
+        jt.add_column("摘要")
+        for r in report["latest_by_job"]:
+            st_c = "green" if r["status"] == "ok" else ("yellow" if r["status"] == "running" else "red")
+            jt.add_row(
+                r["job_name"],
+                f"[{st_c}]{r['status']}[/{st_c}]",
+                r["trigger_source"],
+                f"{r['succeeded_items']}/{r['total_items']}",
+                str(r["retries_total"]),
+                f"{r['duration_seconds']}s" if r["duration_seconds"] is not None else "-",
+                str(r["started_at"] or "")[:19],
+                str(r["summary"] or "")[:60],
+            )
+        console.print(jt)
+
+
+@ops_app.command("precheck")
+def ops_precheck_cmd(
+    hours: int = typer.Option(24, "--hours", "-H", help="检查最近 N 小时的运维状态（默认 24）"),
+    min_repeat: int = typer.Option(3, "--min-repeat", help="同类瞬时错误达到该次数才视为高频异常（默认 3）"),
+) -> None:
+    """Orca 自动化预检钩子：发现高频错误或明显故障返回退出码 0（触发 Agent 排查），一切正常或仅偶发超时返回退出码 1（跳过执行，0 Token）。"""
+    settings, _, _, _, _ = _load_runtime()
+    ops_db = OpsLogDatabase(settings.cairn_data_dir / "cairn_ops.sqlite")
+    _, mgr = _build_daemon_manager(settings)
+    backup_svc = BackupService(settings)
+
+    report = ops_db.get_ops_report(hours=hours)
+    ld = mgr.get_launchd_status()
+    daemon_running = mgr.status(clean_stale=False).running or bool(ld.get("loaded"))
+    backup_st = backup_svc.get_status(include_remote=False)
+
+    anomalies: list[str] = []
+
+    if not daemon_running:
+        anomalies.append("常驻守护进程 com.cairn.daemon 未运行")
+    if probe_local_cairn_web("127.0.0.1", 8787) is None:
+        anomalies.append("本地 Web 健康检查 http://127.0.0.1:8787/api/health 不可达")
+
+    for run in report.get("recent_job_runs", []):
+        st = str(run.get("status") or "")
+        if st in ("failed", "partial_failed"):
+            anomalies.append(
+                f"定时任务 {run.get('job_name')} 状态={st}（失败 {run.get('failed_items', 0)} 项）："
+                f"{str(run.get('error_message') or run.get('summary') or '')[:100]}"
+            )
+
+    if backup_st.get("last_status") == "error":
+        anomalies.append(f"云端备份上次失败：{str(backup_st.get('last_error') or '')[:100]}")
+
+    transient_keywords = ("timeout", "timed out", "readtimeout", "connecttimeout", "429", "rate limit", "connection reset", "temporarily unavailable")
+    for h in report.get("hotspots", []):
+        cnt = int(h.get("count", 0))
+        et = str(h.get("error_type") or "").lower()
+        msg = str(h.get("sample_message") or "").lower()
+        is_transient = any(kw in et or kw in msg for kw in transient_keywords)
+        if cnt >= min_repeat or not is_transient:
+            anomalies.append(
+                f"错误热点 [{h.get('source')}] {h.get('endpoint')} ×{cnt} ({h.get('error_type')}): "
+                f"{str(h.get('sample_message') or '')[:100]}"
+            )
+
+    if anomalies:
+        print(f"ANOMALY_DETECTED ({len(anomalies)}):")
+        for item in anomalies[:10]:
+            print(f"  - {item}")
+        raise typer.Exit(code=0)
+
+    print(f"OK: 最近 {hours}h 运维正常（无高频错误或明显故障，跳过 Agent 唤醒）")
+    raise typer.Exit(code=1)
+
+
+@ops_app.command("errors")
+def ops_errors_cmd(
+    source: Optional[str] = typer.Option(None, "--source", "-s", help="按来源过滤，如 ops_sync / ops_backup / web_api"),
+    limit: int = typer.Option(30, "--limit", "-n", help="显示最近 N 条失败日志"),
+) -> None:
+    """查看 ~/.cairn/data/cairn_ops.sqlite 中记录的近期失败明细。"""
+    settings = load_settings()
+    settings.ensure_dirs()
+    ops_db = OpsLogDatabase(settings.cairn_data_dir / "cairn_ops.sqlite")
+    rows = ops_db.list_api_errors(source=source, limit=limit)
+    if not rows:
+        console.print(f"[green]cairn_ops.sqlite 中暂无匹配的失败记录（{ops_db.db_path}）。[/green]")
+        return
+    tbl = Table(title=f"cairn_ops.sqlite 失败明细（最近 {len(rows)} 条）")
+    tbl.add_column("ID", justify="right", style="dim")
+    tbl.add_column("时间 (UTC)")
+    tbl.add_column("来源", style="cyan")
+    tbl.add_column("端点/标的")
+    tbl.add_column("类型", style="yellow")
+    tbl.add_column("错误消息")
+    for r in rows:
+        tbl.add_row(
+            str(r["id"]),
+            str(r["created_at"])[:19],
+            str(r["source"]),
+            str(r["endpoint"]),
+            str(r["error_type"]),
+            str(r["message"])[:100],
+        )
+    console.print(tbl)
+
+
+@ops_app.command("check-gaps")
+def ops_check_gaps_cmd(
+    markets: Optional[str] = typer.Option(None, "--markets", "-m", help="逗号分隔市场，如 CN,HK 或 US（留空全三地）"),
+    symbols: Optional[str] = typer.Option(None, "--symbols", help="可选：仅检查指定逗号分隔标的"),
+    lookback_days: int = typer.Option(14, "--lookback-days", "-d", help="回看最近 N 天内的 1m 分钟线缺口（默认 14）"),
+    include_verified: bool = typer.Option(False, "--include-verified", help="包含已核实源头无成交的缺口"),
+    as_json: bool = typer.Option(False, "--json", help="输出 JSON"),
+) -> None:
+    """只读巡检本地 1m 分钟线是否存在盘中少根、断电空洞或整交易日缺失（零 API 请求）。"""
+    settings, state_db, store, auth_svc, _ = _load_runtime()
+    ops_db = OpsLogDatabase(settings.cairn_data_dir / "cairn_ops.sqlite")
+    sync_svc = DataSyncService(
+        auth_service=auth_svc,
+        state_db=state_db,
+        store=store,
+        ops_db=ops_db,
+        universe_path=settings.universe_file,
+    )
+    mkt_set: set[Market] | None = None
+    if markets and markets.strip():
+        try:
+            mkt_set = {Market(m.strip().upper()) for m in markets.split(",") if m.strip()}
+        except ValueError as exc:
+            console.print(f"[bold red]✗ 无效市场参数 '{markets}'（仅支持 CN / HK / US）[/bold red]")
+            raise typer.Exit(code=1) from exc
+    sym_list = [s.strip().upper() for s in symbols.split(",") if s.strip()] if symbols else None
+
+    audit = sync_svc.audit_gaps(
+        markets=mkt_set,
+        symbols=sym_list,
+        lookback_days=lookback_days,
+        include_verified=include_verified,
+    )
+    gaps = audit["gaps"]
+    uni_names: dict[str, str] = {}
+    if settings.universe_file.exists():
+        try:
+            for _, grp in load_universe(settings.universe_file).markets.items():
+                for entry in grp.symbols:
+                    if entry.name:
+                        uni_names[entry.symbol.upper()] = entry.name
+        except Exception:
+            pass
+    statics_map = {s.symbol.upper(): s for s in state_db.list_all_statics()}
+    catalog_names = state_db.lookup_catalog_names([g.symbol.upper() for g in gaps])
+
+    def _gap_name(sym: str) -> str:
+        u = sym.upper()
+        st = statics_map.get(u)
+        return (
+            (st.name_zh or uni_names.get(u, "") or catalog_names.get(u, "") or st.name_en)
+            if st
+            else (uni_names.get(u, "") or catalog_names.get(u, ""))
+        )
+
+    if as_json:
+        payload = {
+            **{k: v for k, v in audit.items() if k != "gaps"},
+            "gaps": [{**g.to_dict(), "name": _gap_name(g.symbol)} for g in gaps],
+        }
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return
+
+    console.print(
+        f"\n[bold cyan]Cairn 1m 分钟线完整性巡检[/bold cyan] · 近 [bold]{lookback_days}[/bold] 天 · "
+        f"扫描 {audit['cached_symbols']}/{audit['scanned_symbols']} 只已缓存标的"
+    )
+    console.print(
+        f"检出缺口: [bold]{audit['total_gaps']}[/bold] 处（影响 {audit['affected_symbols_count']} 只标的，"
+        f"盘中少根 {audit['intraday_gap_count']} 处 / 整日缺失 {audit['missing_day_count']} 处，"
+        f"共缺 {audit['total_missing_minutes']:,} 分钟）"
+    )
+    if not gaps:
+        console.print("[bold green]✓ 未发现任何未核实的 1m 分钟线缺口。[/bold green]")
+        return
+
+    tbl = Table(title=f"检出缺口明细（展示前 {min(len(gaps), 40)} / {len(gaps)} 处）")
+    tbl.add_column("标的", style="bold cyan")
+    tbl.add_column("名称")
+    tbl.add_column("市场")
+    tbl.add_column("交易日")
+    tbl.add_column("类型")
+    tbl.add_column("缺失时段(本地)")
+    tbl.add_column("缺口分钟数", justify="right", style="yellow")
+    for g in gaps[:40]:
+        tbl.add_row(
+            g.symbol,
+            _gap_name(g.symbol) or "-",
+            g.market.value,
+            g.trade_date,
+            g.kind,
+            f"{g.start_local} ~ {g.end_local}",
+            str(g.missing_minutes),
+        )
+    console.print(tbl)
+    console.print("[dim]提示：运行 `cairn ops repair-gaps` 即可针对上述缺口向 Longbridge 精确区间补洞。[/dim]")
+
+
+@ops_app.command("repair-gaps")
+def ops_repair_gaps_cmd(
+    markets: Optional[str] = typer.Option(None, "--markets", "-m", help="逗号分隔市场，如 CN,HK 或 US（留空全三地）"),
+    symbols: Optional[str] = typer.Option(None, "--symbols", help="可选：仅检查并补全指定逗号分隔标的"),
+    lookback_days: int = typer.Option(14, "--lookback-days", "-d", help="回看最近 N 天内的 1m 缺口（默认 14）"),
+    max_retries: int = typer.Option(15, "--max-retries", "-r", help="单日缺口补洞最大重试次数（默认 15）"),
+    dry_run: bool = typer.Option(False, "--dry-run", help="仅检查不拉取"),
+    trigger: str = typer.Option("cli", "--trigger", help="触发来源标识 (cli|launchd|orca)"),
+    alert: bool = typer.Option(True, "--alert/--no-alert", help="重试耗尽仍有失败时发送飞书+macOS告警"),
+) -> None:
+    """自动巡检并向 Longbridge 精确区间补齐 1m 缺失分钟线（源头无成交自动记入 verified_gaps 防重复白拉）。"""
+    settings, state_db, store, auth_svc, _ = _load_runtime()
+    ops_db = OpsLogDatabase(settings.cairn_data_dir / "cairn_ops.sqlite")
+    ops_svc = OpsService(
+        settings=settings,
+        auth_service=auth_svc,
+        state_db=state_db,
+        store=store,
+        ops_db=ops_db,
+        console=console,
+    )
+    mkt_set: set[Market] | None = None
+    if markets and markets.strip():
+        try:
+            mkt_set = {Market(m.strip().upper()) for m in markets.split(",") if m.strip()}
+        except ValueError as exc:
+            console.print(f"[bold red]✗ 无效市场参数 '{markets}'（仅支持 CN / HK / US）[/bold red]")
+            raise typer.Exit(code=1) from exc
+    sym_list = [s.strip().upper() for s in symbols.split(",") if s.strip()] if symbols else None
+
+    res = asyncio.run(
+        ops_svc.run_gap_repair(
+            markets=mkt_set,
+            symbols=sym_list,
+            lookback_days=lookback_days,
+            max_retries=max_retries,
+            trigger_source=trigger,
+            alert_on_failure=alert,
+            dry_run=dry_run,
+        )
+    )
+    if dry_run:
+        console.print(
+            f"[cyan]DRY-RUN 巡检完成[/cyan]：扫描 {res['cached_symbols']} 只标的，检出 {res['total_gaps']} 处缺口"
+            f"（共 {res['total_missing_minutes']:,} 分钟）"
+        )
+        return
+    if res["ok"]:
+        console.print(f"[bold green]✓ 缺口巡检与补全完成[/bold green] · {res['summary']} · 耗时 {res['duration_seconds']}s")
+    else:
+        console.print(
+            f"[bold red]✗ 缺口补全结束 ({res['status']})[/bold red] · {res['summary']} · "
+            f"告警={'已发送' if res['alert_sent'] else '未发送'}"
+        )
+        raise typer.Exit(code=1)
+
+
+@ops_app.command("alert-test")
+def ops_alert_test_cmd() -> None:
+    """发送一条测试运维告警卡片到飞书与 macOS 通知，验证失败告警通道。"""
+    settings, state_db, store, auth_svc, _ = _load_runtime()
+    ops_svc = OpsService(
+        settings=settings,
+        auth_service=auth_svc,
+        state_db=state_db,
+        store=store,
+        console=console,
+    )
+    outcomes = asyncio.run(
+        ops_svc.send_ops_alert(
+            title="Cairn 运维告警通道联调测试",
+            job_name="ops_alert_self_test",
+            summary="这是一条运维失败告警通道测试消息（当每日拉取重试 15 次仍失败时将自动推送此卡片）。",
+            failed_items=[
+                {"target": "700.HK (1m)", "attempts": 16, "error": "模拟测试：超时重试 15 次耗尽"}
+            ],
+            total_items=1,
+            failed_count=1,
+            max_retries=15,
+            retries_total=15,
+            duration_seconds=0.1,
+            trigger_source="cli",
+            severity="warning",
+        )
+    )
+    console.print(f"[bold]运维告警通道回执：[/bold]{outcomes}")
+
+
+@factor_app.command("sectors")
+def factor_sectors_cmd(
+    top: int = typer.Option(5, "--top", "-n", min=1, max=15, help="展示前 N 个景气未拥挤行业与后 N 个过热避雷行业"),
+    show_all: bool = typer.Option(False, "--all", help="展示全部 31 个申万一级行业完整排名"),
+    as_of: str | None = typer.Option(None, "--date", help="指定截止交易日（YYYYMMDD 或 YYYY-MM-DD），默认最新交易日"),
+    as_json: bool = typer.Option(False, "--json", help="以 JSON 格式输出（便于脚本或 AI 消费）"),
+) -> None:
+    """输出申万 31 个一级行业三因子正交打分（景气未拥挤 Top-N / 过热避雷 Bottom-N）。"""
+    from cairn.data.tushare import MacroDataStore
+    from cairn.research.rotation_scores import score_shenwan_l1_sectors
+
+    settings = load_settings()
+    macro = MacroDataStore(settings.cairn_data_dir)
+    try:
+        snap = score_shenwan_l1_sectors(macro, as_of_date=as_of, top_n=top)
+    except ValueError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=1) from exc
+
+    if as_json:
+        typer.echo(json.dumps(snap.to_dict(), ensure_ascii=False, indent=2))
+        return
+
+    def _render_table(title: str, rows: list[Any]) -> Table:
+        t = Table(title=title, show_lines=False)
+        t.add_column("#", justify="right", style="bold")
+        t.add_column("代码", style="cyan")
+        t.add_column("申万一级行业", style="bold")
+        t.add_column("综合得分", justify="right")
+        t.add_column("60日涨幅", justify="right")
+        t.add_column("隐含EPS增速", justify="right")
+        t.add_column("拥挤度Z240", justify="right")
+        t.add_column("PE / PB", justify="right")
+        t.add_column("趋势(MA60)", justify="center")
+        t.add_column("信号标签", justify="center")
+        for r in rows:
+            score_style = "green" if r.score > 0.3 else ("red" if r.score < -0.3 else "white")
+            tag_style = "bold green" if r.signal_tag == "景气未拥挤" else ("bold red" if r.signal_tag == "过热避雷" else "dim")
+            eps_s = f"{r.implied_eps_g60_pct:+.1f}%" if r.implied_eps_g60_pct is not None else "N/A"
+            pe_s = f"{r.pe:.1f}" if r.pe is not None else "-"
+            pb_s = f"{r.pb:.2f}" if r.pb is not None else "-"
+            t.add_row(
+                str(r.rank),
+                r.symbol,
+                r.name,
+                f"[{score_style}]{r.score:+.3f}[/{score_style}]",
+                f"{r.mom60_pct:+.1f}%",
+                eps_s,
+                f"{r.crowd_z240:+.2f}",
+                f"{pe_s} / {pb_s}",
+                "[green]↑ 站上[/green]" if r.above_ma60 else "[yellow]↓ 跌破[/yellow]",
+                f"[{tag_style}]{r.signal_tag}[/{tag_style}]",
+            )
+        return t
+
+    console.print(
+        f"\n[bold cyan]申万一级行业三因子正交打分面板 (sw31_comp3)[/bold cyan] · 截止 [bold]{snap.as_of_date}[/bold] · 共 {snap.total_sectors} 个行业"
+    )
+    if show_all:
+        console.print(_render_table("全部申万一级行业排名", snap.all_sectors))
+    else:
+        console.print(_render_table(f"景气未拥挤 Top-{snap.top_n}（优先关注 / 行业 ETF 备选）", snap.top_sectors))
+        console.print(_render_table(f"过热 / 景气走弱 Bottom-{snap.top_n}（拥挤度避雷区）", snap.bottom_sectors))
+
+
+@factor_app.command("etf")
+def factor_etf_cmd(
+    top_k: int = typer.Option(2, "--top", "-k", min=1, max=5, help="轮动精选持仓 ETF 数量（默认 2）"),
+    as_of: str | None = typer.Option(None, "--date", help="指定截止交易日（YYYYMMDD 或 YYYY-MM-DD）"),
+    prem_penalty: float = typer.Option(0.30, "--prem-penalty", help="正向溢价 Z60 惩罚系数（默认 0.30）"),
+    ma_period: int = typer.Option(60, "--ma", min=0, max=250, help="绝对趋势均线避险门槛（默认 60；0 仅看 R²>0）"),
+    equal_weight: bool = typer.Option(False, "--equal-weight", help="使用等权分配（默认 20 日逆波动率加权）"),
+    as_json: bool = typer.Option(False, "--json", help="以 JSON 格式输出"),
+) -> None:
+    """输出跨资产主力 ETF（宽基/红利/黄金/国债/纳指/中概）抗溢价动量轮动最新排名与目标仓位。"""
+    from cairn.data.tushare import MacroDataStore
+    from cairn.research.rotation_scores import score_cross_asset_etfs
+
+    settings = load_settings()
+    macro = MacroDataStore(settings.cairn_data_dir)
+    try:
+        snap = score_cross_asset_etfs(
+            macro,
+            as_of_date=as_of,
+            top_k=top_k,
+            trend_ma_period=ma_period,
+            prem_penalty=prem_penalty,
+            inv_vol_weight=not equal_weight,
+        )
+    except ValueError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=1) from exc
+
+    if as_json:
+        typer.echo(json.dumps(snap.to_dict(), ensure_ascii=False, indent=2))
+        return
+
+    t = Table(
+        title=f"跨资产主力 ETF 抗溢价轮动排名 ({snap.as_of_date} · Top-{snap.top_k} · MA{ma_period}→{snap.safe_haven_symbol})",
+        show_lines=False,
+    )
+    t.add_column("#", justify="right", style="bold")
+    t.add_column("代码", style="cyan")
+    t.add_column("资产名称", style="bold")
+    t.add_column("综合得分", justify="right")
+    t.add_column("建议仓位", justify="right")
+    t.add_column("R²斜率(25d)", justify="right")
+    t.add_column("溢价Z60", justify="right")
+    t.add_column("20日日波", justify="right")
+    t.add_column("MA60状态", justify="center")
+    t.add_column("说明")
+
+    for r in snap.rows:
+        w_style = "bold green" if r.target_weight_pct > 0 else "dim"
+        pz_s = f"{r.prem_z60:+.2f}" if r.prem_z60 is not None else "N/A"
+        vol_s = f"{r.vol_20d_pct:.2f}%" if r.vol_20d_pct is not None else "N/A"
+        t.add_row(
+            str(r.rank),
+            r.symbol,
+            r.name,
+            f"{r.score:+.3f}",
+            f"[{w_style}]{r.target_weight_pct:5.1f}%[/{w_style}]",
+            f"{r.r2_slope_25d:+.3f}",
+            pz_s,
+            vol_s,
+            "[green]↑ 站上[/green]" if r.above_ma60 else "[yellow]↓ 跌破[/yellow]",
+            r.status_note,
+        )
+    console.print(t)
+    alloc_txt = ", ".join(f"{k}: {v:.1f}%" for k, v in snap.target_allocations.items()) or "100% 现金"
+    console.print(f"[bold]最新目标配置：[/bold]{alloc_txt}")
 
 
 if __name__ == "__main__":

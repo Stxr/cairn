@@ -1,23 +1,40 @@
-import { useEffect, useMemo, useState } from "react";
-import { AlertTriangle, ArrowUpRight, CloudDownload, Flame, Grid3X3, Loader2, Sparkles } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { ArrowUpRight, Flame, Grid3X3, Loader2, Sparkles } from "lucide-react";
 import { GridHeatmapChart } from "../components/charts/GridHeatmapChart";
+import { HelpPopover } from "../components/ui/HelpPopover";
+import { NumberInput } from "../components/ui/NumberInput";
 import { Select, type SelectOption } from "../components/ui/Select";
 import { SymbolInput } from "../components/ui/SymbolInput";
+import {
+  CustomDateRangeRow,
+  TimeWindowSelect,
+  resolveTimeWindowQuery,
+} from "../components/ui/TimeWindowControls";
+import { toast } from "../components/ui/Toast";
 import { api, formatSignedPct } from "../lib/api";
+import {
+  BACKTEST_ADJUST_OPTIONS,
+  BACKTEST_PERIOD_OPTIONS,
+  type BacktestCommonPrefs,
+  buildBacktestDaysOptions,
+  extractBacktestPrefsFromQuery,
+  updateBacktestCommonPrefs,
+  useBacktestCommonPrefs,
+} from "../lib/backtestPrefs";
+import { getStrategyHelp } from "../lib/glossary";
+import { getInitialTabParams, readEnumParam, useTabQuerySync } from "../lib/router";
 import type {
-  AdjustMode,
   CacheItem,
   GridCell,
   GridSearchResponse,
   Period,
   StrategyMeta,
-  SyncInfo,
-  TradeSessionFilter,
   UniverseSymbolItem,
   WorkbenchPreset,
 } from "../types/api";
 
 interface GridOptimizerProps {
+  active?: boolean;
   cacheItems: CacheItem[];
   universeSymbols: UniverseSymbolItem[];
   symbolNames?: Record<string, string>;
@@ -37,26 +54,21 @@ const OBJECTIVE_LABELS: Record<string, string> = {
   max_drawdown_pct: "最小最大回撤 (%)",
 };
 
-const GRID_PERIOD_OPTIONS: SelectOption<Period>[] = (["1m", "5m", "15m", "30m", "1h", "day"] as Period[]).map((p) => ({
-  value: p,
-  label: p,
-}));
+const GRID_DAYS_OPTIONS: SelectOption<string>[] = buildBacktestDaysOptions("全部本地缓存");
 
-const GRID_DAYS_OPTIONS: SelectOption<string>[] = [
-  { value: "all", label: "全部本地缓存" },
-  { value: "7", label: "近 7 天" },
-  { value: "15", label: "近 15 天" },
-  { value: "30", label: "近 30 天" },
-  { value: "90", label: "近 90 天" },
-  { value: "365", label: "近 1 年", hint: "365 天" },
-  { value: "1095", label: "近 3 年", hint: "1095 天" },
-  { value: "2920", label: "近 8 年", hint: "2920 天" },
-];
-
-const GRID_ADJUST_OPTIONS: SelectOption<AdjustMode>[] = [
-  { value: "forward", label: "动态前复权" },
-  { value: "none", label: "原始不复权" },
-];
+const GRID_COMMON_DEFAULTS: BacktestCommonPrefs = {
+  daysPreset: "365",
+  startDate: "",
+  endDate: "",
+  period: "1h",
+  adjust: "forward",
+  session: "intraday",
+  rebalanceDays: 60,
+  cashYield: 0.02,
+  capital: 100000,
+  slippageBps: 2,
+  autoSync: true,
+};
 
 const OBJECTIVE_OPTIONS: SelectOption<string>[] = Object.entries(OBJECTIVE_LABELS).map(([k, label]) => ({
   value: k,
@@ -115,6 +127,7 @@ function defaultAxisValues(strategyType: string, paramName: string): string {
 }
 
 export function GridOptimizer({
+  active = true,
   cacheItems,
   universeSymbols,
   symbolNames,
@@ -123,23 +136,44 @@ export function GridOptimizer({
   onResolveSymbolName,
   onDataChanged,
 }: GridOptimizerProps) {
-  const [symbol, setSymbol] = useState<string>(() => cacheItems[0]?.symbol ?? universeSymbols[0]?.symbol ?? "700.HK");
+  const initialQuery = useMemo(() => getInitialTabParams("grid"), []);
+  const pendingAxisRef = useRef<{ x?: string; y?: string } | null>(
+    initialQuery.has("x") || initialQuery.has("y")
+      ? { x: initialQuery.get("x")?.trim() || undefined, y: initialQuery.get("y")?.trim() ?? undefined }
+      : null
+  );
+
+  const [symbol, setSymbol] = useState<string>(
+    () =>
+      initialQuery.get("symbol")?.trim().toUpperCase() ||
+      cacheItems[0]?.symbol ||
+      universeSymbols[0]?.symbol ||
+      "700.HK"
+  );
   const getSymbolName = (sym: string): string => symbolNames?.[sym.trim().toUpperCase()] ?? "";
   const currentSymbolName = getSymbolName(symbol);
-  const [period, setPeriod] = useState<Period>(() => cacheItems[0]?.period ?? "1m");
-  const [adjust, setAdjust] = useState<AdjustMode>("forward");
-  const [session] = useState<TradeSessionFilter>("intraday");
-  const [daysPreset, setDaysPreset] = useState<string>("all");
+  const initialPrefPatchRef = useRef(false);
+  if (!initialPrefPatchRef.current) {
+    initialPrefPatchRef.current = true;
+    const patch = extractBacktestPrefsFromQuery(initialQuery);
+    if (Object.keys(patch).length > 0) {
+      updateBacktestCommonPrefs(patch);
+    }
+  }
+  const { prefs, setPref, updatePrefs } = useBacktestCommonPrefs(GRID_COMMON_DEFAULTS);
+  const { period, adjust, session, daysPreset, startDate, endDate, capital, slippageBps, autoSync } =
+    prefs;
   const gridStrategies = useMemo(
     () => strategies.filter((s) => s.supports_grid !== false),
     [strategies]
   );
 
-  const [strategyType, setStrategyType] = useState<string>("vwap_reversion");
-  const [metric, setMetric] = useState<string>("sharpe_ratio");
-  const [capital, setCapital] = useState<number>(100000);
-  const [slippageBps, setSlippageBps] = useState<number>(2);
-  const [autoSync, setAutoSync] = useState<boolean>(true);
+  const [strategyType, setStrategyType] = useState<string>(
+    () => initialQuery.get("strategy")?.trim() || "vwap_reversion"
+  );
+  const [metric, setMetric] = useState<string>(() =>
+    readEnumParam(initialQuery, "metric", Object.keys(OBJECTIVE_LABELS), "sharpe_ratio")
+  );
 
   const activeStrategy = useMemo(
     () => gridStrategies.find((s) => s.type === strategyType) ?? gridStrategies[0],
@@ -153,17 +187,17 @@ export function GridOptimizer({
   const [baseParams, setBaseParams] = useState<Record<string, number>>({});
 
   const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [syncNotice, setSyncNotice] = useState<SyncInfo | null>(null);
   const [result, setResult] = useState<GridSearchResponse | null>(null);
 
   const handleRunGrid = async () => {
     if (!symbol || !xParam || xVals.length === 0) return;
+    const windowQuery = resolveTimeWindowQuery(daysPreset, startDate, endDate);
+    if (!windowQuery.valid) {
+      toast.warning("自定义区间请先选择起始日期");
+      return;
+    }
     setLoading(true);
-    setError(null);
-    setSyncNotice(null);
     try {
-      const daysVal = daysPreset === "all" ? null : Number(daysPreset);
       const res = await api.runGridSearch({
         symbol,
         period,
@@ -174,7 +208,9 @@ export function GridOptimizer({
         y_param: yParam || null,
         y_values: yParam ? yVals : null,
         metric,
-        days: daysVal,
+        start: windowQuery.start,
+        end: windowQuery.end,
+        days: windowQuery.days,
         capital,
         slippage_bps: slippageBps,
         adjust,
@@ -183,11 +219,17 @@ export function GridOptimizer({
       });
       setResult(res);
       if (res.sync_info?.synced) {
-        setSyncNotice(res.sync_info);
+        toast.success(
+          `已自动同步 ${res.sync_info.fetched_bars.toLocaleString()} 根 K 线并完成网格寻优`,
+          {
+            description: `${res.sync_info.api_calls} 次 API · 已写入本地缓存`,
+            duration: 5000,
+          }
+        );
         onDataChanged?.();
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      toast.error(err instanceof Error ? err.message : String(err));
     } finally {
       setLoading(false);
     }
@@ -199,8 +241,20 @@ export function GridOptimizer({
 
   useEffect(() => {
     if (!activeStrategy) return;
-    const p0 = activeStrategy.params[0]?.name ?? "";
-    const p1 = activeStrategy.params[1]?.name ?? "";
+    const validNames = new Set(activeStrategy.params.map((p) => p.name));
+    const pending = pendingAxisRef.current;
+    pendingAxisRef.current = null;
+
+    const p0 =
+      pending?.x && validNames.has(pending.x)
+        ? pending.x
+        : (activeStrategy.params[0]?.name ?? "");
+    const p1 =
+      pending && pending.y !== undefined
+        ? pending.y && validNames.has(pending.y) && pending.y !== p0
+          ? pending.y
+          : ""
+        : (activeStrategy.params[1]?.name ?? "");
     setXParam(p0);
     setYParam(p1);
     setXValuesRaw(defaultAxisValues(activeStrategy.type, p0));
@@ -209,6 +263,43 @@ export function GridOptimizer({
     for (const spec of activeStrategy.params) defs[spec.name] = spec.default;
     setBaseParams(defs);
   }, [activeStrategy?.type]);
+
+  const defaultXParam = activeStrategy?.params[0]?.name ?? "";
+  const defaultYParam = activeStrategy?.params[1]?.name ?? "";
+
+  useTabQuerySync(
+    "grid",
+    active,
+    {
+      symbol: symbol.trim().toUpperCase() || undefined,
+      period: period !== "1h" ? period : undefined,
+      strategy: strategyType !== "vwap_reversion" ? strategyType : undefined,
+      metric: metric !== "sharpe_ratio" ? metric : undefined,
+      days: daysPreset !== "365" ? daysPreset : undefined,
+      start: daysPreset === "custom" && startDate ? startDate : undefined,
+      end: daysPreset === "custom" && endDate ? endDate : undefined,
+      adjust: adjust !== "forward" ? adjust : undefined,
+      x: xParam && xParam !== defaultXParam ? xParam : undefined,
+      y: yParam !== defaultYParam ? (yParam || "none") : undefined,
+    },
+    (params) => {
+      const prefPatch = extractBacktestPrefsFromQuery(params);
+      if (Object.keys(prefPatch).length > 0) {
+        updatePrefs(prefPatch);
+      }
+      const nextSym = params.get("symbol")?.trim().toUpperCase();
+      if (nextSym) setSymbol(nextSym);
+      const nextStrat = params.get("strategy")?.trim() || "vwap_reversion";
+      const nextX = params.get("x")?.trim() || undefined;
+      const rawY = params.get("y")?.trim();
+      const nextY = rawY === "none" ? "" : rawY || undefined;
+      if (nextX !== undefined || rawY !== undefined) {
+        pendingAxisRef.current = { x: nextX, y: nextY };
+      }
+      setStrategyType(nextStrat);
+      setMetric(readEnumParam(params, "metric", Object.keys(OBJECTIVE_LABELS), "sharpe_ratio"));
+    }
+  );
 
   const jumpToWorkbench = (cell: GridCell) => {
     onLoadPreset({
@@ -252,15 +343,14 @@ export function GridOptimizer({
                 onChange={setSymbol}
                 onSelectItem={(item) => {
                   if (item.name) onResolveSymbolName?.(item.symbol, item.name);
-                  if (item.cached && item.cached_period) setPeriod(item.cached_period);
                 }}
                 onCatalogSynced={onDataChanged}
                 placeholder="如 工业富联 / AMD / 700.HK"
               />
               <Select
                 value={period}
-                options={GRID_PERIOD_OPTIONS}
-                onChange={setPeriod}
+                options={BACKTEST_PERIOD_OPTIONS}
+                onChange={(v) => setPref("period", v)}
                 buttonClassName="px-2.5 py-2 font-mono-num"
                 ariaLabel="K 线周期"
               />
@@ -269,10 +359,26 @@ export function GridOptimizer({
 
           <div className="grid grid-cols-2 gap-2">
             <div>
-              <label className="block text-[11px] text-slate-400 mb-1">策略模板</label>
+              <div className="flex items-center gap-1 mb-1">
+                <label className="text-[11px] text-slate-400">策略模板</label>
+                {activeStrategy && (
+                  <HelpPopover
+                    entry={getStrategyHelp(
+                      activeStrategy.type,
+                      activeStrategy.display_name,
+                      activeStrategy.description
+                    )}
+                  />
+                )}
+              </div>
               <Select
                 value={strategyType}
-                options={gridStrategies.map((s) => ({ value: s.type, label: s.display_name, hint: s.type }))}
+                options={gridStrategies.map((s) => ({
+                  value: s.type,
+                  label: s.display_name,
+                  hint: s.category === "macro" ? "宏观" : s.category === "volume_price" ? "量价" : "经典",
+                  help: getStrategyHelp(s.type, s.display_name, s.description),
+                }))}
                 onChange={setStrategyType}
                 buttonClassName="px-2.5 py-1.5"
                 ariaLabel="策略模板"
@@ -291,27 +397,32 @@ export function GridOptimizer({
           </div>
 
           <div className="grid grid-cols-2 gap-2">
-            <div>
-              <label className="block text-[11px] text-slate-400 mb-1">时间窗口</label>
-              <Select
-                value={daysPreset}
-                options={GRID_DAYS_OPTIONS}
-                onChange={setDaysPreset}
-                buttonClassName="px-2.5 py-1.5"
-                ariaLabel="时间窗口"
-              />
-            </div>
+            <TimeWindowSelect
+              label="时间窗口"
+              labelClassName="block text-[11px] text-slate-400 mb-1"
+              value={daysPreset}
+              options={GRID_DAYS_OPTIONS}
+              onChange={(v) => setPref("daysPreset", v)}
+              ariaLabel="时间窗口"
+            />
             <div>
               <label className="block text-[11px] text-slate-400 mb-1">复权方式</label>
               <Select
                 value={adjust}
-                options={GRID_ADJUST_OPTIONS}
-                onChange={setAdjust}
+                options={BACKTEST_ADJUST_OPTIONS}
+                onChange={(v) => setPref("adjust", v)}
                 buttonClassName="px-2.5 py-1.5"
                 ariaLabel="复权方式"
               />
             </div>
           </div>
+
+          <CustomDateRangeRow
+            visible={daysPreset === "custom"}
+            startDate={startDate}
+            endDate={endDate}
+            onChange={(s, e) => updatePrefs({ startDate: s, endDate: e })}
+          />
 
           {/* X Axis */}
           {activeStrategy && (
@@ -383,20 +494,26 @@ export function GridOptimizer({
           <div className="grid grid-cols-2 gap-2">
             <div>
               <label className="block text-[11px] text-slate-400 mb-1">初始资金</label>
-              <input
-                type="number"
+              <NumberInput
+                min={1000}
+                step={10000}
+                fallback={100000}
                 value={capital}
-                onChange={(e) => setCapital(Math.max(1000, Number(e.target.value) || 100000))}
+                onChange={(v) => setPref("capital", v)}
+                ariaLabel="初始资金"
                 className="w-full rounded-lg border border-slate-700/80 bg-slate-900/90 px-2.5 py-1.5 text-xs text-slate-100 font-mono-num"
               />
             </div>
             <div>
-              <label className="block text-[11px] text-slate-400 mb-1">双边滑点 (bps)</label>
-              <input
-                type="number"
+              <label className="block text-[11px] text-slate-400 mb-1">单边滑点 (bps)</label>
+              <NumberInput
+                min={0}
+                max={100}
                 step={0.5}
+                fallback={0}
                 value={slippageBps}
-                onChange={(e) => setSlippageBps(Math.max(0, Number(e.target.value) || 0))}
+                onChange={(v) => setPref("slippageBps", v)}
+                ariaLabel="单边滑点 (bps)"
                 className="w-full rounded-lg border border-slate-700/80 bg-slate-900/90 px-2.5 py-1.5 text-xs text-slate-100 font-mono-num"
               />
             </div>
@@ -407,7 +524,7 @@ export function GridOptimizer({
             <input
               type="checkbox"
               checked={autoSync}
-              onChange={(e) => setAutoSync(e.target.checked)}
+              onChange={(e) => setPref("autoSync", e.target.checked)}
               className="h-4 w-4 accent-cyan-400 rounded cursor-pointer"
             />
           </label>
@@ -426,22 +543,6 @@ export function GridOptimizer({
 
       {/* Right Visualization & Ranking Area */}
       <div className="xl:col-span-8 space-y-5 min-w-0">
-        {syncNotice && (
-          <div className="flex items-start gap-2.5 rounded-xl border border-emerald-500/35 bg-emerald-500/10 px-4 py-3 text-xs text-emerald-200">
-            <CloudDownload className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
-            <span>
-              已自动同步 <strong className="font-mono-num">{syncNotice.fetched_bars.toLocaleString()}</strong> 根 K 线并完成网格寻优。
-            </span>
-          </div>
-        )}
-
-        {error && (
-          <div className="flex items-start gap-2.5 rounded-xl border border-rose-500/35 bg-rose-500/10 px-4 py-3 text-xs text-rose-200">
-            <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
-            <span>{error}</span>
-          </div>
-        )}
-
         {result ? (
           <>
             {/* Best Parameter Highlight Card */}

@@ -11,8 +11,12 @@ Design principles:
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
+import plistlib
+import re
+import shutil
 import signal
 import socket
 import subprocess
@@ -20,11 +24,59 @@ import sys
 import time
 import urllib.request
 from collections import deque
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
 from typing import Any
+
+DAEMON_LAUNCHD_LABEL = "com.cairn.daemon"
+DEFAULT_WEB_HOST = "0.0.0.0"
+DEFAULT_WEB_PORT = 8787
+_WILDCARD_HOSTS = frozenset({"", "0.0.0.0", "::"})
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_BENCHMARK_NET = ipaddress.IPv4Network("198.18.0.0/15")  # RFC 2544 / proxy fake-IP TUN (Clash, Surge, mihomo)
+_RFC1918_NETS = (
+    ipaddress.IPv4Network("192.168.0.0/16"),
+    ipaddress.IPv4Network("10.0.0.0/8"),
+    ipaddress.IPv4Network("172.16.0.0/12"),
+)
+_SKIP_IFACE_PREFIXES = (
+    "lo",
+    "utun",
+    "tun",
+    "tap",
+    "ppp",
+    "gif",
+    "stf",
+    "awdl",
+    "llw",
+    "anpi",
+    "bridge",
+    "docker",
+    "br-",
+    "veth",
+    "virbr",
+    "vmnet",
+    "vboxnet",
+)
+_DAEMON_LAUNCHD_PATH = "{home}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+CommandRunner = Callable[[list[str], float], subprocess.CompletedProcess[str]]
+
+
+def _default_launchd_runner(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+
+
+def _resolve_cairn_cli_bin() -> list[str]:
+    cairn_bin = shutil.which("cairn")
+    if cairn_bin and Path(cairn_bin).is_file():
+        return [str(Path(cairn_bin).resolve())]
+    home_local = Path.home() / ".local" / "bin" / "cairn"
+    if home_local.is_file():
+        return [str(home_local.resolve())]
+    return [sys.executable, "-m", "cairn.cli.main"]
 
 
 class DaemonTarget(str, Enum):
@@ -38,14 +90,205 @@ class DaemonError(RuntimeError):
     """Raised when a daemon lifecycle operation fails."""
 
 
+def is_wildcard_host(host: str) -> bool:
+    return host.strip() in _WILDCARD_HOSTS
+
+
+def is_loopback_host(host: str) -> bool:
+    return host.strip().lower() in _LOOPBACK_HOSTS
+
+
+def is_usable_lan_ipv4(ip_str: str) -> bool:
+    """Return True if `ip_str` is a routable non-loopback, non-link-local, non-fake-IP IPv4 address."""
+    try:
+        addr = ipaddress.IPv4Address(ip_str.strip())
+    except ValueError:
+        return False
+    if (
+        addr.is_loopback
+        or addr.is_link_local
+        or addr.is_unspecified
+        or addr.is_multicast
+        or addr.is_reserved
+        or addr in _BENCHMARK_NET
+    ):
+        return False
+    return True
+
+
+def _is_rfc1918(ip_str: str) -> bool:
+    try:
+        addr = ipaddress.IPv4Address(ip_str)
+    except ValueError:
+        return False
+    return any(addr in net for net in _RFC1918_NETS)
+
+
+def _should_skip_interface(name: str) -> bool:
+    lower = name.strip().lower()
+    return any(lower.startswith(prefix) for prefix in _SKIP_IFACE_PREFIXES)
+
+
+def _probe_primary_lan_ip() -> str | None:
+    """Probe the OS routing table via non-sending UDP connect to find the primary LAN IPv4."""
+    for target in (("192.168.1.1", 80), ("10.255.255.255", 1), ("172.16.0.1", 80), ("8.8.8.8", 80)):
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                sock.settimeout(0.2)
+                sock.connect(target)
+                ip = sock.getsockname()[0]
+                if is_usable_lan_ipv4(ip):
+                    return ip
+        except OSError:
+            continue
+    return None
+
+
+def _parse_ifconfig_lan_ips(output: str) -> list[str]:
+    """Extract usable LAN IPv4 addresses from macOS/BSD/Linux `ifconfig` output."""
+    ips: list[str] = []
+    cur_iface = ""
+    cur_active = False
+    for line in output.splitlines():
+        if line and not line[0].isspace():
+            header = line.split(":", 1)
+            cur_iface = header[0].strip()
+            flags_match = re.search(r"<([^>]+)>", line)
+            flags = {f.strip().upper() for f in flags_match.group(1).split(",")} if flags_match else set()
+            cur_active = (
+                bool(cur_iface)
+                and not _should_skip_interface(cur_iface)
+                and "UP" in flags
+                and "LOOPBACK" not in flags
+                and "POINTOPOINT" not in flags
+            )
+            continue
+        if not cur_active:
+            continue
+        m = re.search(r"\binet\s+(?:addr:)?(\d{1,3}(?:\.\d{1,3}){3})\b", line)
+        if m and is_usable_lan_ipv4(m.group(1)):
+            ip = m.group(1)
+            if ip not in ips:
+                ips.append(ip)
+    return ips
+
+
+def _parse_ip_addr_lan_ips(output: str) -> list[str]:
+    """Extract usable LAN IPv4 addresses from Linux `ip -4 -o addr show` output."""
+    ips: list[str] = []
+    for line in output.splitlines():
+        m = re.match(r"^\d+:\s+([^\s:@]+)(?:@\S+)?\s+inet\s+(\d{1,3}(?:\.\d{1,3}){3})/\d+", line.strip())
+        if not m:
+            continue
+        iface, ip = m.group(1), m.group(2)
+        if _should_skip_interface(iface):
+            continue
+        if is_usable_lan_ipv4(ip) and ip not in ips:
+            ips.append(ip)
+    return ips
+
+
+def detect_lan_ips(
+    *,
+    runner: CommandRunner | None = None,
+    primary_ip: str | None = None,
+) -> list[str]:
+    """Detect active LAN IPv4 addresses (filtering out loopback, link-local, and proxy fake-IP TUN)."""
+    cmd_runner = runner or _default_launchd_runner
+    eff_primary = primary_ip if primary_ip is not None else _probe_primary_lan_ip()
+    if eff_primary and not is_usable_lan_ipv4(eff_primary):
+        eff_primary = None
+
+    iface_ips: list[str] = []
+    if sys.platform.startswith("linux") and shutil.which("ip"):
+        try:
+            res = cmd_runner(["ip", "-4", "-o", "addr", "show", "up"], 2.0)
+            if res.returncode == 0:
+                iface_ips = _parse_ip_addr_lan_ips(res.stdout)
+        except Exception:
+            pass
+    if not iface_ips and shutil.which("ifconfig"):
+        try:
+            res = cmd_runner(["ifconfig"], 2.0)
+            if res.returncode == 0:
+                iface_ips = _parse_ifconfig_lan_ips(res.stdout)
+        except Exception:
+            pass
+
+    candidates: list[str] = []
+    if eff_primary:
+        candidates.append(eff_primary)
+    for ip in iface_ips:
+        if ip not in candidates:
+            candidates.append(ip)
+
+    if not candidates:
+        try:
+            for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+                ip = str(info[4][0])
+                if is_usable_lan_ipv4(ip) and ip not in candidates:
+                    candidates.append(ip)
+        except OSError:
+            pass
+
+    # Prefer primary route IP first, then RFC1918 private LAN IPs, then other usable IPs
+    rfc1918 = [ip for ip in candidates if _is_rfc1918(ip)]
+    other = [ip for ip in candidates if not _is_rfc1918(ip)]
+    ordered = rfc1918 + other
+    if eff_primary and eff_primary in ordered:
+        ordered.remove(eff_primary)
+        ordered.insert(0, eff_primary)
+    return ordered
+
+
 def format_web_url(host: str, port: int) -> str:
-    display_host = "127.0.0.1" if host.strip() in ("", "0.0.0.0", "::") else host.strip()
+    display_host = "127.0.0.1" if is_wildcard_host(host) else host.strip()
     return f"http://{display_host}:{port}"
+
+
+def format_lan_web_urls(
+    host: str,
+    port: int,
+    *,
+    lan_ips: list[str] | None = None,
+) -> list[str]:
+    """Return LAN-accessible URL(s) for `(host, port)`, or `[]` when bound to loopback only."""
+    h = host.strip()
+    if is_loopback_host(h):
+        return []
+    if is_wildcard_host(h):
+        ips = lan_ips if lan_ips is not None else detect_lan_ips()
+        return [f"http://{ip}:{port}" for ip in ips]
+    return [f"http://{h}:{port}"]
+
+
+def extract_web_bind_from_argv(argv: list[str]) -> tuple[str, int] | None:
+    """Parse `(host, port)` from a `cairn ... web ...` argv list, if it runs the web server."""
+    if "web" not in argv:
+        return None
+    host = DEFAULT_WEB_HOST
+    port = DEFAULT_WEB_PORT
+    for i, token in enumerate(argv):
+        if token == "--host" and i + 1 < len(argv):
+            host = argv[i + 1].strip() or DEFAULT_WEB_HOST
+        elif token.startswith("--host="):
+            host = token.split("=", 1)[1].strip() or DEFAULT_WEB_HOST
+        elif token == "--port" and i + 1 < len(argv):
+            try:
+                port = int(argv[i + 1])
+            except ValueError:
+                pass
+        elif token.startswith("--port="):
+            try:
+                port = int(token.split("=", 1)[1])
+            except ValueError:
+                pass
+    return host, port
 
 
 def is_port_in_use(host: str, port: int) -> bool:
     """Fast local TCP check to detect whether `(host, port)` is already bound."""
-    probe_host = "127.0.0.1" if host.strip() in ("", "0.0.0.0", "::") else host.strip()
+    probe_host = "127.0.0.1" if is_wildcard_host(host) else host.strip()
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.settimeout(0.25)
         return sock.connect_ex((probe_host, port)) == 0
@@ -107,11 +350,14 @@ def write_web_runtime(data_dir: Path, *, pid: int, host: str, port: int) -> Path
     web_file = data_dir.resolve() / ".web.json"
     web_file.parent.mkdir(parents=True, exist_ok=True)
     url = format_web_url(host, port)
+    lan_urls = format_lan_web_urls(host, port)
     payload = {
         "pid": pid,
         "host": host,
         "port": port,
         "url": url,
+        "lan_url": lan_urls[0] if lan_urls else "",
+        "lan_urls": lan_urls,
         "api_docs_url": f"{url}/api/docs",
         "started_at": datetime.now().astimezone().isoformat(timespec="seconds"),
     }
@@ -236,8 +482,8 @@ class DaemonManager:
         mode: str = "signal_only",
         universe_file: Path = Path("config/universe.yaml"),
         strategies_file: Path = Path("config/strategies.yaml"),
-        host: str = "127.0.0.1",
-        port: int = 8787,
+        host: str = DEFAULT_WEB_HOST,
+        port: int = DEFAULT_WEB_PORT,
     ) -> list[str]:
         base = [sys.executable, "-m", "cairn.cli.main"]
         if target == DaemonTarget.BOT:
@@ -530,7 +776,7 @@ class DaemonManager:
             next_web_url = (
                 web_url
                 if web_url is not None
-                else (format_web_url("127.0.0.1", 8787) if eff_target in (DaemonTarget.ALL, DaemonTarget.WEB) else "")
+                else (format_web_url(DEFAULT_WEB_HOST, DEFAULT_WEB_PORT) if eff_target in (DaemonTarget.ALL, DaemonTarget.WEB) else "")
             )
 
         started = self.start(
@@ -541,3 +787,263 @@ class DaemonManager:
             startup_wait=startup_wait,
         )
         return stopped, started
+
+    # --- macOS launchd KeepAlive Auto-Start Management (`com.cairn.daemon`) ---
+
+    def build_launchd_plist(
+        self,
+        *,
+        target: DaemonTarget = DaemonTarget.ALL,
+        mode: str = "signal_only",
+        universe_file: Path | None = None,
+        strategies_file: Path | None = None,
+        host: str = DEFAULT_WEB_HOST,
+        port: int = DEFAULT_WEB_PORT,
+        prevent_idle_sleep: bool = True,
+        cairn_home: Path | None = None,
+    ) -> dict[str, Any]:
+        eff_home = (cairn_home or self.work_dir).expanduser().resolve()
+        eff_uni = (universe_file or (eff_home / "config" / "universe.yaml")).expanduser().resolve()
+        eff_strat = (strategies_file or (eff_home / "config" / "strategies.yaml")).expanduser().resolve()
+
+        cli_base = _resolve_cairn_cli_bin()
+        if target == DaemonTarget.BOT:
+            sub_argv = [*cli_base, "bot"]
+        elif target == DaemonTarget.WEB:
+            sub_argv = [
+                *cli_base,
+                "web",
+                "--host",
+                host,
+                "--port",
+                str(port),
+                "--no-open",
+                "--universe-file",
+                str(eff_uni),
+                "--strategies-file",
+                str(eff_strat),
+            ]
+        elif target == DaemonTarget.MONITOR:
+            sub_argv = [
+                *cli_base,
+                "monitor",
+                "--mode",
+                mode,
+                "--universe-file",
+                str(eff_uni),
+                "--strategies-file",
+                str(eff_strat),
+            ]
+        else:
+            sub_argv = [
+                *cli_base,
+                "web",
+                "--host",
+                host,
+                "--port",
+                str(port),
+                "--no-open",
+                "--auto-monitor",
+                "--mode",
+                mode,
+                "--universe-file",
+                str(eff_uni),
+                "--strategies-file",
+                str(eff_strat),
+            ]
+
+        prog_args = (
+            ["/usr/bin/caffeinate", "-i", *sub_argv]
+            if prevent_idle_sleep and Path("/usr/bin/caffeinate").is_file()
+            else sub_argv
+        )
+        home_str = str(Path.home())
+        return {
+            "Label": DAEMON_LAUNCHD_LABEL,
+            "ProgramArguments": prog_args,
+            "WorkingDirectory": str(eff_home),
+            "RunAtLoad": True,
+            "KeepAlive": True,
+            "ThrottleInterval": 15,
+            "StandardOutPath": str(self.log_file),
+            "StandardErrorPath": str(self.log_file),
+            "EnvironmentVariables": {
+                "CAIRN_HOME": str(eff_home),
+                "HOME": home_str,
+                "PATH": _DAEMON_LAUNCHD_PATH.format(home=home_str),
+                "PYTHONUNBUFFERED": "1",
+                "COLUMNS": "140",
+            },
+        }
+
+    def get_launchd_status(
+        self,
+        *,
+        launchagents_dir: Path | None = None,
+        runner: CommandRunner | None = None,
+        platform_name: str | None = None,
+    ) -> dict[str, Any]:
+        plat = platform_name or sys.platform
+        supported = plat == "darwin"
+        la_dir = launchagents_dir if launchagents_dir is not None else (Path.home() / "Library" / "LaunchAgents")
+        plist_path = la_dir / f"{DAEMON_LAUNCHD_LABEL}.plist"
+        installed = plist_path.is_file()
+        loaded = False
+        pid: int | None = None
+        cmd_runner = runner or _default_launchd_runner
+
+        if supported and installed:
+            uid = os.getuid()
+            res = cmd_runner(["launchctl", "print", f"gui/{uid}/{DAEMON_LAUNCHD_LABEL}"], 10.0)
+            loaded = res.returncode == 0
+            if loaded:
+                for line in res.stdout.splitlines():
+                    stripped = line.strip()
+                    if stripped.startswith("pid = "):
+                        val = stripped.split("=", 1)[1].strip()
+                        if val.isdigit():
+                            pid = int(val)
+                            break
+
+        web_host: str | None = None
+        web_port: int | None = None
+        if installed:
+            try:
+                with open(plist_path, "rb") as fp:
+                    pdata = plistlib.load(fp)
+                prog_args = pdata.get("ProgramArguments")
+                if isinstance(prog_args, list):
+                    bind = extract_web_bind_from_argv([str(x) for x in prog_args])
+                    if bind is not None:
+                        web_host, web_port = bind
+            except Exception:
+                pass
+
+        return {
+            "supported": supported,
+            "label": DAEMON_LAUNCHD_LABEL,
+            "installed": installed,
+            "loaded": loaded,
+            "pid": pid,
+            "plist_path": str(plist_path),
+            "log_path": str(self.log_file),
+            "web_host": web_host,
+            "web_port": web_port,
+        }
+
+    def install_launchd_agent(
+        self,
+        *,
+        target: DaemonTarget = DaemonTarget.ALL,
+        mode: str = "signal_only",
+        universe_file: Path | None = None,
+        strategies_file: Path | None = None,
+        host: str = DEFAULT_WEB_HOST,
+        port: int = DEFAULT_WEB_PORT,
+        prevent_idle_sleep: bool = True,
+        cairn_home: Path | None = None,
+        launchagents_dir: Path | None = None,
+        runner: CommandRunner | None = None,
+        platform_name: str | None = None,
+    ) -> dict[str, Any]:
+        plat = platform_name or sys.platform
+        if plat != "darwin":
+            raise DaemonError("`install-launchd` 仅支持 macOS；Linux 请使用 systemd。")
+
+        cmd_runner = runner or _default_launchd_runner
+        la_dir = launchagents_dir if launchagents_dir is not None else (Path.home() / "Library" / "LaunchAgents")
+        la_dir.mkdir(parents=True, exist_ok=True)
+        self.log_file.parent.mkdir(parents=True, exist_ok=True)
+        plist_path = la_dir / f"{DAEMON_LAUNCHD_LABEL}.plist"
+
+        # Gracefully stop any unmanaged Popen daemon first so ports / single WS don't collide
+        st = self.status(clean_stale=True)
+        if st.running and st.state is not None:
+            self.stop(timeout=10.0, force=True)
+
+        payload = self.build_launchd_plist(
+            target=target,
+            mode=mode,
+            universe_file=universe_file,
+            strategies_file=strategies_file,
+            host=host,
+            port=port,
+            prevent_idle_sleep=prevent_idle_sleep,
+            cairn_home=cairn_home,
+        )
+        tmp = plist_path.with_suffix(".plist.tmp")
+        with open(tmp, "wb") as fp:
+            plistlib.dump(payload, fp, fmt=plistlib.FMT_XML, sort_keys=True)
+        os.replace(tmp, plist_path)
+
+        uid = os.getuid()
+        domain = f"gui/{uid}"
+        service_target = f"{domain}/{DAEMON_LAUNCHD_LABEL}"
+        bootout = cmd_runner(["launchctl", "bootout", service_target], 10.0)
+        if runner is None and bootout.returncode == 0:
+            # macOS `launchctl bootout` tears down services asynchronously; wait until unloaded before bootstrap
+            unload_deadline = time.monotonic() + 5.0
+            while time.monotonic() < unload_deadline:
+                probe = cmd_runner(["launchctl", "print", service_target], 5.0)
+                if probe.returncode != 0:
+                    break
+                time.sleep(0.2)
+        boot = cmd_runner(["launchctl", "bootstrap", domain, str(plist_path)], 15.0)
+        if boot.returncode != 0:
+            legacy = cmd_runner(["launchctl", "load", "-w", str(plist_path)], 15.0)
+            if legacy.returncode != 0:
+                err = (boot.stderr or legacy.stderr or "launchctl bootstrap failed").strip()
+                raise DaemonError(f"启用 {DAEMON_LAUNCHD_LABEL} 失败: {err}")
+
+        return self.get_launchd_status(
+            launchagents_dir=la_dir,
+            runner=cmd_runner,
+            platform_name=plat,
+        )
+
+    def uninstall_launchd_agent(
+        self,
+        *,
+        launchagents_dir: Path | None = None,
+        runner: CommandRunner | None = None,
+        platform_name: str | None = None,
+    ) -> dict[str, Any]:
+        plat = platform_name or sys.platform
+        la_dir = launchagents_dir if launchagents_dir is not None else (Path.home() / "Library" / "LaunchAgents")
+        plist_path = la_dir / f"{DAEMON_LAUNCHD_LABEL}.plist"
+        cmd_runner = runner or _default_launchd_runner
+        if plat == "darwin":
+            uid = os.getuid()
+            cmd_runner(["launchctl", "bootout", f"gui/{uid}/{DAEMON_LAUNCHD_LABEL}"], 10.0)
+        if plist_path.exists():
+            try:
+                plist_path.unlink()
+            except OSError:
+                pass
+        return self.get_launchd_status(
+            launchagents_dir=la_dir,
+            runner=cmd_runner,
+            platform_name=plat,
+        )
+
+    def restart_launchd_agent(
+        self,
+        *,
+        launchagents_dir: Path | None = None,
+        runner: CommandRunner | None = None,
+        platform_name: str | None = None,
+    ) -> dict[str, Any]:
+        plat = platform_name or sys.platform
+        if plat != "darwin":
+            raise DaemonError("launchd 仅支持 macOS。")
+        cmd_runner = runner or _default_launchd_runner
+        uid = os.getuid()
+        res = cmd_runner(["launchctl", "kickstart", "-k", f"gui/{uid}/{DAEMON_LAUNCHD_LABEL}"], 15.0)
+        if res.returncode != 0:
+            err = (res.stderr or res.stdout or "launchctl kickstart failed").strip()
+            raise DaemonError(f"重启 launchd 守护进程失败: {err}")
+        return self.get_launchd_status(
+            launchagents_dir=launchagents_dir,
+            runner=cmd_runner,
+            platform_name=plat,
+        )

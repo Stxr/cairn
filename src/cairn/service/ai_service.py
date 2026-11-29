@@ -10,18 +10,22 @@ Architecture:
 
 from __future__ import annotations
 
+import asyncio
 import json
+import math
 import os
 import re
 from abc import ABC, abstractmethod
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import httpx
 
+from cairn.backtest.engine import BacktestEngine
 from cairn.core.config import CairnSettings
-from cairn.core.models import Bar
+from cairn.core.models import AdjustMode, Bar, Period, TradeSessionFilter
 from cairn.service.auth_service import AuthService
+from cairn.strategy import STRATEGY_REGISTRY, create_strategy
 from cairn.strategy.base import (
     AiDecision,
     calc_atr,
@@ -367,6 +371,359 @@ def summarize_bars_volume_price(bars: list[Bar]) -> dict[str, Any]:
     }
 
 
+def _safe_float(val: Any) -> float | None:
+    if val is None:
+        return None
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
+def run_strategy_backtest_benchmark(
+    symbol: str,
+    period: Period | str,
+    bars: list[Bar],
+    *,
+    lot_size: int | None = None,
+    initial_capital: float = 100_000.0,
+    slippage_bps: float = 2.0,
+) -> dict[str, Any]:
+    """Run all deterministic built-in strategies on cached bars to ground AI recommendations."""
+    sym = symbol.upper().strip()
+    eff_period = period if isinstance(period, Period) else Period(period)
+    if len(bars) < 20:
+        return {
+            "symbol": sym,
+            "period": eff_period.value,
+            "bars_count": len(bars),
+            "start_ts": bars[0].timestamp.isoformat() if bars else None,
+            "end_ts": bars[-1].timestamp.isoformat() if bars else None,
+            "buy_hold_return_pct": None,
+            "best_strategy": None,
+            "skipped_reason": "本地 K 线不足 20 根，跳过自动策略回测验证",
+            "strategies": [],
+        }
+
+    target_types = [
+        key
+        for key, cls in STRATEGY_REGISTRY.items()
+        if cls.SUPPORTS_GRID and cls.CATEGORY != "macro"
+    ]
+    rows: list[dict[str, Any]] = []
+    buy_hold_return_pct: float | None = None
+
+    for strat_key in target_types:
+        strat_cls = STRATEGY_REGISTRY[strat_key]
+        params = strat_cls.default_params()
+        strategy = create_strategy(strat_key, name=strat_key, params=params)
+        engine = BacktestEngine(
+            initial_capital=initial_capital,
+            slippage_bps=slippage_bps,
+            lot_size=lot_size,
+        )
+        res = engine.run(sym, eff_period, bars, strategy, record_indicators=False)
+        if buy_hold_return_pct is None:
+            buy_hold_return_pct = round(res.buy_hold_return_pct, 2)
+
+        pf = res.profit_factor
+        if not math.isfinite(pf):
+            pf_out = 99.99 if pf > 0 else 0.0
+        else:
+            pf_out = round(min(pf, 99.99), 2)
+
+        last_fill = res.fills[-1] if res.fills else None
+        rows.append(
+            {
+                "strategy_type": strat_key,
+                "display_name": strat_cls.DISPLAY_NAME or strat_key,
+                "category": strat_cls.CATEGORY,
+                "total_return_pct": round(res.total_return_pct, 2),
+                "buy_hold_return_pct": round(res.buy_hold_return_pct, 2),
+                "alpha_pct": round(res.total_return_pct - res.buy_hold_return_pct, 2),
+                "sharpe_ratio": round(res.sharpe_ratio, 2) if math.isfinite(res.sharpe_ratio) else 0.0,
+                "max_drawdown_pct": round(res.max_drawdown_pct, 2),
+                "win_rate_pct": round(res.win_rate_pct, 1),
+                "profit_factor": pf_out,
+                "total_trades": res.total_trades,
+                "closed_round_trips": len(res.round_trips),
+                "last_signal_side": last_fill.side.value if last_fill else None,
+                "last_signal_ts": last_fill.timestamp.isoformat() if last_fill else None,
+                "last_signal_price": round(last_fill.price, 4) if last_fill else None,
+            }
+        )
+
+    rows.sort(
+        key=lambda r: (
+            float(r["sharpe_ratio"]),
+            float(r["total_return_pct"]),
+            -float(r["max_drawdown_pct"]),
+        ),
+        reverse=True,
+    )
+    for idx, row in enumerate(rows, start=1):
+        row["rank"] = idx
+
+    return {
+        "symbol": sym,
+        "period": eff_period.value,
+        "bars_count": len(bars),
+        "start_ts": bars[0].timestamp.isoformat(),
+        "end_ts": bars[-1].timestamp.isoformat(),
+        "buy_hold_return_pct": buy_hold_return_pct,
+        "best_strategy": rows[0]["strategy_type"] if rows else None,
+        "skipped_reason": None,
+        "strategies": rows,
+    }
+
+
+def _verdict_direction(verdict: str) -> int:
+    v = (verdict or "").upper().strip()
+    if v in ("BULLISH", "CAUTIOUSLY_BULLISH"):
+        return 1
+    if v in ("BEARISH", "CAUTIOUSLY_BEARISH"):
+        return -1
+    return 0
+
+
+def _parse_iso_utc(raw: str | None) -> datetime | None:
+    if not raw:
+        return None
+    try:
+        dt = datetime.fromisoformat(raw)
+        if dt.tzinfo is None:
+            return dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except ValueError:
+        return None
+
+
+def evaluate_ai_analyses_history(
+    records: list[dict[str, Any]],
+    data_store: Any,
+) -> dict[str, Any]:
+    """Evaluate persisted AI analyses against subsequent cached price bars (zero API calls)."""
+    bars_cache: dict[tuple[str, str, str], list[Bar]] = {}
+
+    def _get_bars(sym: str, period_str: str, session_str: str) -> list[Bar]:
+        key = (sym, period_str, session_str)
+        if key in bars_cache:
+            return bars_cache[key]
+        try:
+            p = Period(period_str)
+        except ValueError:
+            bars_cache[key] = []
+            return []
+        try:
+            sess = TradeSessionFilter(session_str)
+        except ValueError:
+            sess = TradeSessionFilter.INTRADAY
+        try:
+            loaded = data_store.load_bars(sym, p, None, None, sess, AdjustMode.FORWARD)
+        except Exception:
+            loaded = []
+        bars_cache[key] = loaded
+        return loaded
+
+    def _find_future_bars(sym: str, period_str: str, session_str: str, base_dt: datetime) -> list[Bar]:
+        primary = _get_bars(sym, period_str, session_str)
+        future = [b for b in primary if b.timestamp > base_dt]
+        if future:
+            return future
+        # Fallback to other locally cached periods if primary has no newer bars yet
+        for fallback_period in ("day", "5m", "1m", "15m", "1h"):
+            if fallback_period == period_str:
+                continue
+            alt = _get_bars(sym, fallback_period, session_str)
+            alt_future = [b for b in alt if b.timestamp > base_dt]
+            if alt_future:
+                return alt_future
+        return []
+
+    items: list[dict[str, Any]] = []
+    evaluated_count = 0
+    pending_count = 0
+    directional_evaluated_count = 0
+    neutral_evaluated_count = 0
+    hit_count = 0
+    miss_count = 0
+    high_conf_evaluated_count = 0
+    high_conf_hit_count = 0
+    directional_returns: list[float] = []
+    model_buckets: dict[tuple[str, str], dict[str, Any]] = {}
+
+    for rec in records:
+        sym = str(rec.get("symbol") or "").upper()
+        period_str = str(rec.get("period") or "5m")
+        session_str = str(rec.get("session") or "intraday")
+        verdict = str(rec.get("verdict") or "NEUTRAL").upper()
+        confidence = float(rec.get("confidence", 0.5) or 0.5)
+        model = str(rec.get("model") or "")
+        thinking_level = str(rec.get("thinking_level") or "")
+        base_price = _safe_float(rec.get("base_price"))
+        base_dt = _parse_iso_utc(rec.get("base_bar_ts") or rec.get("created_at"))
+        support_level = _safe_float(rec.get("support_level"))
+        resistance_level = _safe_float(rec.get("resistance_level"))
+        direction = _verdict_direction(verdict)
+
+        m_key = (model, thinking_level)
+        if m_key not in model_buckets:
+            model_buckets[m_key] = {
+                "model": model,
+                "thinking_level": thinking_level,
+                "total": 0,
+                "directional_evaluated": 0,
+                "hit_count": 0,
+                "returns": [],
+            }
+        model_buckets[m_key]["total"] += 1
+
+        evaluation: dict[str, Any] = {
+            "status": "PENDING",
+            "hit": None,
+            "bars_elapsed": 0,
+            "latest_price": None,
+            "latest_bar_ts": None,
+            "latest_return_pct": None,
+            "directional_return_pct": None,
+            "t1d_return_pct": None,
+            "t5d_return_pct": None,
+            "max_up_pct": None,
+            "max_down_pct": None,
+            "support_touched": None,
+            "resistance_touched": None,
+        }
+
+        if base_price and base_price > 0 and base_dt is not None:
+            future = _find_future_bars(sym, period_str, session_str, base_dt)
+            if future:
+                evaluated_count += 1
+                latest = future[-1]
+                latest_ret = round((latest.close - base_price) / base_price * 100.0, 2)
+                max_high = max(b.high for b in future)
+                min_low = min(b.low for b in future)
+                max_up = round((max_high - base_price) / base_price * 100.0, 2)
+                max_down = round((min_low - base_price) / base_price * 100.0, 2)
+
+                t1d_cutoff = base_dt + timedelta(hours=20)
+                t5d_cutoff = base_dt + timedelta(days=5)
+                t1d_bar = next((b for b in future if b.timestamp >= t1d_cutoff), None)
+                t5d_bar = next((b for b in future if b.timestamp >= t5d_cutoff), None)
+
+                evaluation.update(
+                    {
+                        "bars_elapsed": len(future),
+                        "latest_price": round(latest.close, 4),
+                        "latest_bar_ts": latest.timestamp.isoformat(),
+                        "latest_return_pct": latest_ret,
+                        "t1d_return_pct": round((t1d_bar.close - base_price) / base_price * 100.0, 2)
+                        if t1d_bar
+                        else None,
+                        "t5d_return_pct": round((t5d_bar.close - base_price) / base_price * 100.0, 2)
+                        if t5d_bar
+                        else None,
+                        "max_up_pct": max_up,
+                        "max_down_pct": max_down,
+                        "support_touched": (min_low <= support_level) if support_level is not None else None,
+                        "resistance_touched": (max_high >= resistance_level) if resistance_level is not None else None,
+                    }
+                )
+
+                if direction == 0:
+                    neutral_evaluated_count += 1
+                    evaluation["status"] = "NEUTRAL"
+                else:
+                    directional_evaluated_count += 1
+                    dir_ret = round(latest_ret * direction, 2)
+                    is_hit = dir_ret > 0.0
+                    evaluation["directional_return_pct"] = dir_ret
+                    evaluation["hit"] = is_hit
+                    evaluation["status"] = "HIT" if is_hit else "MISS"
+                    directional_returns.append(dir_ret)
+                    model_buckets[m_key]["directional_evaluated"] += 1
+                    model_buckets[m_key]["returns"].append(dir_ret)
+                    if is_hit:
+                        hit_count += 1
+                        model_buckets[m_key]["hit_count"] += 1
+                    else:
+                        miss_count += 1
+                    if confidence >= 0.7:
+                        high_conf_evaluated_count += 1
+                        if is_hit:
+                            high_conf_hit_count += 1
+            else:
+                pending_count += 1
+        else:
+            pending_count += 1
+
+        items.append(
+            {
+                "analysis_id": rec.get("analysis_id"),
+                "symbol": sym,
+                "market": rec.get("market"),
+                "period": period_str,
+                "provider": rec.get("provider"),
+                "model": model,
+                "thinking_level": thinking_level,
+                "verdict": verdict,
+                "verdict_label": rec.get("verdict_label"),
+                "confidence": round(confidence, 2),
+                "sentiment_score": round(float(rec.get("sentiment_score", 0.0) or 0.0), 2),
+                "headline": rec.get("headline"),
+                "base_price": base_price,
+                "base_bar_ts": rec.get("base_bar_ts"),
+                "support_level": support_level,
+                "resistance_level": resistance_level,
+                "recommended_strategy": rec.get("recommended_strategy"),
+                "backtest_top_strategy": rec.get("backtest_top_strategy"),
+                "backtest_best_return_pct": _safe_float(rec.get("backtest_best_return_pct")),
+                "created_at": rec.get("created_at"),
+                "evaluation": evaluation,
+            }
+        )
+
+    by_model = []
+    for bucket in model_buckets.values():
+        de = bucket["directional_evaluated"]
+        rets = bucket["returns"]
+        by_model.append(
+            {
+                "model": bucket["model"],
+                "thinking_level": bucket["thinking_level"],
+                "total": bucket["total"],
+                "directional_evaluated": de,
+                "hit_count": bucket["hit_count"],
+                "hit_rate_pct": round(bucket["hit_count"] / de * 100.0, 1) if de > 0 else None,
+                "avg_directional_return_pct": round(sum(rets) / len(rets), 2) if rets else None,
+            }
+        )
+    by_model.sort(key=lambda m: (m["total"], m["directional_evaluated"]), reverse=True)
+
+    summary = {
+        "total_count": len(items),
+        "evaluated_count": evaluated_count,
+        "pending_count": pending_count,
+        "directional_evaluated_count": directional_evaluated_count,
+        "neutral_evaluated_count": neutral_evaluated_count,
+        "hit_count": hit_count,
+        "miss_count": miss_count,
+        "hit_rate_pct": round(hit_count / directional_evaluated_count * 100.0, 1)
+        if directional_evaluated_count > 0
+        else None,
+        "high_conf_evaluated_count": high_conf_evaluated_count,
+        "high_conf_hit_count": high_conf_hit_count,
+        "high_conf_hit_rate_pct": round(high_conf_hit_count / high_conf_evaluated_count * 100.0, 1)
+        if high_conf_evaluated_count > 0
+        else None,
+        "avg_directional_return_pct": round(sum(directional_returns) / len(directional_returns), 2)
+        if directional_returns
+        else None,
+        "by_model": by_model,
+    }
+    return {"summary": summary, "items": items}
+
+
 class AiService:
     """Provider-agnostic AI orchestration for strategies (`AiEvaluator`) and research briefs."""
 
@@ -541,14 +898,43 @@ class AiService:
         market_temperatures: dict[str, dict[str, Any]],
         model: str | None = None,
         thinking_level: str | None = None,
+        lot_size: int | None = None,
+        run_backtest: bool = True,
+        backtest_verification: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Generate a structured institutional volume-price + Longbridge news brief."""
+        """Generate a structured institutional volume-price + Longbridge news brief with backtest verification."""
         if not self.provider.is_configured():
             raise RuntimeError(self.provider.missing_config_hint())
 
         eff_model = self.provider.resolve_model(model)
         eff_thinking = self.provider.resolve_thinking_level(thinking_level)
         vp_snapshot = summarize_bars_volume_price(bars)
+
+        bt_report = backtest_verification
+        if bt_report is None and run_backtest and bars:
+            bt_report = await asyncio.to_thread(
+                run_strategy_backtest_benchmark,
+                symbol,
+                period,
+                bars,
+                lot_size=lot_size,
+            )
+
+        compact_bt = [
+            {
+                "rank": s["rank"],
+                "type": s["strategy_type"],
+                "ret_pct": s["total_return_pct"],
+                "alpha_pct": s["alpha_pct"],
+                "sharpe": s["sharpe_ratio"],
+                "mdd_pct": s["max_drawdown_pct"],
+                "win_pct": s["win_rate_pct"],
+                "trades": s["total_trades"],
+                "last_sig": s["last_signal_side"],
+            }
+            for s in (bt_report.get("strategies") or [])
+        ] if bt_report else []
+
         recent_bars = [
             {
                 "t": b.timestamp.strftime("%Y-%m-%d %H:%M"),
@@ -579,12 +965,20 @@ class AiService:
             for t in topics[:6]
         ]
 
+        bt_section = (
+            f"本地内置策略自动回测验证(共{bt_report.get('bars_count', 0)}根K线, 买入持有基准 {bt_report.get('buy_hold_return_pct')}%): "
+            f"{json.dumps(compact_bt, ensure_ascii=False)}\n"
+            if compact_bt
+            else "本地内置策略自动回测验证: 暂无足够K线执行回测\n"
+        )
+
         prompt = (
-            "你是 Cairn 叠石量化的首席 AI 量价与资讯投研分析师。请综合以下「量价技术数据 + 长桥实时资讯 + 社区讨论 + 市场温度」，"
+            "你是 Cairn 叠石量化的首席 AI 量价与资讯投研分析师。请综合以下「量价技术数据 + 本地策略真实回测表现 + 长桥实时资讯 + 社区讨论 + 市场温度」，"
             "输出一份专业、客观、可落地的中文量化研判 JSON（严禁输出免责套话或 Markdown 代码块，仅输出合法 JSON）。\n\n"
             f"标的: {symbol} | K线周期: {period}\n"
             f"量价指标快照: {json.dumps(vp_snapshot, ensure_ascii=False)}\n"
             f"最近20根K线: {json.dumps(recent_bars, ensure_ascii=False)}\n"
+            f"{bt_section}"
             f"长桥最新个股资讯({len(compact_news)}条): {json.dumps(compact_news, ensure_ascii=False)}\n"
             f"长桥社区讨论({len(compact_topics)}条): {json.dumps(compact_topics, ensure_ascii=False)}\n"
             f"三地市场温度: {json.dumps(market_temperatures, ensure_ascii=False)}\n\n"
@@ -603,7 +997,7 @@ class AiService:
             '  "risks": ["核心风险点1", "核心风险点2"],\n'
             '  "recommended_strategy": {\n'
             '    "type": "vwap_reversion" | "vpa_breakout" | "mfi_flow" | "ema_cross" | "orb_breakout" | "rsi_reversion",\n'
-            '    "reason": "为何当前行情结构最适合该策略（40字以内）"\n'
+            '    "reason": "结合上述真实回测表现与当前行情结构，说明为何最适合该策略（50字以内）"\n'
             "  }\n"
             "}\n"
         )
@@ -629,6 +1023,16 @@ class AiService:
         ):
             rec_type = "vwap_reversion"
 
+        if bt_report is not None:
+            matched_metrics = next(
+                (s for s in (bt_report.get("strategies") or []) if s.get("strategy_type") == rec_type),
+                None,
+            )
+            bt_report = {
+                **bt_report,
+                "recommended_strategy_metrics": matched_metrics,
+            }
+
         return {
             "symbol": symbol.upper(),
             "period": period,
@@ -651,6 +1055,7 @@ class AiService:
                 "reason": str(rec.get("reason", "")),
             },
             "volume_price_snapshot": vp_snapshot,
+            "backtest_verification": bt_report,
             "news_used": len(compact_news),
             "topics_used": len(compact_topics),
         }

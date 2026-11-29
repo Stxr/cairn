@@ -701,6 +701,122 @@ def build_watchlist_card(
     )
 
 
+def _fmt_bytes(num_bytes: int | float | None) -> str:
+    if num_bytes is None:
+        return "—"
+    val = float(num_bytes)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if abs(val) < 1024.0 or unit == "TB":
+            return f"{val:.2f} {unit}" if unit != "B" else f"{int(val)} B"
+        val /= 1024.0
+    return f"{val:.2f} TB"
+
+
+def build_backup_card(
+    status: dict[str, Any],
+    *,
+    notice: str = "",
+) -> dict[str, Any]:
+    """Card 2.0 interactive panel for Google Drive incremental backup & launchd scheduler."""
+    running = bool(status.get("running", False))
+    remote_ok = bool(status.get("remote_configured", False))
+    remote = str(status.get("remote", "gdrive:cairn-backup"))
+    local_mb = float(status.get("local_data_mb", 0.0) or 0.0)
+    last_status = str(status.get("last_status", "never"))
+    last_finished = str(status.get("last_finished_at") or status.get("last_run_at") or "尚未同步")
+    if len(last_finished) >= 19 and "T" in last_finished:
+        last_finished = last_finished[:19].replace("T", " ") + " UTC"
+    last_dur = status.get("last_duration_seconds")
+    last_source = str(status.get("last_source") or "—")
+    last_err = str(status.get("last_error") or "")
+
+    sched = status.get("schedule") or {}
+    sched_enabled = bool(sched.get("enabled", False))
+    sched_hours = int(sched.get("interval_hours", 6) or 6)
+
+    if running:
+        state_label, state_color, template = "同步中...", "blue", "blue"
+    elif not remote_ok:
+        state_label, state_color, template = "未配置 rclone", "orange", "orange"
+    elif last_status == "error":
+        state_label, state_color, template = "上次失败", "red", "red"
+    elif last_status == "ok":
+        state_label, state_color, template = "已同步", "green", "green"
+    else:
+        state_label, state_color, template = "待首次同步", "turquoise", "blue"
+
+    sched_label = f"每 {sched_hours}h 自动" if sched_enabled else "已关闭"
+    sched_color = "green" if sched_enabled else "orange"
+
+    fields: list[tuple[str, str]] = [
+        ("目标云端路径", f"`{remote}`"),
+        ("上次同步时间", last_finished),
+        ("上次耗时 / 来源", f"{last_dur}s · `{last_source}`" if last_dur is not None else f"`{last_source}`"),
+        ("定时引擎", "macOS `launchd`（纯脚本 · 0 AI）"),
+    ]
+    if status.get("quota_free_bytes") is not None:
+        fields.append(
+            (
+                "Drive 剩余 / 总空间",
+                f"{_fmt_bytes(status.get('quota_free_bytes'))} / {_fmt_bytes(status.get('quota_total_bytes'))}",
+            )
+        )
+    if status.get("backup_bytes") is not None:
+        fc = status.get("backup_file_count")
+        fields.append(
+            (
+                "云端已备份体积",
+                f"{_fmt_bytes(status.get('backup_bytes'))}" + (f" ({int(fc):,} 文件)" if fc is not None else ""),
+            )
+        )
+
+    elements: list[dict[str, Any]] = [
+        _kpi_row(
+            [
+                ("备份状态", state_label, state_color),
+                ("本地数据库体积", f"{local_mb:.1f} MB", "turquoise"),
+                ("定时增量同步", sched_label, sched_color),
+            ]
+        ),
+        _fields_div(fields),
+    ]
+    if notice:
+        elements.append({"tag": "markdown", "content": f"**{notice}**"})
+    if last_err:
+        elements.append({"tag": "markdown", "content": f"<font color='red'>最近错误：{last_err[:240]}</font>"})
+
+    toggle_label = f"关闭 {sched_hours}h 定时" if sched_enabled else f"开启每 {sched_hours}h 定时"
+    elements.append(
+        _button_row(
+            [
+                _cb_button(
+                    "同步运行中..." if running else "立即增量同步",
+                    {"action": "backup_run"},
+                    btn_type="primary_filled" if not running else "default",
+                ),
+                _cb_button("刷新状态", {"action": "backup_refresh"}, btn_type="default"),
+                _cb_button(toggle_label, {"action": "backup_toggle_schedule"}, btn_type="default"),
+            ]
+        )
+    )
+    elements.append(
+        {
+            "tag": "markdown",
+            "content": "<font color='grey'>指令：`/backup run` 立即同步 · `/backup schedule on 6` 开启每6小时定时 · `/backup schedule off` 关闭定时（SQLite WAL 热快照 + Parquet 增量，不传 .env 密钥）</font>",
+            "text_size": "notation",
+        }
+    )
+
+    return _card_shell(
+        title="Cairn Google Drive 云端增量备份",
+        subtitle="SQLite WAL 一致性热快照 + Parquet 不可变分区增量 · 三端统一控制",
+        template=template,
+        tags=[(state_label, state_color), (sched_label, sched_color)],
+        elements=elements,
+        summary=f"Cairn 云端备份: {state_label} · {sched_label}",
+    )
+
+
 def build_doctor_card(report: dict[str, Any]) -> dict[str, Any]:
     """Card 2.0 full system diagnostics report (aligned with `cairn doctor`)."""
     member_id = str(report.get("member_id") or "-")
@@ -1052,4 +1168,83 @@ def build_notice_card(
         elements=[{"tag": "markdown", "content": message}],
         width_mode="compact",
         summary=title,
+    )
+
+
+def build_ops_alert_card(
+    *,
+    title: str,
+    job_name: str,
+    summary: str,
+    failed_items: list[dict[str, Any]] | None = None,
+    total_items: int = 0,
+    failed_count: int = 0,
+    max_retries: int = 15,
+    retries_total: int = 0,
+    duration_seconds: float = 0.0,
+    trigger_source: str = "launchd",
+    ops_db_path: str = "~/.cairn/data/cairn_ops.sqlite",
+    severity: str = "error",
+) -> dict[str, Any]:
+    """Card 2.0 operational alert card for sync/backup/daemon retry exhaustion & failures."""
+    is_warn = severity == "warning"
+    template = "orange" if is_warn else "red"
+    accent = "orange" if is_warn else "red"
+    tag_label = "运维告警" if not is_warn else "运维提醒"
+
+    eff_failed = failed_count if failed_count > 0 else len(failed_items or [])
+    fail_ratio = f"{eff_failed}/{total_items}" if total_items > 0 else str(eff_failed)
+
+    elements: list[dict[str, Any]] = [
+        _kpi_row(
+            [
+                ("任务名称", job_name, accent),
+                ("失败项数", fail_ratio, accent),
+                ("重试策略", f"最多 {max_retries} 次 (累计 {retries_total})", "orange" if retries_total else None),
+            ]
+        ),
+        _fields_div(
+            [
+                ("触发来源", f"`{trigger_source}`"),
+                ("运行耗时", f"{duration_seconds:.1f}s"),
+                ("摘要说明", summary or "任务执行出现失败"),
+                ("故障日志库", f"`{ops_db_path}`"),
+            ]
+        ),
+    ]
+
+    items = list(failed_items or [])
+    if items:
+        lines: list[str] = []
+        for it in items[:8]:
+            target = str(it.get("target") or it.get("symbol") or it.get("endpoint") or "-")
+            attempts = it.get("attempts")
+            err = str(it.get("error") or it.get("message") or "未知错误").replace("\n", " ")[:140]
+            att_tag = f" (尝试 {attempts} 次)" if attempts else ""
+            lines.append(f"- **`{target}`**{att_tag}：{err}")
+        if len(items) > 8:
+            lines.append(f"- *…其余 {len(items) - 8} 项失败已全部写入 `cairn_ops.sqlite`*")
+        elements.append(
+            {
+                "tag": "markdown",
+                "content": "**失败明细（已耗尽重试）**\n" + "\n".join(lines),
+            }
+        )
+
+    elements.append(
+        {
+            "tag": "markdown",
+            "content": "<font color='grey'>可在终端运行 `cairn ops report` 或查询 `~/.cairn/data/cairn_ops.sqlite` 查看完整失败堆栈与历史趋势。</font>",
+            "text_size": "notation",
+        }
+    )
+
+    return _card_shell(
+        title=title,
+        subtitle=f"Cairn 运维守护告警 · {job_name}",
+        template=template,
+        tags=[(tag_label, accent), (f"失败 {fail_ratio}", accent)],
+        elements=elements,
+        width_mode="fill",
+        summary=f"[Cairn 告警] {job_name}: {summary[:80]}",
     )

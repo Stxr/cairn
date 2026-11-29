@@ -15,10 +15,13 @@
 ## 技术文档与工程规范
 
 - 工程与开发规范：[`AGENTS.md`](AGENTS.md)
+- Agent 自动化部署与环境配置指南：[`docs/AGENT_DEPLOY_GUIDE.md`](docs/AGENT_DEPLOY_GUIDE.md)
 - 系统架构与存储设计：[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)
+- 前端架构与路由设计：[`docs/FRONTEND_ARCHITECTURE.md`](docs/FRONTEND_ARCHITECTURE.md)
 - Web 可视化工作台指南：[`docs/WEB_UI.md`](docs/WEB_UI.md)
 - Longbridge OpenAPI / SDK 调研参考：[`docs/LONGBRIDGE_RESEARCH.md`](docs/LONGBRIDGE_RESEARCH.md)
 - 飞书自建应用 + WebSocket 接入指南：[`docs/FEISHU_BOT_SETUP.md`](docs/FEISHU_BOT_SETUP.md)
+- 后台数据同步与云端备份运维指南：[`docs/OPERATIONS.md`](docs/OPERATIONS.md)
 
 ## 快速开始
 

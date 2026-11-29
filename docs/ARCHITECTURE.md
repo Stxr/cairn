@@ -83,19 +83,21 @@ cairn/
 │   ├── package.json
 │   └── src/                    # pages/ (回测工作台/参数寻优/缓存配额/实时监控) + components/charts/
 ├── scripts/
-│   └── sync_symbol_catalog.py  # 独立可复现脚本：拉取港/美/A 全市场证券名称目录到本地 SQLite（零配额）
+│   ├── sync_symbol_catalog.py  # 独立可复现脚本：拉取港/美/A 全市场证券名称目录到本地 SQLite（零配额）
+│   └── sync_tushare_archive.py # 独立可断点续传脚本：限频拉取 Tushare 沪深300 ETF 占比、8 年三地日线、宏观资金面、估值因子与 A 股 1m 归档
 ├── src/cairn/
 │   ├── core/                   # models.py (Bar/Signal/OrderIntent), config.py, errors.py (领域异常)
 │   ├── broker/                 # auth.py (OAuth/Token, 双向时区转换, 模拟盘守卫)
-│   ├── data/                   # quota.py (SQLite WAL + 双限流 + symbol_catalog), catalog.py (三地目录同步/在线兜底), storage.py (Parquet+DuckDB), syncer.py
-│   ├── strategy/               # base.py + builtins/{vwap_reversion, vpa_breakout, mfi_flow, ai_fusion, ema_cross, rsi_reversion, orb_breakout}.py
-│   ├── backtest/               # market_rules.py, engine.py, metrics.py, grid.py (参数网格寻优)
+│   ├── data/                   # quota.py (SQLite WAL + 双限流 + symbol_catalog), catalog.py (三地目录同步/在线兜底), storage.py (Parquet+DuckDB), syncer.py, tushare.py (零依赖 HTTP 客户端 + MacroDataStore)
+│   ├── strategy/               # base.py + builtins/{macro_all_weather(五维全天候), cross_asset_rotation(跨资产ETF抗溢价轮动), etf_flow_regime, vwap_reversion, vpa_breakout, mfi_flow, ai_fusion, ema_cross, rsi_reversion, orb_breakout}.py
+│   ├── backtest/               # market_rules.py, engine.py (含 target_weight 分仓), portfolio.py (多标的共享资金池与动态横截面轮动引擎), metrics.py, grid.py (参数网格寻优)
+│   ├── research/               # factor_lab.py (轻量 Polars 因子评估器与 RD-Agent 式量化防火墙), rotation_scores.py (申万 31 行业月频与跨资产 ETF 实时打分)
 │   ├── notify/                 # cards.py (Card 2.0 卡片/原生表格), slash_commands.py (斜杠命令清单与 v7 同步器), dispatcher.py, lark_bot.py (lark-oapi + WS)
 │   ├── execution/              # risk.py (A股硬禁/美股合规), oms.py (幂等下单/TradePush)
 │   ├── live/                   # quote_hub.py (单 WS 预热/实盘落盘/A股延迟告警), daemon.py (后台 start/stop/restart)
-│   ├── service/                # auth_service.py, runtime_manager.py, news_service.py (长桥资讯/社区/市场温度), ai_service.py (LLMProvider 抽象 + GeminiProvider + AiService)
+│   ├── service/                # auth_service.py, runtime_manager.py, backup_service.py (rclone+launchd 云端增量备份), news_service.py (长桥资讯/社区/市场温度), ai_service.py (LLMProvider 抽象 + GeminiProvider + AiService)
 │   ├── web/                    # app.py, schemas.py (FastAPI REST+SSE 与 web/dist 托管)
-│   └── cli/                    # main.py (cairn 命令入口，含 init/upgrade/daemon/web，与 Web 共享 service/)
+│   └── cli/                    # main.py (cairn 命令入口，含 init/upgrade/daemon/web/factor，与 Web 共享 service/)
 └── tests/                      # 全链路离线单元测试（零外部网络依赖）
 ```
 
@@ -135,12 +137,13 @@ flowchart TB
 | :--- | :--- | :--- | :--- | :--- |
 | **Longbridge 注册与授权** | `AuthService` | `cairn auth register` + 终端拉起浏览器授权 | 弹窗**一键自动注册 + 跳转浏览器授权 + 热生效**（亦支持 Token 模式） | `/status` 查看状态 |
 | **系统全链路体检** | `AuthService.run_doctor()` | `cairn doctor` (Rich 表格) | 「连接与体检」页一键运行，可视化呈现权限包与三地探针 | `/doctor` 全链路体检卡片 + `/status` 摘要 |
-| **行情同步与配额管理** | `HistorySyncer` + `StateDatabase` | `cairn sync` / `cache` / `quota --seed` | 回测缺失自动 HTTP 同步 + 在线一键同步条 + 配额补登 | `/sync` / `/cache` / `/quota [seed]` |
+| **行情同步与配额管理** | `DataSyncService` (`HistorySyncer` + `TushareSyncer` + `StateDatabase`) | `cairn sync --source auto\|longbridge\|tushare` / `cache` / `quota --seed` | 回测缺失自动同步 + 在线同步（支持 `auto`/`longbridge`/`tushare`）+ `/api/sync/status` | `/sync` / `/cache` / `/quota [seed]` |
 | **三地观察池与证券目录** | `WatchlistService` + `catalog.py` | `cairn watchlist` / `cairn catalog` | 页面管理三地观察池 + 在线证券代码检索 | `/watchlist`（兼容 `/watch`）+ `/catalog` |
 | **历史回测与参数寻优** | `BacktestEngine` + `run_parameter_grid` | `cairn backtest` + HTML 报告 | 回测工作台（K 线/指标/买卖点联动）+ 2D 参数热力图 | `/backtest <标的> [策略] [周期] [天数]` |
 | **实时监控与飞书 WS** | `RuntimeManager` | `cairn monitor` / `cairn bot [sync-commands]` / `cairn daemon` | 实时监控看板**一键启停监控与飞书 WS**、查看实时事件流 | `/` 原生斜杠补全 + `/pause` `/resume` `/status` `/quote` |
 | **通知通道联调** | `RuntimeManager.send_test_signal()` | `cairn notify-test` | 页面一键「测试通知」并实时展示终端 / macOS / 飞书回执 | `/notify-test [标的]` + 收到测试卡片 |
 | **AI 模型与推理档位配置** | `AuthService` + `AiService` (`LLMProvider`) | `cairn ai status` / `cairn ai config --model ... --thinking ...` | 「连接与体检」与「资讯与 AI」页可视化配置并热生效 | `/ai` Card 2.0 按钮一键切换并热生效 |
+| **Google Drive 云端增量备份** | `BackupService` (`rclone` + `launchd` · 0 AI) | `cairn backup status/run/schedule` | 「缓存配额」页一键增量备份、查 30T 容量与配置 1~24h 定时 | `/backup` Card 2.0 按钮触发备份与开关定时 |
 
 ### 4.2 四项关键工程设计
 
@@ -166,7 +169,8 @@ flowchart TB
 | :--- | :--- | :--- | :--- |
 | **配置与凭证** | `~/.cairn/.env`、`~/.cairn/config/{universe,strategies}.yaml` | Pydantic Settings + YAML | 任意目录调用 `cairn` / `cairn web` 均读取同一份配置与密钥（`cairn init` 自动初始化模板）。 |
 | **K 线列式缓存** | `~/.cairn/data/cache/bars/{market}/{period}/{session}/{symbol}/{year}.parquet` | Polars 写（原子 `.tmp` 替换）+ DuckDB 读（内存实例） | Zstd 压缩比高（20,000 根 1m Bar 仅约 `0.44 MB`）；`monitor` 写入与 `backtest` / `web` 查询互不锁库。 |
-| **元数据与审计库** | `~/.cairn/data/cairn_state.sqlite`、`~/.cairn/data/daemon.json`、`~/.cairn/data/.monitor.lock` | SQLite WAL 模式 + 原子 JSON | 维护 `monthly_symbol_quota`、`sync_coverage`（水位线与账户历史下限）、`security_static`、`symbol_catalog`（26,000+ 三地证券名称检索目录）、`corp_actions`、`signals_log`、`orders_log`、守护进程状态与单 WS 锁。 |
+| **元数据与偏好库** | `~/.cairn/data/cairn_state.sqlite`、`~/.cairn/data/daemon.json`、`~/.cairn/data/.monitor.lock` | SQLite WAL 模式 + 原子 JSON | 维护 `monthly_symbol_quota`、`sync_coverage`（水位线与账户历史下限）、`security_static`、`symbol_catalog`（26,000+ 三地证券名称检索目录）、`corp_actions`、`signals_log`、`orders_log`、`ai_analyses`（AI 研判快照与前向准度验证）、`user_favorites`（全球行情红心收藏等高价值用户偏好，自动随 Google Drive WAL 热快照备份）、守护进程状态与单 WS 锁。 |
+| **运维诊断与错误日志库** | `~/.cairn/data/cairn_ops.sqlite` | 独立 SQLite WAL 模式 | 专门记录 `api_error_logs`（Web 5xx 接口错误、东财/CNN/Crypto 上游拉取失败、每日同步/补洞 15 次重试耗尽与备份/目录失败明细）、`job_runs`（定时任务执行历史、耗时、重试数与飞书告警状态）与 `verified_gaps`（已核实源头无成交的 1m 空洞，避免重复白拉），与核心 `cairn_state.sqlite` 彻底写隔离，支持默认 30 天滚动裁剪，不阻塞核心配额/同步写锁也不膨胀核心热备快照。 |
 | **守护进程日志** | `~/.cairn/logs/cairn-daemon.log` | 标准库自动 20 MB 轮转 | 记录后台 `monitor` / `bot` 实时输出，支持 `cairn daemon logs -f`。 |
 
 ### 5.2 不可变缓存 + 动态前复权
