@@ -19,6 +19,7 @@ class BacktestRunRequest(BaseModel):
     end: str | None = Field(default=None, description="ISO 日期 YYYY-MM-DD")
     days: int | None = Field(default=None, ge=1, le=3650, description="未传 start 时向前回溯天数；留空表示使用全部本地缓存")
     capital: float = Field(default=100_000.0, gt=0)
+    position_pct: float = Field(default=0.995, ge=0.1, le=1.0, description="可用资金仓位上限（0.1~1.0，默认 0.995 即 99.5%）")
     slippage_bps: float = Field(default=2.0, ge=0.0, le=500.0)
     cash_yield_annual: float = Field(default=0.0, ge=0.0, le=0.2, description="空仓闲置资金年化收益率（如 0.02 表示 2% 货基）")
     adjust: AdjustMode = AdjustMode.FORWARD
@@ -40,6 +41,7 @@ class BacktestBatchRequest(BaseModel):
     end: str | None = None
     days: int | None = Field(default=None, ge=1, le=3650)
     capital: float = Field(default=100_000.0, gt=0)
+    position_pct: float = Field(default=0.995, ge=0.1, le=1.0, description="可用资金仓位上限（0.1~1.0，默认 0.995 即 99.5%）")
     slippage_bps: float = Field(default=2.0, ge=0.0, le=500.0)
     cash_yield_annual: float = Field(default=0.0, ge=0.0, le=0.2, description="空仓闲置资金年化收益率（如 0.02 表示 2% 货基）")
     adjust: AdjustMode = AdjustMode.FORWARD
@@ -64,6 +66,7 @@ class BacktestCompareStrategiesRequest(BaseModel):
     end: str | None = None
     days: int | None = Field(default=None, ge=1, le=3650)
     capital: float = Field(default=100_000.0, gt=0)
+    position_pct: float = Field(default=0.995, ge=0.1, le=1.0, description="可用资金仓位上限（0.1~1.0，默认 0.995 即 99.5%）")
     slippage_bps: float = Field(default=2.0, ge=0.0, le=500.0)
     cash_yield_annual: float = Field(default=0.0, ge=0.0, le=0.2, description="空仓闲置资金年化收益率（如 0.02 表示 2% 货基）")
     adjust: AdjustMode = AdjustMode.FORWARD
@@ -88,6 +91,7 @@ class GridSearchRequest(BaseModel):
     end: str | None = None
     days: int | None = Field(default=None, ge=1, le=3650)
     capital: float = Field(default=100_000.0, gt=0)
+    position_pct: float = Field(default=0.995, ge=0.1, le=1.0, description="可用资金仓位上限（0.1~1.0，默认 0.995 即 99.5%）")
     slippage_bps: float = Field(default=2.0, ge=0.0, le=500.0)
     cash_yield_annual: float = Field(default=0.0, ge=0.0, le=0.2, description="空仓闲置资金年化收益率（如 0.02 表示 2% 货基）")
     adjust: AdjustMode = AdjustMode.FORWARD
@@ -107,12 +111,14 @@ class PortfolioBacktestRequest(BaseModel):
     strategy_type: str = "etf_flow_regime"
     params: dict[str, Any] = Field(default_factory=dict)
     rebalance_days: int = Field(default=60, ge=0, le=365, description="周期再平衡间隔交易日数（0 表示仅信号驱动）")
-    cash_yield_annual: float = Field(default=0.02, ge=0.0, le=0.2, description="空仓闲置资金年化收益率（如 0.02 表示 2% 货基）")
+    rebalance_drift_threshold: float = Field(default=0.02, ge=0.0, le=0.5, description="周期再平衡偏离阈值（如 0.02 表示仓位偏离 ≥ 2% 时才调仓）")
+    cash_yield_annual: float = Field(default=0.0, ge=0.0, le=0.2, description="空仓闲置资金年化收益率（如 0.02 表示 2% 货基）")
     start: str | None = None
     end: str | None = None
     days: int | None = Field(default=None, ge=1, le=5500, description="未传 start 时向前回溯天数；留空表示全部共同历史")
     capital: float = Field(default=100_000.0, gt=0)
-    slippage_bps: float = Field(default=3.0, ge=0.0, le=500.0)
+    position_pct: float = Field(default=0.995, ge=0.1, le=1.0, description="可用资金仓位上限（0.1~1.0，默认 0.995 即 99.5%）")
+    slippage_bps: float = Field(default=2.0, ge=0.0, le=500.0)
     adjust: AdjustMode = AdjustMode.FORWARD
     session: TradeSessionFilter = TradeSessionFilter.INTRADAY
     include_bars: bool = True

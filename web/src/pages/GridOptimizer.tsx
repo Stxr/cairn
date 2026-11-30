@@ -14,8 +14,11 @@ import { toast } from "../components/ui/Toast";
 import { api, formatSignedPct } from "../lib/api";
 import {
   BACKTEST_ADJUST_OPTIONS,
+  BACKTEST_CASH_YIELD_OPTIONS,
   BACKTEST_PERIOD_OPTIONS,
+  BACKTEST_SESSION_OPTIONS,
   type BacktestCommonPrefs,
+  DEFAULT_BACKTEST_COMMON_PREFS,
   buildBacktestDaysOptions,
   extractBacktestPrefsFromQuery,
   updateBacktestCommonPrefs,
@@ -57,17 +60,7 @@ const OBJECTIVE_LABELS: Record<string, string> = {
 const GRID_DAYS_OPTIONS: SelectOption<string>[] = buildBacktestDaysOptions("全部本地缓存");
 
 const GRID_COMMON_DEFAULTS: BacktestCommonPrefs = {
-  daysPreset: "365",
-  startDate: "",
-  endDate: "",
-  period: "1h",
-  adjust: "forward",
-  session: "intraday",
-  rebalanceDays: 60,
-  cashYield: 0.02,
-  capital: 100000,
-  slippageBps: 2,
-  autoSync: true,
+  ...DEFAULT_BACKTEST_COMMON_PREFS,
 };
 
 const OBJECTIVE_OPTIONS: SelectOption<string>[] = Object.entries(OBJECTIVE_LABELS).map(([k, label]) => ({
@@ -161,8 +154,19 @@ export function GridOptimizer({
     }
   }
   const { prefs, setPref, updatePrefs } = useBacktestCommonPrefs(GRID_COMMON_DEFAULTS);
-  const { period, adjust, session, daysPreset, startDate, endDate, capital, slippageBps, autoSync } =
-    prefs;
+  const {
+    period,
+    adjust,
+    session,
+    daysPreset,
+    startDate,
+    endDate,
+    capital,
+    positionPct,
+    cashYield,
+    slippageBps,
+    autoSync,
+  } = prefs;
   const gridStrategies = useMemo(
     () => strategies.filter((s) => s.supports_grid !== false),
     [strategies]
@@ -212,7 +216,9 @@ export function GridOptimizer({
         end: windowQuery.end,
         days: windowQuery.days,
         capital,
+        position_pct: positionPct,
         slippage_bps: slippageBps,
+        cash_yield_annual: cashYield,
         adjust,
         session,
         auto_sync: autoSync,
@@ -279,6 +285,11 @@ export function GridOptimizer({
       start: daysPreset === "custom" && startDate ? startDate : undefined,
       end: daysPreset === "custom" && endDate ? endDate : undefined,
       adjust: adjust !== "forward" ? adjust : undefined,
+      session: session !== "intraday" ? session : undefined,
+      capital: capital !== GRID_COMMON_DEFAULTS.capital ? capital : undefined,
+      pos: positionPct !== GRID_COMMON_DEFAULTS.positionPct ? positionPct : undefined,
+      yield: cashYield !== GRID_COMMON_DEFAULTS.cashYield ? cashYield : undefined,
+      slippage: slippageBps !== GRID_COMMON_DEFAULTS.slippageBps ? slippageBps : undefined,
       x: xParam && xParam !== defaultXParam ? xParam : undefined,
       y: yParam !== defaultYParam ? (yParam || "none") : undefined,
     },
@@ -417,6 +428,29 @@ export function GridOptimizer({
             </div>
           </div>
 
+          <div className="grid grid-cols-2 gap-2">
+            <div>
+              <label className="block text-[11px] text-slate-400 mb-1">交易时段</label>
+              <Select
+                value={session}
+                options={BACKTEST_SESSION_OPTIONS}
+                onChange={(v) => setPref("session", v)}
+                buttonClassName="px-2.5 py-1.5"
+                ariaLabel="交易时段"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] text-slate-400 mb-1">空仓闲置收益</label>
+              <Select
+                value={String(cashYield)}
+                options={BACKTEST_CASH_YIELD_OPTIONS}
+                onChange={(v) => setPref("cashYield", Number(v))}
+                buttonClassName="px-2.5 py-1.5"
+                ariaLabel="空仓闲置收益"
+              />
+            </div>
+          </div>
+
           <CustomDateRangeRow
             visible={daysPreset === "custom"}
             startDate={startDate}
@@ -491,7 +525,7 @@ export function GridOptimizer({
             </div>
           )}
 
-          <div className="grid grid-cols-2 gap-2">
+          <div className="grid grid-cols-3 gap-2">
             <div>
               <label className="block text-[11px] text-slate-400 mb-1">初始资金</label>
               <NumberInput
@@ -501,6 +535,24 @@ export function GridOptimizer({
                 value={capital}
                 onChange={(v) => setPref("capital", v)}
                 ariaLabel="初始资金"
+                className="w-full rounded-lg border border-slate-700/80 bg-slate-900/90 px-2.5 py-1.5 text-xs text-slate-100 font-mono-num"
+              />
+            </div>
+            <div>
+              <label
+                className="block text-[11px] text-slate-400 mb-1 truncate"
+                title="单次建仓/目标仓位可动用的最大资金比例（10%~100%，默认 99.5%）"
+              >
+                仓位上限 (%)
+              </label>
+              <NumberInput
+                min={10}
+                max={100}
+                step={0.5}
+                fallback={99.5}
+                value={Number((positionPct * 100).toFixed(2))}
+                onChange={(v) => setPref("positionPct", Math.round(v * 100) / 10000)}
+                ariaLabel="可用资金上限 (%)"
                 className="w-full rounded-lg border border-slate-700/80 bg-slate-900/90 px-2.5 py-1.5 text-xs text-slate-100 font-mono-num"
               />
             </div>

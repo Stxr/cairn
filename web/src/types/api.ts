@@ -516,6 +516,8 @@ export interface BacktestSummary {
   strategy_name: string;
   params: Record<string, number>;
   initial_capital: number;
+  position_pct?: number;
+  cash_yield_annual?: number;
   final_equity: number;
   total_return_pct: number;
   buy_hold_return_pct: number;
@@ -627,6 +629,8 @@ export interface PortfolioBacktestResponse extends BacktestRunResponse {
     strategy_type: string;
     display_name: string;
     rebalance_days: number;
+    rebalance_drift_threshold?: number;
+    position_pct?: number;
     cash_yield_annual: number;
     avg_total_exposure_pct: number;
     final_cash: number;

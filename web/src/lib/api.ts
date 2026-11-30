@@ -252,6 +252,7 @@ export const api = {
     end?: string | null;
     days?: number | null;
     capital: number;
+    position_pct?: number;
     slippage_bps: number;
     cash_yield_annual?: number;
     adjust: AdjustMode;
@@ -270,11 +271,13 @@ export const api = {
     strategy_type: string;
     params: Record<string, number>;
     rebalance_days: number;
+    rebalance_drift_threshold?: number;
     cash_yield_annual: number;
     start?: string | null;
     end?: string | null;
     days?: number | null;
     capital: number;
+    position_pct?: number;
     slippage_bps: number;
     adjust: AdjustMode;
     session: TradeSessionFilter;
@@ -294,7 +297,9 @@ export const api = {
     end?: string | null;
     days?: number | null;
     capital: number;
+    position_pct?: number;
     slippage_bps: number;
+    cash_yield_annual?: number;
     adjust: AdjustMode;
     session: TradeSessionFilter;
     auto_sync?: boolean;
@@ -313,7 +318,9 @@ export const api = {
     end?: string | null;
     days?: number | null;
     capital: number;
+    position_pct?: number;
     slippage_bps: number;
+    cash_yield_annual?: number;
     adjust: AdjustMode;
     session: TradeSessionFilter;
     auto_sync?: boolean;
@@ -338,7 +345,9 @@ export const api = {
     end?: string | null;
     days?: number | null;
     capital: number;
+    position_pct?: number;
     slippage_bps: number;
+    cash_yield_annual?: number;
     adjust: AdjustMode;
     session: TradeSessionFilter;
     auto_sync?: boolean;

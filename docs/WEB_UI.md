@@ -78,10 +78,10 @@ pnpm --dir web dev
 > | `/markets` | 全球市场行情 | `group`、`as_of`、`asset`、`period`、`macro` |
 > | `/research` | 大盘与历史研究 | `symbol`、`period`、`days`（`start`/`end`）、`adjust`、`session`、`ind` |
 > | `/intel` | 资讯与 AI 投研 | `view`（`macro_csi300`）、`symbol`、`feed`、`period`、`scope` |
-> | `/backtest` | 单标的回测（默认） | `symbol`、`period`、`strategy`、`days`（`start`/`end`）、`adjust`、`session`、`capital`、`slippage`、`tab`、`p.<param>`、`focus` |
-> | `/portfolio` | 多标的组合回测 | `allocs`、`strategy`、`period`、`days`（`start`/`end`）、`rebalance`、`yield`、`capital`、`slippage`、`adjust`、`p.<param>` |
-> | `/compare` | 策略与标的横评 | `mode`、`symbol`、`strategy`、`symbols`、`period`、`metric`、`days`（`start`/`end`）、`adjust`、`session` |
-> | `/grid` | 参数网格寻优 | `symbol`、`period`、`strategy`、`metric`、`days`（`start`/`end`）、`adjust`、`x`、`y` |
+> | `/backtest` | 单标的回测（默认） | `symbol`、`period`、`strategy`、`days`（`start`/`end`）、`adjust`、`session`、`capital`、`pos`、`yield`、`slippage`、`tab`、`p.<param>`、`focus` |
+> | `/portfolio` | 多标的组合回测 | `allocs`、`strategy`、`period`、`days`（`start`/`end`）、`rebalance`、`drift`、`yield`、`capital`、`pos`、`slippage`、`adjust`、`session`、`p.<param>` |
+> | `/compare` | 策略与标的横评 | `mode`、`symbol`、`strategy`、`symbols`、`period`、`metric`、`days`（`start`/`end`）、`adjust`、`session`、`capital`、`pos`、`yield`、`slippage` |
+> | `/grid` | 参数网格寻优 | `symbol`、`period`、`strategy`、`metric`、`days`（`start`/`end`）、`adjust`、`session`、`capital`、`pos`、`yield`、`slippage`、`x`、`y` |
 > | `/monitor` | 实时监控看板 | `tab`（`signals`/`orders`/`events`）、`market`、`side` |
 > | `/cache` | 缓存与配额 | `symbol`、`period`、`adjust`、`q` |
 > | `/ops` | 运维中心 | `hours`、`lookback`、`market`、`source` |

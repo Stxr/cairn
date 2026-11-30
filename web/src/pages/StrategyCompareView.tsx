@@ -26,9 +26,11 @@ import {
 import { api, formatMoney, formatSignedPct, marketBadgeStyle } from "../lib/api";
 import {
   BACKTEST_ADJUST_OPTIONS,
+  BACKTEST_CASH_YIELD_OPTIONS,
   BACKTEST_PERIOD_OPTIONS,
   BACKTEST_SESSION_OPTIONS,
   type BacktestCommonPrefs,
+  DEFAULT_BACKTEST_COMMON_PREFS,
   buildBacktestDaysOptions,
   buildDefaultStrategyParams,
   extractBacktestPrefsFromQuery,
@@ -57,17 +59,7 @@ const EMPTY_BARS: BarPoint[] = [];
 const DAYS_OPTIONS: SelectOption<string>[] = buildBacktestDaysOptions("全部本地缓存");
 
 const COMPARE_COMMON_DEFAULTS: BacktestCommonPrefs = {
-  daysPreset: "365",
-  startDate: "",
-  endDate: "",
-  period: "1h",
-  adjust: "forward",
-  session: "intraday",
-  rebalanceDays: 60,
-  cashYield: 0.02,
-  capital: 100000,
-  slippageBps: 2,
-  autoSync: true,
+  ...DEFAULT_BACKTEST_COMMON_PREFS,
 };
 
 const COMPARE_METRIC_OPTIONS: SelectOption<CompareMetric>[] = [
@@ -184,8 +176,19 @@ export function StrategyCompareView({
 
   // Shared backtest config (persisted in localStorage & synced across all backtest views)
   const { prefs, setPref, updatePrefs } = useBacktestCommonPrefs(COMPARE_COMMON_DEFAULTS);
-  const { period, adjust, session, daysPreset, startDate, endDate, capital, slippageBps, autoSync } =
-    prefs;
+  const {
+    period,
+    adjust,
+    session,
+    daysPreset,
+    startDate,
+    endDate,
+    capital,
+    positionPct,
+    cashYield,
+    slippageBps,
+    autoSync,
+  } = prefs;
   const [compareMetric, setCompareMetric] = useState<CompareMetric>(() =>
     readEnumParam<CompareMetric>(initialQuery, "metric", VALID_COMPARE_METRICS, "sharpe_ratio")
   );
@@ -236,6 +239,10 @@ export function StrategyCompareView({
       end: daysPreset === "custom" && endDate ? endDate : undefined,
       adjust: adjust !== "forward" ? adjust : undefined,
       session: session !== "intraday" ? session : undefined,
+      capital: capital !== COMPARE_COMMON_DEFAULTS.capital ? capital : undefined,
+      pos: positionPct !== COMPARE_COMMON_DEFAULTS.positionPct ? positionPct : undefined,
+      yield: cashYield !== COMPARE_COMMON_DEFAULTS.cashYield ? cashYield : undefined,
+      slippage: slippageBps !== COMPARE_COMMON_DEFAULTS.slippageBps ? slippageBps : undefined,
     },
     (params) => {
       const prefPatch = extractBacktestPrefsFromQuery(params);
@@ -331,6 +338,8 @@ export function StrategyCompareView({
         adjust,
         session,
         capital,
+        positionPct,
+        cashYield,
         slippageBps,
       ].join("|");
 
@@ -354,7 +363,9 @@ export function StrategyCompareView({
           end: windowQuery.end,
           days: windowQuery.days,
           capital,
+          position_pct: positionPct,
           slippage_bps: slippageBps,
+          cash_yield_annual: cashYield,
           adjust,
           session,
           auto_sync: false,
@@ -374,7 +385,19 @@ export function StrategyCompareView({
         }
       }
     },
-    [daysPreset, startDate, endDate, adjust, session, capital, slippageBps, aiStatus?.model, aiStatus?.thinking_level]
+    [
+      daysPreset,
+      startDate,
+      endDate,
+      adjust,
+      session,
+      capital,
+      positionPct,
+      cashYield,
+      slippageBps,
+      aiStatus?.model,
+      aiStatus?.thinking_level,
+    ]
   );
 
   const runStrategyCompare = async () => {
@@ -402,7 +425,9 @@ export function StrategyCompareView({
         end: windowQuery.end,
         days: windowQuery.days,
         capital,
+        position_pct: positionPct,
         slippage_bps: slippageBps,
+        cash_yield_annual: cashYield,
         adjust,
         session,
         auto_sync: autoSync,
@@ -467,7 +492,9 @@ export function StrategyCompareView({
         end: windowQuery.end,
         days: windowQuery.days,
         capital,
+        position_pct: positionPct,
         slippage_bps: slippageBps,
+        cash_yield_annual: cashYield,
         adjust,
         session,
         auto_sync: autoSync,
@@ -669,7 +696,7 @@ export function StrategyCompareView({
         </div>
 
         {/* Shared Backtest Scope Row */}
-        <div className="grid grid-cols-2 md:grid-cols-6 gap-2.5">
+        <div className="grid grid-cols-2 md:grid-cols-4 gap-2.5">
           <div>
             <label className="block text-[10px] text-slate-400 mb-1">K 线周期</label>
             <Select
@@ -731,6 +758,34 @@ export function StrategyCompareView({
               onChange={(v) => setPref("slippageBps", v)}
               ariaLabel="单边滑点 (bps)"
               className="w-full rounded-lg border border-slate-700/80 bg-slate-900/90 px-2.5 py-1.5 text-xs text-slate-100 font-mono-num focus:border-cyan-500 focus:outline-none"
+            />
+          </div>
+          <div>
+            <label
+              className="block text-[10px] text-slate-400 mb-1"
+              title="单次建仓/目标仓位可动用的最大资金比例（10%~100%，默认 99.5%）"
+            >
+              可用资金上限 (%)
+            </label>
+            <NumberInput
+              min={10}
+              max={100}
+              step={0.5}
+              fallback={99.5}
+              value={Number((positionPct * 100).toFixed(2))}
+              onChange={(v) => setPref("positionPct", Math.round(v * 100) / 10000)}
+              ariaLabel="可用资金上限 (%)"
+              className="w-full rounded-lg border border-slate-700/80 bg-slate-900/90 px-2.5 py-1.5 text-xs text-slate-100 font-mono-num focus:border-cyan-500 focus:outline-none"
+            />
+          </div>
+          <div>
+            <label className="block text-[10px] text-slate-400 mb-1">空仓闲置收益</label>
+            <Select
+              value={String(cashYield)}
+              options={BACKTEST_CASH_YIELD_OPTIONS}
+              onChange={(v) => setPref("cashYield", Number(v))}
+              buttonClassName="px-2.5 py-1.5"
+              ariaLabel="空仓闲置收益"
             />
           </div>
         </div>

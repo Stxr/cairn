@@ -75,7 +75,9 @@ def run_parameter_grid(
     y_values: list[int | float] | None = None,
     metric: str = "sharpe_ratio",
     initial_capital: float = 100_000.0,
+    position_pct: float = 0.995,
     slippage_bps: float = 2.0,
+    cash_yield_annual: float = 0.0,
     lot_size: int | None = None,
     max_combinations: int = 200,
     initial_state: dict[str, Any] | None = None,
@@ -108,8 +110,10 @@ def run_parameter_grid(
     merged_base = {**strat_cls.default_params(), **(base_params or {})}
     engine = BacktestEngine(
         initial_capital=initial_capital,
+        position_pct=position_pct,
         slippage_bps=slippage_bps,
         lot_size=lot_size,
+        cash_yield_annual=cash_yield_annual,
     )
 
     t0 = time.perf_counter()

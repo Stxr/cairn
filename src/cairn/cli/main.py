@@ -612,7 +612,9 @@ def backtest_cmd(
     start: Optional[str] = typer.Option(None, help="起始日期 YYYY-MM-DD"),
     end: Optional[str] = typer.Option(None, help="结束日期 YYYY-MM-DD"),
     capital: float = typer.Option(100_000.0, help="初始资金（按各市场本币计）"),
-    slippage_bps: float = typer.Option(2.0, help="双边滑点（bps，默认 2 = 0.02%）"),
+    position_pct: float = typer.Option(0.995, min=0.1, max=1.0, help="可用资金仓位上限（0.1~1.0，默认 0.995）"),
+    slippage_bps: float = typer.Option(2.0, help="单边滑点（bps，默认 2 = 0.02%）"),
+    cash_yield: float = typer.Option(0.0, min=0.0, max=0.2, help="空仓闲置资金年化收益率（如 0.02 表示 2% 货基）"),
     adjust: AdjustMode = typer.Option(AdjustMode.FORWARD, help="复权方式: forward | none"),
     session: TradeSessionFilter = typer.Option(TradeSessionFilter.INTRADAY, help="交易时段"),
     html: Optional[Path] = typer.Option(None, help="导出独立 HTML 报告路径"),
@@ -646,8 +648,10 @@ def backtest_cmd(
         strat_obj = create_strategy(strategy, name=strategy)
         engine = BacktestEngine(
             initial_capital=capital,
+            position_pct=position_pct,
             slippage_bps=slippage_bps,
             lot_size=lot_size,
+            cash_yield_annual=cash_yield,
         )
         res = engine.run(raw_sym, period, bars, strat_obj)
         results.append(res)

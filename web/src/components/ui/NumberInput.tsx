@@ -7,6 +7,7 @@ interface NumberInputProps {
   max?: number;
   step?: number;
   fallback?: number;
+  disabled?: boolean;
   className?: string;
   ariaLabel?: string;
 }
@@ -18,6 +19,7 @@ export function NumberInput({
   max,
   step,
   fallback,
+  disabled = false,
   className = "",
   ariaLabel,
 }: NumberInputProps) {
@@ -44,6 +46,7 @@ export function NumberInput({
       max={max}
       step={step}
       value={draft}
+      disabled={disabled}
       aria-label={ariaLabel}
       onFocus={() => setFocused(true)}
       onChange={(e) => {

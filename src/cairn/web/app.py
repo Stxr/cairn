@@ -183,6 +183,8 @@ def _serialize_backtest_result(
         "strategy_name": res.strategy_name,
         "params": params or {},
         "initial_capital": res.initial_capital,
+        "position_pct": res.position_pct,
+        "cash_yield_annual": res.cash_yield_annual,
         "final_equity": res.final_equity,
         "total_return_pct": res.total_return_pct,
         "buy_hold_return_pct": res.buy_hold_return_pct,
@@ -1882,6 +1884,7 @@ def create_app(
             strategy = create_strategy(req.strategy_type, name=req.strategy_type, params=merged_params)
             engine = BacktestEngine(
                 initial_capital=req.capital,
+                position_pct=req.position_pct,
                 slippage_bps=req.slippage_bps,
                 lot_size=st.lot_size if st else None,
                 cash_yield_annual=req.cash_yield_annual,
@@ -1979,6 +1982,7 @@ def create_app(
                 strategy = create_strategy(req.strategy_type, name=req.strategy_type, params=merged_params)
                 engine = BacktestEngine(
                     initial_capital=req.capital,
+                    position_pct=req.position_pct,
                     slippage_bps=req.slippage_bps,
                     lot_size=st.lot_size if st else None,
                     cash_yield_annual=req.cash_yield_annual,
@@ -2117,6 +2121,7 @@ def create_app(
                 strategy = create_strategy(strat_key, name=strat_key, params=merged_params)
                 engine = BacktestEngine(
                     initial_capital=req.capital,
+                    position_pct=req.position_pct,
                     slippage_bps=req.slippage_bps,
                     lot_size=lot_size,
                     cash_yield_annual=req.cash_yield_annual,
@@ -2205,7 +2210,9 @@ def create_app(
                     y_values=req.y_values,
                     metric=req.metric,
                     initial_capital=req.capital,
+                    position_pct=req.position_pct,
                     slippage_bps=req.slippage_bps,
+                    cash_yield_annual=req.cash_yield_annual,
                     lot_size=st.lot_size if st else None,
                     initial_state=grid_initial_state,
                 )
@@ -2326,8 +2333,10 @@ def create_app(
 
             engine = PortfolioBacktestEngine(
                 initial_capital=req.capital,
+                position_pct=req.position_pct,
                 slippage_bps=req.slippage_bps,
                 rebalance_days=req.rebalance_days,
+                rebalance_drift_threshold=req.rebalance_drift_threshold,
                 cash_yield_annual=req.cash_yield_annual,
             )
             port_res = engine.run(
@@ -2362,6 +2371,8 @@ def create_app(
                 "strategy_type": strat_key,
                 "display_name": strat_cls.DISPLAY_NAME or strat_key,
                 "rebalance_days": port_res.rebalance_days,
+                "rebalance_drift_threshold": port_res.rebalance_drift_threshold,
+                "position_pct": port_res.position_pct,
                 "cash_yield_annual": port_res.cash_yield_annual,
                 "avg_total_exposure_pct": port_res.avg_total_exposure_pct,
                 "final_cash": port_res.final_cash,

@@ -286,6 +286,112 @@ def test_web_api_portfolio_and_etf_flow_backtest(tmp_path: Path) -> None:
     assert "159915.SZ" in d2["portfolio"]["bars_by_symbol"]
     assert "510300.SH" in d2["portfolio"]["indicators_by_symbol"]
 
+    # 3. Single-asset parity: /backtest/run, /backtest/portfolio (rebalance=0), /backtest/batch,
+    #    /backtest/compare-strategies, and /backtest/grid must produce identical returns under matching params.
+    shared_strat_params = {
+        "delta_window": 10,
+        "buy_delta_pct": 0.15,
+        "trend_ma_period": 5,
+        "pulse_weight": 0.5,
+    }
+    r_single = client.post(
+        "/api/backtest/run",
+        json={
+            "symbol": "510300.SH",
+            "period": "day",
+            "strategy_type": "etf_flow_regime",
+            "params": shared_strat_params,
+            "capital": 100000,
+            "position_pct": 0.9,
+            "slippage_bps": 2.0,
+            "cash_yield_annual": 0.02,
+            "auto_sync": False,
+        },
+    )
+    assert r_single.status_code == 200, r_single.text
+    s_sum = r_single.json()["summary"]
+    assert s_sum["position_pct"] == 0.9
+    assert s_sum["cash_yield_annual"] == 0.02
+
+    r_port_1 = client.post(
+        "/api/backtest/portfolio",
+        json={
+            "allocations": [{"symbol": "510300.SH", "weight": 50}],
+            "period": "day",
+            "strategy_type": "etf_flow_regime",
+            "params": shared_strat_params,
+            "rebalance_days": 0,
+            "rebalance_drift_threshold": 0.03,
+            "capital": 100000,
+            "position_pct": 0.9,
+            "slippage_bps": 2.0,
+            "cash_yield_annual": 0.02,
+            "auto_sync": False,
+        },
+    )
+    assert r_port_1.status_code == 200, r_port_1.text
+    p_data = r_port_1.json()
+    assert p_data["summary"]["total_return_pct"] == s_sum["total_return_pct"]
+    assert p_data["summary"]["final_equity"] == s_sum["final_equity"]
+    assert p_data["summary"]["total_trades"] == s_sum["total_trades"]
+    assert p_data["portfolio"]["position_pct"] == 0.9
+    assert p_data["portfolio"]["rebalance_drift_threshold"] == 0.03
+
+    r_grid_1 = client.post(
+        "/api/backtest/grid",
+        json={
+            "symbol": "510300.SH",
+            "period": "day",
+            "strategy_type": "etf_flow_regime",
+            "base_params": shared_strat_params,
+            "x_param": "delta_window",
+            "x_values": [10],
+            "capital": 100000,
+            "position_pct": 0.9,
+            "slippage_bps": 2.0,
+            "cash_yield_annual": 0.02,
+            "auto_sync": False,
+        },
+    )
+    assert r_grid_1.status_code == 200, r_grid_1.text
+    g_best = r_grid_1.json()["best"]
+    assert g_best["total_return_pct"] == s_sum["total_return_pct"]
+    assert g_best["final_equity"] == s_sum["final_equity"]
+
+    r_batch_1 = client.post(
+        "/api/backtest/batch",
+        json={
+            "symbols": ["510300.SH"],
+            "period": "day",
+            "strategy_type": "etf_flow_regime",
+            "params": shared_strat_params,
+            "capital": 100000,
+            "position_pct": 0.9,
+            "slippage_bps": 2.0,
+            "cash_yield_annual": 0.02,
+            "auto_sync": False,
+        },
+    )
+    assert r_batch_1.status_code == 200, r_batch_1.text
+    assert r_batch_1.json()["best"]["final_equity"] == s_sum["final_equity"]
+
+    r_cmp_1 = client.post(
+        "/api/backtest/compare-strategies",
+        json={
+            "symbol": "510300.SH",
+            "period": "day",
+            "strategy_types": ["etf_flow_regime"],
+            "params_by_strategy": {"etf_flow_regime": shared_strat_params},
+            "capital": 100000,
+            "position_pct": 0.9,
+            "slippage_bps": 2.0,
+            "cash_yield_annual": 0.02,
+            "auto_sync": False,
+        },
+    )
+    assert r_cmp_1.status_code == 200, r_cmp_1.text
+    assert r_cmp_1.json()["best"]["final_equity"] == s_sum["final_equity"]
+
 
 def test_macro_all_weather_strategy_scoring_and_web_api(tmp_path: Path) -> None:
     assert "macro_all_weather" in STRATEGY_REGISTRY

@@ -71,6 +71,8 @@ class PortfolioBacktestResult:
     final_cash: float = 0.0
     final_cash_pct: float = 0.0
     rebalance_days: int = 60
+    rebalance_drift_threshold: float = 0.02
+    position_pct: float = 0.995
     cash_yield_annual: float = 0.0
     indicators_by_symbol: dict[str, dict[str, list[tuple[datetime, float]]]] = field(default_factory=dict)
     indicator_panes_by_symbol: dict[str, dict[str, str]] = field(default_factory=dict)
@@ -462,6 +464,8 @@ class PortfolioBacktestEngine:
             equity_curve=equity_curve,
             fills=fills,
             rejected_orders=rejected_orders,
+            position_pct=self.position_pct,
+            cash_yield_annual=self.cash_yield_annual,
         )
 
         n_steps = max(len(timeline), 1)
@@ -512,6 +516,8 @@ class PortfolioBacktestEngine:
             final_cash=round(cash, 2),
             final_cash_pct=round((cash / final_eq * 100.0) if final_eq > 0 else 100.0, 1),
             rebalance_days=self.rebalance_days,
+            rebalance_drift_threshold=self.rebalance_drift_threshold,
+            position_pct=self.position_pct,
             cash_yield_annual=self.cash_yield_annual,
             indicators_by_symbol=ind_by_sym,
             indicator_panes_by_symbol=panes_by_sym,

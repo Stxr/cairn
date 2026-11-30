@@ -38,9 +38,11 @@ import {
 } from "../lib/api";
 import {
   BACKTEST_ADJUST_OPTIONS,
+  BACKTEST_CASH_YIELD_OPTIONS,
   BACKTEST_PERIOD_OPTIONS,
   BACKTEST_SESSION_OPTIONS,
   type BacktestCommonPrefs,
+  DEFAULT_BACKTEST_COMMON_PREFS,
   buildBacktestDaysOptions,
   buildDefaultStrategyParams,
   extractBacktestPrefsFromQuery,
@@ -88,17 +90,7 @@ const VALID_TABLE_TABS = ["roundtrips", "fills", "news"] as const;
 const DAYS_PRESET_OPTIONS: SelectOption<string>[] = buildBacktestDaysOptions("全部本地缓存");
 
 const WORKBENCH_COMMON_DEFAULTS: BacktestCommonPrefs = {
-  daysPreset: "365",
-  startDate: "",
-  endDate: "",
-  period: "1h",
-  adjust: "forward",
-  session: "intraday",
-  rebalanceDays: 60,
-  cashYield: 0.02,
-  capital: 100000,
-  slippageBps: 2,
-  autoSync: true,
+  ...DEFAULT_BACKTEST_COMMON_PREFS,
 };
 
 export function BacktestWorkbench({
@@ -143,8 +135,19 @@ export function BacktestWorkbench({
     () => initialUrlSymbol || cacheItems[0]?.symbol || universeSymbols[0]?.symbol || "700.HK"
   );
   const { prefs, setPref, updatePrefs } = useBacktestCommonPrefs(WORKBENCH_COMMON_DEFAULTS);
-  const { period, adjust, session, daysPreset, startDate, endDate, capital, slippageBps, autoSync } =
-    prefs;
+  const {
+    period,
+    adjust,
+    session,
+    daysPreset,
+    startDate,
+    endDate,
+    capital,
+    positionPct,
+    cashYield,
+    slippageBps,
+    autoSync,
+  } = prefs;
   const [strategyType, setStrategyType] = useState<string>(
     () => initialUrlStrategy || strategies[0]?.type || "vwap_reversion"
   );
@@ -267,6 +270,8 @@ export function BacktestWorkbench({
     adjust?: AdjustMode;
     session?: TradeSessionFilter;
     capital?: number;
+    positionPct?: number;
+    cashYield?: number;
     slippageBps?: number;
   }) => {
     const sym = (override?.symbol ?? symbol).trim().toUpperCase();
@@ -279,6 +284,8 @@ export function BacktestWorkbench({
     const effAdjust = override?.adjust ?? adjust;
     const effSession = override?.session ?? session;
     const effCapital = override?.capital ?? capital;
+    const effPositionPct = override?.positionPct ?? positionPct;
+    const effCashYield = override?.cashYield ?? cashYield;
     const effSlippage = override?.slippageBps ?? slippageBps;
 
     if (!sym) return;
@@ -299,7 +306,9 @@ export function BacktestWorkbench({
         end: windowQuery.end,
         days: windowQuery.days,
         capital: effCapital,
+        position_pct: effPositionPct,
         slippage_bps: effSlippage,
+        cash_yield_annual: effCashYield,
         adjust: effAdjust,
         session: effSession,
         auto_sync: autoSync,
@@ -348,8 +357,10 @@ export function BacktestWorkbench({
       end: daysPreset === "custom" && endDate ? endDate : undefined,
       adjust: adjust !== "forward" ? adjust : undefined,
       session: session !== "intraday" ? session : undefined,
-      capital: capital !== 100000 ? capital : undefined,
-      slippage: slippageBps !== 2 ? slippageBps : undefined,
+      capital: capital !== WORKBENCH_COMMON_DEFAULTS.capital ? capital : undefined,
+      pos: positionPct !== WORKBENCH_COMMON_DEFAULTS.positionPct ? positionPct : undefined,
+      yield: cashYield !== WORKBENCH_COMMON_DEFAULTS.cashYield ? cashYield : undefined,
+      slippage: slippageBps !== WORKBENCH_COMMON_DEFAULTS.slippageBps ? slippageBps : undefined,
       tab: tableTab !== "roundtrips" ? tableTab : undefined,
       focus: focusTime ?? undefined,
     };
@@ -379,6 +390,8 @@ export function BacktestWorkbench({
     adjust,
     session,
     capital,
+    positionPct,
+    cashYield,
     slippageBps,
     tableTab,
     focusTime,
@@ -403,6 +416,8 @@ export function BacktestWorkbench({
     const nextAdjust = prefPatch.adjust ?? adjust;
     const nextSession = prefPatch.session ?? session;
     const nextCapital = prefPatch.capital ?? capital;
+    const nextPositionPct = prefPatch.positionPct ?? positionPct;
+    const nextCashYield = prefPatch.cashYield ?? cashYield;
     const nextSlippage = prefPatch.slippageBps ?? slippageBps;
     const nextTab = readEnumParam(urlParams, "tab", VALID_TABLE_TABS, "roundtrips");
     const rawFocus = readNumberParam(urlParams, "focus", Number.NaN);
@@ -425,6 +440,8 @@ export function BacktestWorkbench({
       adjust: nextAdjust,
       session: nextSession,
       capital: nextCapital,
+      positionPct: nextPositionPct,
+      cashYield: nextCashYield,
       slippageBps: nextSlippage,
     });
   });
@@ -756,32 +773,65 @@ export function BacktestWorkbench({
           )}
         </div>
 
-        {/* Capital & Slippage */}
-        <div className="border-t border-slate-800/80 pt-3.5 grid grid-cols-2 gap-2.5">
-          <div>
-            <label className="block text-[11px] text-slate-400 mb-1">初始资金 (本币)</label>
-            <NumberInput
-              min={1000}
-              step={10000}
-              fallback={100000}
-              value={capital}
-              onChange={(v) => setPref("capital", v)}
-              ariaLabel="初始资金 (本币)"
-              className="w-full rounded-lg border border-slate-700/80 bg-slate-900/90 px-2.5 py-1.5 text-xs text-slate-100 font-mono-num focus:border-cyan-500 focus:outline-none"
-            />
+        {/* Capital, Position Cap, Cash Yield & Slippage */}
+        <div className="border-t border-slate-800/80 pt-3.5 space-y-2.5">
+          <div className="grid grid-cols-2 gap-2.5">
+            <div>
+              <label className="block text-[11px] text-slate-400 mb-1">初始资金 (本币)</label>
+              <NumberInput
+                min={1000}
+                step={10000}
+                fallback={100000}
+                value={capital}
+                onChange={(v) => setPref("capital", v)}
+                ariaLabel="初始资金 (本币)"
+                className="w-full rounded-lg border border-slate-700/80 bg-slate-900/90 px-2.5 py-1.5 text-xs text-slate-100 font-mono-num focus:border-cyan-500 focus:outline-none"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] text-slate-400 mb-1">单边滑点 (bps)</label>
+              <NumberInput
+                min={0}
+                max={100}
+                step={0.5}
+                fallback={0}
+                value={slippageBps}
+                onChange={(v) => setPref("slippageBps", v)}
+                ariaLabel="单边滑点 (bps)"
+                className="w-full rounded-lg border border-slate-700/80 bg-slate-900/90 px-2.5 py-1.5 text-xs text-slate-100 font-mono-num focus:border-cyan-500 focus:outline-none"
+              />
+            </div>
           </div>
-          <div>
-            <label className="block text-[11px] text-slate-400 mb-1">单边滑点 (bps)</label>
-            <NumberInput
-              min={0}
-              max={100}
-              step={0.5}
-              fallback={0}
-              value={slippageBps}
-              onChange={(v) => setPref("slippageBps", v)}
-              ariaLabel="单边滑点 (bps)"
-              className="w-full rounded-lg border border-slate-700/80 bg-slate-900/90 px-2.5 py-1.5 text-xs text-slate-100 font-mono-num focus:border-cyan-500 focus:outline-none"
-            />
+
+          <div className="grid grid-cols-2 gap-2.5">
+            <div>
+              <label
+                className="block text-[11px] text-slate-400 mb-1"
+                title="单次建仓/目标仓位可动用的最大资金比例（10%~100%，默认 99.5% 预留 0.5% 手续费与滑点缓冲）"
+              >
+                可用资金上限 (%)
+              </label>
+              <NumberInput
+                min={10}
+                max={100}
+                step={0.5}
+                fallback={99.5}
+                value={Number((positionPct * 100).toFixed(2))}
+                onChange={(v) => setPref("positionPct", Math.round(v * 100) / 10000)}
+                ariaLabel="可用资金上限 (%)"
+                className="w-full rounded-lg border border-slate-700/80 bg-slate-900/90 px-2.5 py-1.5 text-xs text-slate-100 font-mono-num focus:border-cyan-500 focus:outline-none"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] text-slate-400 mb-1">空仓闲置收益</label>
+              <Select
+                value={String(cashYield)}
+                options={BACKTEST_CASH_YIELD_OPTIONS}
+                onChange={(v) => setPref("cashYield", Number(v))}
+                buttonClassName="px-2.5 py-1.5"
+                ariaLabel="空仓闲置收益"
+              />
+            </div>
           </div>
         </div>
 

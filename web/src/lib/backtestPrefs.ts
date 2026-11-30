@@ -13,8 +13,10 @@ export interface BacktestCommonPrefs {
   adjust: AdjustMode;
   session: TradeSessionFilter;
   rebalanceDays: number;
+  rebalanceDrift: number;
   cashYield: number;
   capital: number;
+  positionPct: number;
   slippageBps: number;
   autoSync: boolean;
 }
@@ -39,7 +41,29 @@ const VALID_DAYS_PRESETS = new Set<string>([
   "custom",
 ]);
 const VALID_REBALANCE_DAYS = new Set<number>([0, 20, 60, 120]);
-const VALID_CASH_YIELDS = new Set<number>([0, 0.015, 0.02]);
+
+export const DEFAULT_BACKTEST_COMMON_PREFS: BacktestCommonPrefs = {
+  daysPreset: "365",
+  startDate: "",
+  endDate: "",
+  period: "1h",
+  adjust: "forward",
+  session: "intraday",
+  rebalanceDays: 60,
+  rebalanceDrift: 0.02,
+  cashYield: 0,
+  capital: 100000,
+  positionPct: 0.995,
+  slippageBps: 2,
+  autoSync: true,
+};
+
+export const BACKTEST_CASH_YIELD_OPTIONS: SelectOption<string>[] = [
+  { value: "0", label: "0.0%（纯现金不计息）" },
+  { value: "0.015", label: "1.5%（保守货基）" },
+  { value: "0.02", label: "2.0%（货基 / 短债）" },
+  { value: "0.025", label: "2.5%（逆回购 / 增强）" },
+];
 
 const PERIOD_DISPLAY_LABELS: Record<Period, string> = {
   "1m": "1m",
@@ -132,11 +156,32 @@ function sanitizeStoredPrefs(raw: unknown): StoredBacktestPrefs {
   if (typeof obj.rebalanceDays === "number" && VALID_REBALANCE_DAYS.has(obj.rebalanceDays)) {
     out.rebalanceDays = obj.rebalanceDays;
   }
-  if (typeof obj.cashYield === "number" && VALID_CASH_YIELDS.has(obj.cashYield)) {
-    out.cashYield = obj.cashYield;
+  if (
+    typeof obj.rebalanceDrift === "number" &&
+    Number.isFinite(obj.rebalanceDrift) &&
+    obj.rebalanceDrift >= 0 &&
+    obj.rebalanceDrift <= 0.5
+  ) {
+    out.rebalanceDrift = Math.round(obj.rebalanceDrift * 10000) / 10000;
+  }
+  if (
+    typeof obj.cashYield === "number" &&
+    Number.isFinite(obj.cashYield) &&
+    obj.cashYield >= 0 &&
+    obj.cashYield <= 0.2
+  ) {
+    out.cashYield = Math.round(obj.cashYield * 10000) / 10000;
   }
   if (typeof obj.capital === "number" && Number.isFinite(obj.capital) && obj.capital >= 1000) {
     out.capital = obj.capital;
+  }
+  if (
+    typeof obj.positionPct === "number" &&
+    Number.isFinite(obj.positionPct) &&
+    obj.positionPct >= 0.1 &&
+    obj.positionPct <= 1.0
+  ) {
+    out.positionPct = Math.round(obj.positionPct * 10000) / 10000;
   }
   if (
     typeof obj.slippageBps === "number" &&
@@ -173,10 +218,20 @@ export function extractBacktestPrefsFromQuery(params: URLSearchParams): StoredBa
   if (session) raw.session = session;
   const capital = params.get("capital")?.trim();
   if (capital) raw.capital = Number(capital);
+  const pos = params.get("pos")?.trim();
+  if (pos) {
+    const n = Number(pos);
+    if (Number.isFinite(n)) raw.positionPct = n > 1 && n <= 100 ? n / 100 : n;
+  }
   const slippage = params.get("slippage")?.trim();
   if (slippage) raw.slippageBps = Number(slippage);
   const rebalance = params.get("rebalance")?.trim();
   if (rebalance) raw.rebalanceDays = Number(rebalance);
+  const drift = params.get("drift")?.trim();
+  if (drift) {
+    const n = Number(drift);
+    if (Number.isFinite(n)) raw.rebalanceDrift = n > 0.5 && n <= 50 ? n / 100 : n;
+  }
   const cashYield = params.get("yield")?.trim();
   if (cashYield) raw.cashYield = Number(cashYield);
   return sanitizeStoredPrefs(raw);

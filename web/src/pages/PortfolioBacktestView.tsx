@@ -24,7 +24,11 @@ import {
 import { toast } from "../components/ui/Toast";
 import { api, formatIsoShort, formatMoney, formatSignedPct } from "../lib/api";
 import {
+  BACKTEST_ADJUST_OPTIONS,
+  BACKTEST_CASH_YIELD_OPTIONS,
+  BACKTEST_SESSION_OPTIONS,
   type BacktestCommonPrefs,
+  DEFAULT_BACKTEST_COMMON_PREFS,
   buildBacktestDaysOptions,
   buildDefaultStrategyParams,
   ensurePeriodOption,
@@ -191,12 +195,6 @@ const REBALANCE_OPTIONS: SelectOption<string>[] = [
   { value: "120", label: "半年度再平衡（每 120 交易日）" },
 ];
 
-const CASH_YIELD_OPTIONS: SelectOption<string>[] = [
-  { value: "0.02", label: "2.0%（货基 / 短债）" },
-  { value: "0.015", label: "1.5%（保守货基）" },
-  { value: "0", label: "0.0%（纯现金不计息）" },
-];
-
 const PERIOD_OPTIONS: SelectOption<Period>[] = [
   { value: "day", label: "day (日线)" },
   { value: "week", label: "week (周线)" },
@@ -204,17 +202,10 @@ const PERIOD_OPTIONS: SelectOption<Period>[] = [
 ];
 
 const PORTFOLIO_COMMON_DEFAULTS: BacktestCommonPrefs = {
+  ...DEFAULT_BACKTEST_COMMON_PREFS,
   daysPreset: "all",
   startDate: "2023-01-01",
-  endDate: "",
   period: "day",
-  adjust: "forward",
-  session: "intraday",
-  rebalanceDays: 60,
-  cashYield: 0.02,
-  capital: 100000,
-  slippageBps: 3,
-  autoSync: true,
 };
 
 export function PortfolioBacktestView({
@@ -262,10 +253,13 @@ export function PortfolioBacktestView({
     startDate,
     endDate,
     rebalanceDays,
+    rebalanceDrift,
     cashYield,
     capital,
+    positionPct,
     slippageBps,
     adjust,
+    session,
     autoSync,
   } = prefs;
   const periodOptions = useMemo(() => ensurePeriodOption(PERIOD_OPTIONS, period), [period]);
@@ -304,10 +298,16 @@ export function PortfolioBacktestView({
       end: daysPreset === "custom" && endDate ? endDate : undefined,
       rebalance:
         rebalanceDays !== PORTFOLIO_COMMON_DEFAULTS.rebalanceDays ? rebalanceDays : undefined,
+      drift:
+        rebalanceDays > 0 && rebalanceDrift !== PORTFOLIO_COMMON_DEFAULTS.rebalanceDrift
+          ? rebalanceDrift
+          : undefined,
       yield: cashYield !== PORTFOLIO_COMMON_DEFAULTS.cashYield ? cashYield : undefined,
       capital: capital !== PORTFOLIO_COMMON_DEFAULTS.capital ? capital : undefined,
+      pos: positionPct !== PORTFOLIO_COMMON_DEFAULTS.positionPct ? positionPct : undefined,
       slippage: slippageBps !== PORTFOLIO_COMMON_DEFAULTS.slippageBps ? slippageBps : undefined,
       adjust: adjust !== PORTFOLIO_COMMON_DEFAULTS.adjust ? adjust : undefined,
+      session: session !== PORTFOLIO_COMMON_DEFAULTS.session ? session : undefined,
     };
     if (activeStrategy) {
       for (const spec of activeStrategy.params) {
@@ -326,10 +326,13 @@ export function PortfolioBacktestView({
     startDate,
     endDate,
     rebalanceDays,
+    rebalanceDrift,
     cashYield,
     capital,
+    positionPct,
     slippageBps,
     adjust,
+    session,
     activeStrategy,
     params,
   ]);
@@ -385,14 +388,16 @@ export function PortfolioBacktestView({
         strategy_type: effStrategy,
         params: effParams,
         rebalance_days: rebalanceDays,
+        rebalance_drift_threshold: rebalanceDrift,
         cash_yield_annual: cashYield,
         start: windowQuery.start,
         end: windowQuery.end,
         days: windowQuery.days,
         capital,
+        position_pct: positionPct,
         slippage_bps: slippageBps,
         adjust,
-        session: "intraday",
+        session,
         auto_sync: autoSync,
       });
       setResult(data);
@@ -719,6 +724,29 @@ export function PortfolioBacktestView({
 
             <div className="grid grid-cols-2 gap-2">
               <div>
+                <label className="block text-[11px] text-slate-400 mb-1">复权口径</label>
+                <Select
+                  value={adjust}
+                  options={BACKTEST_ADJUST_OPTIONS}
+                  onChange={(v) => setPref("adjust", v)}
+                  buttonClassName="px-2.5 py-1.5"
+                  ariaLabel="复权口径"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] text-slate-400 mb-1">交易时段</label>
+                <Select
+                  value={session}
+                  options={BACKTEST_SESSION_OPTIONS}
+                  onChange={(v) => setPref("session", v)}
+                  buttonClassName="px-2.5 py-1.5"
+                  ariaLabel="交易时段"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2">
+              <div>
                 <label className="block text-[11px] text-slate-400 mb-1">周期再平衡</label>
                 <Select
                   value={String(rebalanceDays)}
@@ -729,10 +757,50 @@ export function PortfolioBacktestView({
                 />
               </div>
               <div>
+                <label
+                  className="block text-[11px] text-slate-400 mb-1"
+                  title="周期再平衡日触发调仓所需的最小仓位偏离幅度（0%~50%，默认 2%）"
+                >
+                  再平衡偏离阈值 (%)
+                </label>
+                <NumberInput
+                  min={0}
+                  max={50}
+                  step={0.5}
+                  fallback={2}
+                  disabled={rebalanceDays === 0}
+                  value={Number((rebalanceDrift * 100).toFixed(2))}
+                  onChange={(v) => setPref("rebalanceDrift", Math.round(v * 100) / 10000)}
+                  ariaLabel="再平衡偏离阈值 (%)"
+                  className="w-full rounded-md border border-slate-700/80 bg-slate-950/90 px-2.5 py-1.5 text-xs font-mono-num text-slate-100 disabled:opacity-45 disabled:cursor-not-allowed"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2">
+              <div>
+                <label
+                  className="block text-[11px] text-slate-400 mb-1"
+                  title="组合可动用的最大资金比例（10%~100%，默认 99.5% 预留 0.5% 手续费与滑点缓冲）"
+                >
+                  可用资金上限 (%)
+                </label>
+                <NumberInput
+                  min={10}
+                  max={100}
+                  step={0.5}
+                  fallback={99.5}
+                  value={Number((positionPct * 100).toFixed(2))}
+                  onChange={(v) => setPref("positionPct", Math.round(v * 100) / 10000)}
+                  ariaLabel="可用资金上限 (%)"
+                  className="w-full rounded-md border border-slate-700/80 bg-slate-950/90 px-2.5 py-1.5 text-xs font-mono-num text-slate-100"
+                />
+              </div>
+              <div>
                 <label className="block text-[11px] text-slate-400 mb-1">空仓闲置收益</label>
                 <Select
                   value={String(cashYield)}
-                  options={CASH_YIELD_OPTIONS}
+                  options={BACKTEST_CASH_YIELD_OPTIONS}
                   onChange={(v) => setPref("cashYield", Number(v))}
                   buttonClassName="px-2.5 py-1.5"
                   ariaLabel="空仓闲置收益"

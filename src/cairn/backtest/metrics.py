@@ -74,6 +74,8 @@ class BacktestResult:
     daily_returns: list[DailyReturn] = field(default_factory=list)
     indicator_series: dict[str, list[tuple[datetime, float]]] = field(default_factory=dict)
     indicator_panes: dict[str, str] = field(default_factory=dict)
+    position_pct: float = 0.995
+    cash_yield_annual: float = 0.0
 
 
 def compute_metrics(
@@ -88,6 +90,8 @@ def compute_metrics(
     rejected_orders: int = 0,
     indicator_series: dict[str, list[tuple[datetime, float]]] | None = None,
     indicator_panes: dict[str, str] | None = None,
+    position_pct: float = 0.995,
+    cash_yield_annual: float = 0.0,
 ) -> BacktestResult:
     total_comm = sum(f.commission for f in fills)
     total_stamp = sum(f.stamp_duty for f in fills)
@@ -125,6 +129,8 @@ def compute_metrics(
             daily_returns=[],
             indicator_series=indicator_series or {},
             indicator_panes=indicator_panes or {},
+            position_pct=position_pct,
+            cash_yield_annual=cash_yield_annual,
         )
 
     final_eq = equity_curve[-1].equity
@@ -263,6 +269,8 @@ def compute_metrics(
         daily_returns=daily_return_rows,
         indicator_series=indicator_series or {},
         indicator_panes=indicator_panes or {},
+        position_pct=position_pct,
+        cash_yield_annual=cash_yield_annual,
     )
 
 

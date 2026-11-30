@@ -31,13 +31,13 @@ class BacktestEngine:
     def __init__(
         self,
         initial_capital: float = 100_000.0,
-        position_pct: float = 0.95,
+        position_pct: float = 0.995,
         slippage_bps: float = 2.0,
         lot_size: int | None = None,
         cash_yield_annual: float = 0.0,
     ) -> None:
         self.initial_capital = initial_capital
-        self.position_pct = position_pct
+        self.position_pct = max(0.1, min(1.0, float(position_pct)))
         self.slippage_bps = slippage_bps
         self.lot_size = lot_size
         self.cash_yield_annual = max(0.0, float(cash_yield_annual))
@@ -251,4 +251,6 @@ class BacktestEngine:
             rejected_orders=rejected_orders,
             indicator_series=ind_series,
             indicator_panes=ind_panes,
+            position_pct=self.position_pct,
+            cash_yield_annual=self.cash_yield_annual,
         )
