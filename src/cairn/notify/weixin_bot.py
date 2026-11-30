@@ -393,6 +393,7 @@ class WeixinBotManager:
         bot_type: str = DEFAULT_WEIXIN_BOT_TYPE,
         client: WeixinIlinkClient | None = None,
         on_event: Callable[[str, str], None] | None = None,
+        text_handler: WeixinTextHandler | None = None,
     ) -> None:
         self.account_path = account_path
         self.base_url = base_url.strip() or DEFAULT_WEIXIN_BASE_URL
@@ -411,7 +412,7 @@ class WeixinBotManager:
         self._poll_stop = asyncio.Event()
         self._poll_error: str | None = None
         self._messages_received: int = 0
-        self._text_handler: WeixinTextHandler | None = None
+        self._text_handler: WeixinTextHandler | None = text_handler
 
     def _emit(self, kind: str, message: str) -> None:
         if self._on_event is not None:

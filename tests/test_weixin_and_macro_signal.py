@@ -122,7 +122,11 @@ class _FakeWeixinIlinkClient:
 async def test_weixin_qr_login_verify_polling_and_notifier(tmp_path: Path) -> None:
     acct_path = tmp_path / "weixin_account.json"
     fake_cli = _FakeWeixinIlinkClient()
-    mgr = WeixinBotManager(acct_path, client=fake_cli)  # type: ignore[arg-type]
+
+    async def _reply_handler(_uid: str, txt: str) -> str | None:
+        return f"echo:{txt}" if txt.startswith("/") else None
+
+    mgr = WeixinBotManager(acct_path, client=fake_cli, text_handler=_reply_handler)  # type: ignore[arg-type]
 
     st0 = await mgr.start_qr_login(force=True, timeout_seconds=10.0)
     assert st0["qr_login"]["qrcode_url"].startswith("https://liteapp.weixin.qq.com/")
@@ -152,6 +156,7 @@ async def test_weixin_qr_login_verify_polling_and_notifier(tmp_path: Path) -> No
 
     saved = load_weixin_account(acct_path)
     assert saved.context_token == "ctx_tok_live_999"
+    assert any(item["text"] == "echo:/ping" for item in fake_cli.sent)
 
     # Notifier sends D1 formatted signal using persisted credentials + context_token
     notifier = WeixinNotifier(acct_path, client=fake_cli)  # type: ignore[arg-type]
