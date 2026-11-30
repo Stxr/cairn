@@ -1068,6 +1068,8 @@ export interface GlobalMarketSnapshotResponse {
   as_of: string | null;
   is_historical: boolean;
   fetched_at: string;
+  quote_source?: string | null;
+  warning?: string | null;
   groups: GlobalMarketGroup[];
   items: GlobalMarketItem[];
   available_dates: string[];

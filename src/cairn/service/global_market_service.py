@@ -9,6 +9,8 @@ using public zero-auth HTTP market feeds — consuming zero Longbridge monthly q
 from __future__ import annotations
 
 import asyncio
+import json
+import re
 import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -22,7 +24,21 @@ from cairn.data.ops_log import OpsLogDatabase
 from cairn.strategy.indicators import compute_common_indicators
 
 EASTMONEY_QUOTE_URL = "https://push2.eastmoney.com/api/qt/ulist.np/get"
+EASTMONEY_STOCK_GET_URL = "https://push2.eastmoney.com/api/qt/stock/get"
 EASTMONEY_KLINE_URL = "https://push2his.eastmoney.com/api/qt/stock/kline/get"
+EASTMONEY_TRENDS_URL = "https://push2his.eastmoney.com/api/qt/stock/trends2/get"
+SINA_HQ_URL = "https://hq.sinajs.cn/list="
+SINA_FUTURES_DAILY_URL = "https://stock2.finance.sina.com.cn/futures/api/jsonp.php/x=/GlobalFuturesService.getGlobalFuturesDailyKLine"
+SINA_FOREX_DAILY_URL = "https://vip.stock.finance.sina.com.cn/forex/api/jsonp.php/x=/NewForexService.getDayKLine"
+SINA_FOREX_MIN_URL = "https://vip.stock.finance.sina.com.cn/forex/api/jsonp.php/x=/NewForexService.getMinKline"
+SINA_US_MIN_URL = "https://stock.finance.sina.com.cn/usstock/api/jsonp_v2.php/x=/US_MinKService.getMinK"
+SINA_CN_MIN_URL = "https://quotes.sina.cn/cn/api/jsonp_v2.php/x=/CN_MarketDataService.getKLineData"
+YAHOO_CHART_URL = "https://query1.finance.yahoo.com/v8/finance/chart"
+TENCENT_KLINE_URL = "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get"
+TENCENT_US_KLINE_URL = "https://web.ifzq.gtimg.cn/appstock/app/usfqkline/get"
+SINA_HEADERS = {
+    "Referer": "https://finance.sina.com.cn/",
+}
 CNN_FNG_URL = "https://production.dataviz.cnn.io/index/fearandgreed/graphdata"
 CRYPTO_FNG_URL = "https://api.alternative.me/fng/?limit=1095"
 EASTMONEY_US_MACRO_URL = "https://datacenter-web.eastmoney.com/api/data/v1/get"
@@ -62,6 +78,10 @@ class GlobalAssetSpec:
     decimals: int = 2
     research_symbol: str | None = None  # Optional Longbridge symbol for Research/Backtest handoff
     market: Market = Market.US
+    yahoo_symbol: str | None = None
+    tencent_symbol: str | None = None
+    sina_quote: str | None = None
+    sina_kline: str | None = None  # Prefix: fut:<sym> | fx:<sym> | us:<sym> | cn:<sym>
 
 
 GLOBAL_MARKET_GROUPS: tuple[dict[str, str], ...] = (
@@ -75,45 +95,45 @@ GLOBAL_MARKET_GROUPS: tuple[dict[str, str], ...] = (
 
 GLOBAL_MARKET_ASSETS: tuple[GlobalAssetSpec, ...] = (
     # CN
-    GlobalAssetSpec("SZZS", "1.000001", "上证指数", "000001.SH", "cn", "", 2, "000001.SH", Market.CN),
-    GlobalAssetSpec("SZCZ", "0.399001", "深证成指", "399001.SZ", "cn", "", 2, "399001.SZ", Market.CN),
-    GlobalAssetSpec("CYBZ", "0.399006", "创业板指", "399006.SZ", "cn", "", 2, "399006.SZ", Market.CN),
-    GlobalAssetSpec("HS300", "1.000300", "沪深300", "000300.SH", "cn", "", 2, "000300.SH", Market.CN),
-    GlobalAssetSpec("KC50", "1.000688", "科创50", "000688.SH", "cn", "", 2, "000688.SH", Market.CN),
-    GlobalAssetSpec("ZZ500", "1.000905", "中证500", "000905.SH", "cn", "", 2, "000905.SH", Market.CN),
+    GlobalAssetSpec("SZZS", "1.000001", "上证指数", "000001.SH", "cn", "", 2, "000001.SH", Market.CN, "000001.SS", "sh000001", "s_sh000001", "cn:sh000001"),
+    GlobalAssetSpec("SZCZ", "0.399001", "深证成指", "399001.SZ", "cn", "", 2, "399001.SZ", Market.CN, "399001.SZ", "sz399001", "s_sz399001", "cn:sz399001"),
+    GlobalAssetSpec("CYBZ", "0.399006", "创业板指", "399006.SZ", "cn", "", 2, "399006.SZ", Market.CN, "399006.SZ", "sz399006", "s_sz399006", "cn:sz399006"),
+    GlobalAssetSpec("HS300", "1.000300", "沪深300", "000300.SH", "cn", "", 2, "000300.SH", Market.CN, "000300.SS", "sh000300", "s_sh000300", "cn:sh000300"),
+    GlobalAssetSpec("KC50", "1.000688", "科创50", "000688.SH", "cn", "", 2, "000688.SH", Market.CN, "000688.SS", "sh000688", "s_sh000688", "cn:sh000688"),
+    GlobalAssetSpec("ZZ500", "1.000905", "中证500", "000905.SH", "cn", "", 2, "000905.SH", Market.CN, "000905.SS", "sh000905", "s_sh000905", "cn:sh000905"),
     # HK
-    GlobalAssetSpec("HSI", "100.HSI", "恒生指数", "HSI.HK", "hk", "", 2, "HSI.HK", Market.HK),
-    GlobalAssetSpec("HSTECH", "124.HSTECH", "恒生科技", "HSTECH.HK", "hk", "", 2, "HSTECH.HK", Market.HK),
-    GlobalAssetSpec("HSCEI", "100.HSCEI", "恒生国企", "HSCEI.HK", "hk", "", 2, "HSCEI.HK", Market.HK),
+    GlobalAssetSpec("HSI", "100.HSI", "恒生指数", "HSI.HK", "hk", "", 2, "HSI.HK", Market.HK, "^HSI", "hkHSI", "rt_hkHSI"),
+    GlobalAssetSpec("HSTECH", "124.HSTECH", "恒生科技", "HSTECH.HK", "hk", "", 2, "HSTECH.HK", Market.HK, None, "hkHSTECH", "rt_hkHSTECH"),
+    GlobalAssetSpec("HSCEI", "100.HSCEI", "恒生国企", "HSCEI.HK", "hk", "", 2, "HSCEI.HK", Market.HK, "^HSCE", "hkHSCEI", "rt_hkHSCEI"),
     # US
-    GlobalAssetSpec("SPX", "100.SPX", "标普500", ".SPX.US", "us", "", 2, ".SPX.US", Market.US),
-    GlobalAssetSpec("IXIC", "100.NDX", "纳斯达克综合", ".IXIC.US", "us", "", 2, ".IXIC.US", Market.US),
-    GlobalAssetSpec("NDX100", "100.NDX100", "纳指100", ".NDX.US", "us", "", 2, ".NDX.US", Market.US),
-    GlobalAssetSpec("DJI", "100.DJIA", "道琼斯指数", ".DJI.US", "us", "", 2, ".DJI.US", Market.US),
-    GlobalAssetSpec("IWM", "107.IWM", "罗素2000 ETF", "IWM.US", "us", "USD", 2, "IWM.US", Market.US),
+    GlobalAssetSpec("SPX", "100.SPX", "标普500", ".SPX.US", "us", "", 2, ".SPX.US", Market.US, "^GSPC", "us.INX", "gb_$inx", "us:.INX"),
+    GlobalAssetSpec("IXIC", "100.NDX", "纳斯达克综合", ".IXIC.US", "us", "", 2, ".IXIC.US", Market.US, "^IXIC", "us.IXIC", "gb_ixic", "us:.IXIC"),
+    GlobalAssetSpec("NDX100", "100.NDX100", "纳指100", ".NDX.US", "us", "", 2, ".NDX.US", Market.US, "^NDX", "us.NDX", "gb_ndx", "us:.NDX"),
+    GlobalAssetSpec("DJI", "100.DJIA", "道琼斯指数", ".DJI.US", "us", "", 2, ".DJI.US", Market.US, "^DJI", "us.DJI", "gb_dji", "us:.DJI"),
+    GlobalAssetSpec("IWM", "107.IWM", "罗素2000 ETF", "IWM.US", "us", "USD", 2, "IWM.US", Market.US, "IWM", "usIWM.N", "gb_iwm", "us:IWM"),
     # APAC & Europe
-    GlobalAssetSpec("N225", "100.N225", "日经225", "N225", "apac_eu", "", 2, "EWJ.US", Market.US),
-    GlobalAssetSpec("KOSPI", "100.KS11", "韩国KOSPI", "KOSPI", "apac_eu", "", 2, "EWY.US", Market.US),
-    GlobalAssetSpec("TWII", "100.TWII", "台湾加权", "TWII", "apac_eu", "", 2, None, Market.US),
-    GlobalAssetSpec("GDAXI", "100.GDAXI", "德国DAX30", "GDAXI", "apac_eu", "", 2, "EWG.US", Market.US),
-    GlobalAssetSpec("FTSE", "100.FTSE", "英国富时100", "FTSE", "apac_eu", "", 2, "EWU.US", Market.US),
+    GlobalAssetSpec("N225", "100.N225", "日经225", "N225", "apac_eu", "", 2, "EWJ.US", Market.US, "^N225", None, "b_NKY"),
+    GlobalAssetSpec("KOSPI", "100.KS11", "韩国KOSPI", "KOSPI", "apac_eu", "", 2, "EWY.US", Market.US, "^KS11", None, "b_KOSPI"),
+    GlobalAssetSpec("TWII", "100.TWII", "台湾加权", "TWII", "apac_eu", "", 2, None, Market.US, "^TWII", None, "b_TWSE"),
+    GlobalAssetSpec("GDAXI", "100.GDAXI", "德国DAX30", "GDAXI", "apac_eu", "", 2, "EWG.US", Market.US, "^GDAXI", None, "b_DAX"),
+    GlobalAssetSpec("FTSE", "100.FTSE", "英国富时100", "FTSE", "apac_eu", "", 2, "EWU.US", Market.US, "^FTSE", None, "b_UKX"),
     # Commodities
-    GlobalAssetSpec("XAU", "122.XAU", "伦敦金 (现货黄金)", "XAU/USD", "commodities", "USD/oz", 2, "GLD.US", Market.US),
-    GlobalAssetSpec("GC", "101.GC00Y", "COMEX黄金主力", "GC00Y", "commodities", "USD/oz", 2, "518880.SH", Market.CN),
-    GlobalAssetSpec("XAG", "122.XAG", "伦敦银 (现货白银)", "XAG/USD", "commodities", "USD/oz", 3, "SLV.US", Market.US),
-    GlobalAssetSpec("CL", "102.CL00Y", "WTI原油", "CL00Y", "commodities", "USD/bbl", 2, "USO.US", Market.US),
-    GlobalAssetSpec("BRENT", "112.B00Y", "布伦特原油", "B00Y", "commodities", "USD/bbl", 2, "USO.US", Market.US),
-    GlobalAssetSpec("HG", "101.HG00Y", "COMEX铜 (铜博士)", "HG00Y", "commodities", "USD/lb", 3, None, Market.US),
+    GlobalAssetSpec("XAU", "122.XAU", "伦敦金 (现货黄金)", "XAU/USD", "commodities", "USD/oz", 2, "GLD.US", Market.US, "GC=F", None, "hf_XAU", "fut:XAU"),
+    GlobalAssetSpec("GC", "101.GC00Y", "COMEX黄金主力", "GC00Y", "commodities", "USD/oz", 2, "518880.SH", Market.CN, "GC=F", None, "hf_GC", "fut:GC"),
+    GlobalAssetSpec("XAG", "122.XAG", "伦敦银 (现货白银)", "XAG/USD", "commodities", "USD/oz", 3, "SLV.US", Market.US, "SI=F", None, "hf_XAG", "fut:XAG"),
+    GlobalAssetSpec("CL", "102.CL00Y", "WTI原油", "CL00Y", "commodities", "USD/bbl", 2, "USO.US", Market.US, "CL=F", None, "hf_CL", "fut:CL"),
+    GlobalAssetSpec("BRENT", "112.B00Y", "布伦特原油", "B00Y", "commodities", "USD/bbl", 2, "USO.US", Market.US, "BZ=F", None, "hf_OIL", "fut:OIL"),
+    GlobalAssetSpec("HG", "101.HG00Y", "COMEX铜 (铜博士)", "HG00Y", "commodities", "USD/lb", 3, None, Market.US, "HG=F", None, "hf_HG", "fut:HG"),
     # FX & Macro Anchors
-    GlobalAssetSpec("USDCNH", "133.USDCNH", "离岸人民币", "USD/CNH", "fx_macro", "", 4, None, Market.CN),
-    GlobalAssetSpec("DXY", "100.UDI", "美元指数", "DXY", "fx_macro", "", 2, "UUP.US", Market.US),
-    GlobalAssetSpec("USDHKD", "119.USDHKD", "美元兑港币", "USD/HKD", "fx_macro", "", 4, None, Market.HK),
-    GlobalAssetSpec("USDJPY", "119.USDJPY", "美元兑日元", "USD/JPY", "fx_macro", "", 3, None, Market.US),
-    GlobalAssetSpec("EURUSD", "119.EURUSD", "欧元兑美元", "EUR/USD", "fx_macro", "", 4, None, Market.US),
-    GlobalAssetSpec("US10Y", "171.US10Y", "10年期美债收益率", "US10Y", "fx_macro", "%", 3, "TLT.US", Market.US),
-    GlobalAssetSpec("CN10Y", "171.CN10Y", "10年期中债收益率", "CN10Y", "fx_macro", "%", 3, None, Market.CN),
-    GlobalAssetSpec("VXX", "107.VXX", "恐慌波动率 (VXX)", "VXX", "fx_macro", "", 2, ".VIX.US", Market.US),
-    GlobalAssetSpec("IBIT", "105.IBIT", "比特币 ETF (IBIT)", "IBIT.US", "fx_macro", "USD", 2, "IBIT.US", Market.US),
+    GlobalAssetSpec("USDCNH", "133.USDCNH", "离岸人民币", "USD/CNH", "fx_macro", "", 4, None, Market.CN, "CNY=X", None, "fx_susdcnh", "fx:fx_susdcnh"),
+    GlobalAssetSpec("DXY", "100.UDI", "美元指数", "DXY", "fx_macro", "", 2, "UUP.US", Market.US, "DX-Y.NYB", None, "DINIW", "fx:DINIW"),
+    GlobalAssetSpec("USDHKD", "119.USDHKD", "美元兑港币", "USD/HKD", "fx_macro", "", 4, None, Market.HK, "HKD=X", None, "fx_susdhkd", "fx:fx_susdhkd"),
+    GlobalAssetSpec("USDJPY", "119.USDJPY", "美元兑日元", "USD/JPY", "fx_macro", "", 3, None, Market.US, "JPY=X", None, "fx_susdjpy", "fx:fx_susdjpy"),
+    GlobalAssetSpec("EURUSD", "119.EURUSD", "欧元兑美元", "EUR/USD", "fx_macro", "", 4, None, Market.US, "EURUSD=X", None, "fx_seurusd", "fx:fx_seurusd"),
+    GlobalAssetSpec("US10Y", "171.US10Y", "10年期美债收益率", "US10Y", "fx_macro", "%", 3, "TLT.US", Market.US, "^TNX"),
+    GlobalAssetSpec("CN10Y", "171.CN10Y", "10年期中债收益率", "CN10Y", "fx_macro", "%", 3, None, Market.CN, None),
+    GlobalAssetSpec("VXX", "107.VXX", "恐慌波动率 (VXX)", "VXX", "fx_macro", "", 2, ".VIX.US", Market.US, "VXX", "usVXX.N", "gb_vxx", "us:VXX"),
+    GlobalAssetSpec("IBIT", "105.IBIT", "比特币 ETF (IBIT)", "IBIT.US", "fx_macro", "USD", 2, "IBIT.US", Market.US, "IBIT", "usIBIT.OQ", "gb_ibit", "us:IBIT"),
 )
 
 ASSETS_BY_ID: dict[str, GlobalAssetSpec] = {a.id: a for a in GLOBAL_MARKET_ASSETS}
@@ -184,6 +204,455 @@ def _parse_eastmoney_kline_rows(
     return bars
 
 
+def _is_eastmoney_block_error(exc: Exception) -> bool:
+    """Return True when Eastmoney disconnects, times out, or returns a WAF/upstream block status."""
+    if isinstance(
+        exc,
+        (
+            httpx.RemoteProtocolError,
+            httpx.ConnectError,
+            httpx.ReadError,
+            httpx.TimeoutException,
+        ),
+    ):
+        return True
+    if isinstance(exc, httpx.HTTPStatusError):
+        return exc.response.status_code in (403, 429, 502, 503, 504)
+    return False
+
+
+def _bars_to_daily_rows(bars: list[Bar], spec: GlobalAssetSpec) -> list[dict[str, Any]]:
+    """Convert ascending daily `Bar` list to snapshot timeline history rows."""
+    parsed: list[dict[str, Any]] = []
+    prev_c: float | None = None
+    for b in bars:
+        date_str = b.timestamp.astimezone(SHANGHAI_TZ).strftime("%Y-%m-%d")
+        c = b.close
+        chg = (c - prev_c) if prev_c is not None else 0.0
+        chg_pct = ((c - prev_c) / prev_c * 100.0) if (prev_c and prev_c != 0) else 0.0
+        parsed.append(
+            {
+                "date": date_str,
+                "open": b.open,
+                "close": c,
+                "high": b.high,
+                "low": b.low,
+                "prev_close": prev_c,
+                "change": round(chg, spec.decimals + 1),
+                "change_pct": round(chg_pct, 2),
+            }
+        )
+        prev_c = c
+    return parsed
+
+
+def _parse_yahoo_chart_bars(
+    payload: dict[str, Any],
+    spec: GlobalAssetSpec,
+    period_enum: Period,
+) -> list[Bar]:
+    """Parse Yahoo Finance `/v8/finance/chart` response into `Bar` objects."""
+    results = (payload.get("chart") or {}).get("result") or []
+    if not results:
+        return []
+    res0 = results[0] or {}
+    meta = res0.get("meta") or {}
+    timestamps = res0.get("timestamp") or []
+    quotes = ((res0.get("indicators") or {}).get("quote") or [{}])[0] or {}
+    opens = quotes.get("open") or []
+    highs = quotes.get("high") or []
+    lows = quotes.get("low") or []
+    closes = quotes.get("close") or []
+    volumes = quotes.get("volume") or []
+
+    gmtoffset = int(meta.get("gmtoffset") or 0)
+    exch_tz = timezone(timedelta(seconds=gmtoffset))
+
+    if period_enum == Period.DAY:
+        by_date: dict[str, Bar] = {}
+        for i, ts in enumerate(timestamps):
+            ts_val = _safe_float(ts)
+            c = _safe_float(closes[i]) if i < len(closes) else None
+            if ts_val is None or c is None:
+                continue
+            o = _safe_float(opens[i]) if i < len(opens) else None
+            h = _safe_float(highs[i]) if i < len(highs) else None
+            l = _safe_float(lows[i]) if i < len(lows) else None
+            v = int(_safe_float(volumes[i]) or 0) if i < len(volumes) else 0
+            d_str = datetime.fromtimestamp(ts_val, tz=exch_tz).strftime("%Y-%m-%d")
+            dt_utc = datetime.strptime(d_str, "%Y-%m-%d").replace(
+                hour=15, minute=0, tzinfo=SHANGHAI_TZ
+            ).astimezone(timezone.utc)
+            by_date[d_str] = Bar(
+                symbol=spec.code,
+                market=spec.market,
+                period=period_enum,
+                timestamp=dt_utc,
+                open=o if o is not None else c,
+                high=h if h is not None else max(o or c, c),
+                low=l if l is not None else min(o or c, c),
+                close=c,
+                volume=max(0, v),
+                raw_volume=max(0, v),
+                turnover=0.0,
+            )
+        return [by_date[k] for k in sorted(by_date.keys())]
+
+    bars: list[Bar] = []
+    for i, ts in enumerate(timestamps):
+        ts_val = _safe_float(ts)
+        c = _safe_float(closes[i]) if i < len(closes) else None
+        if ts_val is None or c is None:
+            continue
+        o = _safe_float(opens[i]) if i < len(opens) else None
+        h = _safe_float(highs[i]) if i < len(highs) else None
+        l = _safe_float(lows[i]) if i < len(lows) else None
+        v = int(_safe_float(volumes[i]) or 0) if i < len(volumes) else 0
+        dt_utc = datetime.fromtimestamp(ts_val, tz=timezone.utc)
+        bars.append(
+            Bar(
+                symbol=spec.code,
+                market=spec.market,
+                period=period_enum,
+                timestamp=dt_utc,
+                open=o if o is not None else c,
+                high=h if h is not None else max(o or c, c),
+                low=l if l is not None else min(o or c, c),
+                close=c,
+                volume=max(0, v),
+                raw_volume=max(0, v),
+                turnover=0.0,
+            )
+        )
+    return bars
+
+
+def _parse_tencent_kline_bars(
+    payload: dict[str, Any],
+    tencent_symbol: str,
+    spec: GlobalAssetSpec,
+    period_enum: Period,
+) -> list[Bar]:
+    """Parse Tencent `fqkline/get` daily rows `[date, open, close, high, low, volume]`."""
+    node = (payload.get("data") or {}).get(tencent_symbol) or {}
+    rows = node.get("qfqday") or node.get("day") or []
+    bars: list[Bar] = []
+    for row in rows:
+        if not isinstance(row, (list, tuple)) or len(row) < 5:
+            continue
+        d_str = str(row[0]).strip()[:10]
+        try:
+            dt_utc = datetime.strptime(d_str, "%Y-%m-%d").replace(
+                hour=15, minute=0, tzinfo=SHANGHAI_TZ
+            ).astimezone(timezone.utc)
+        except ValueError:
+            continue
+        o = _safe_float(row[1])
+        c = _safe_float(row[2])
+        h = _safe_float(row[3])
+        l = _safe_float(row[4])
+        if c is None:
+            continue
+        vol = int(_safe_float(row[5]) or 0) if len(row) > 5 else 0
+        bars.append(
+            Bar(
+                symbol=spec.code,
+                market=spec.market,
+                period=period_enum,
+                timestamp=dt_utc,
+                open=o if o is not None else c,
+                high=h if h is not None else c,
+                low=l if l is not None else c,
+                close=c,
+                volume=max(0, vol),
+                raw_volume=max(0, vol),
+                turnover=0.0,
+            )
+        )
+    return bars
+
+
+def _extract_jsonp_payload(text: str) -> Any:
+    """Extract JSON payload from Sina JSONP response like `/*...*/x=([...]);` or `x=("...");`."""
+    m = re.search(r"=\s*\((.*)\)\s*;?\s*$", text.strip(), re.S)
+    raw = m.group(1).strip() if m else text.strip()
+    return json.loads(raw)
+
+
+def _normalize_hg_price(val: float | None, spec: GlobalAssetSpec) -> float | None:
+    """Sina reports COMEX copper (`HG`) in US cents/lb (~560); normalize to USD/lb (~5.60)."""
+    if val is None:
+        return None
+    if spec.id == "HG" and val > 50.0:
+        return round(val / 100.0, 4)
+    return val
+
+
+def _parse_sina_batch_quotes(text: str) -> dict[str, dict[str, Any]]:
+    """Parse single-request `hq.sinajs.cn/list=...` response into `secid -> quote dict`."""
+    spec_by_sina = {a.sina_quote: a for a in GLOBAL_MARKET_ASSETS if a.sina_quote}
+    by_secid: dict[str, dict[str, Any]] = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if not line.startswith("var hq_str_") or '="' not in line:
+            continue
+        key = line.split("=", 1)[0].removeprefix("var hq_str_").strip()
+        spec = spec_by_sina.get(key)
+        if spec is None:
+            continue
+        raw_val = line.split('="', 1)[1].rsplit('"', 1)[0]
+        if not raw_val:
+            continue
+        parts = raw_val.split(",")
+
+        price: float | None = None
+        chg: float | None = None
+        chg_pct: float | None = None
+        high: float | None = None
+        low: float | None = None
+        open_p: float | None = None
+        prev_close: float | None = None
+
+        if key.startswith("s_") and len(parts) >= 4:
+            price = _safe_float(parts[1])
+            chg = _safe_float(parts[2])
+            chg_pct = _safe_float(parts[3])
+            if price is not None and chg is not None:
+                prev_close = round(price - chg, spec.decimals + 2)
+        elif key.startswith("rt_hk") and len(parts) >= 9:
+            open_p = _safe_float(parts[2])
+            prev_close = _safe_float(parts[3])
+            high = _safe_float(parts[4])
+            low = _safe_float(parts[5])
+            price = _safe_float(parts[6])
+            chg = _safe_float(parts[7])
+            chg_pct = _safe_float(parts[8])
+        elif key.startswith("gb_") and len(parts) >= 8:
+            price = _safe_float(parts[1])
+            chg_pct = _safe_float(parts[2])
+            chg = _safe_float(parts[4])
+            open_p = _safe_float(parts[5])
+            high = _safe_float(parts[6])
+            low = _safe_float(parts[7])
+            prev_close = _safe_float(parts[26]) if len(parts) > 26 else None
+            if prev_close is None and price is not None and chg is not None:
+                prev_close = round(price - chg, spec.decimals + 2)
+        elif key.startswith("b_") and len(parts) >= 4:
+            price = _safe_float(parts[1])
+            chg = _safe_float(parts[2])
+            chg_pct = _safe_float(parts[3])
+            if len(parts) >= 12:
+                open_p = _safe_float(parts[8])
+                prev_close = _safe_float(parts[9])
+                high = _safe_float(parts[10])
+                low = _safe_float(parts[11])
+            elif price is not None and chg is not None:
+                prev_close = round(price - chg, spec.decimals + 2)
+        elif key.startswith("hf_") and len(parts) >= 9:
+            price = _normalize_hg_price(_safe_float(parts[0]), spec)
+            high = _normalize_hg_price(_safe_float(parts[4]), spec)
+            low = _normalize_hg_price(_safe_float(parts[5]), spec)
+            prev_close = _normalize_hg_price(_safe_float(parts[7]), spec)
+            open_p = _normalize_hg_price(_safe_float(parts[8]), spec)
+            if price is not None and prev_close is not None and prev_close != 0:
+                chg = round(price - prev_close, spec.decimals + 2)
+                chg_pct = round(chg / prev_close * 100.0, 2)
+        elif (key.startswith("fx_") or key == "DINIW") and len(parts) >= 9:
+            price = _safe_float(parts[8]) or _safe_float(parts[1])
+            prev_close = _safe_float(parts[3])
+            open_p = _safe_float(parts[5])
+            high = _safe_float(parts[6])
+            low = _safe_float(parts[7])
+            if price is not None and prev_close is not None and prev_close != 0:
+                chg = round(price - prev_close, spec.decimals + 2)
+                chg_pct = round(chg / prev_close * 100.0, 2)
+
+        if price is None:
+            continue
+        by_secid[spec.secid] = {
+            "price": price,
+            "change": chg,
+            "change_pct": chg_pct,
+            "high": high,
+            "low": low,
+            "open": open_p,
+            "prev_close": prev_close,
+        }
+    return by_secid
+
+
+def _parse_sina_futures_daily_bars(text: str, spec: GlobalAssetSpec) -> list[Bar]:
+    """Parse Sina `GlobalFuturesService.getGlobalFuturesDailyKLine` JSONP array."""
+    rows = _extract_jsonp_payload(text)
+    if not isinstance(rows, list):
+        return []
+    bars: list[Bar] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        d_str = str(row.get("date") or "").strip()[:10]
+        if len(d_str) != 10:
+            continue
+        try:
+            dt_utc = datetime.strptime(d_str, "%Y-%m-%d").replace(
+                hour=15, minute=0, tzinfo=SHANGHAI_TZ
+            ).astimezone(timezone.utc)
+        except ValueError:
+            continue
+        c = _normalize_hg_price(_safe_float(row.get("close")), spec)
+        if c is None:
+            continue
+        o = _normalize_hg_price(_safe_float(row.get("open")), spec)
+        h = _normalize_hg_price(_safe_float(row.get("high")), spec)
+        l = _normalize_hg_price(_safe_float(row.get("low")), spec)
+        vol = int(_safe_float(row.get("volume")) or 0)
+        bars.append(
+            Bar(
+                symbol=spec.code,
+                market=spec.market,
+                period=Period.DAY,
+                timestamp=dt_utc,
+                open=o if o is not None else c,
+                high=h if h is not None else c,
+                low=l if l is not None else c,
+                close=c,
+                volume=max(0, vol),
+                raw_volume=max(0, vol),
+                turnover=0.0,
+            )
+        )
+    return bars
+
+
+def _parse_sina_forex_daily_bars(text: str, spec: GlobalAssetSpec) -> list[Bar]:
+    """Parse Sina `NewForexService.getDayKLine` pipe-delimited string `date,open,low,high,close,|...`."""
+    raw = _extract_jsonp_payload(text)
+    if not isinstance(raw, str):
+        return []
+    bars: list[Bar] = []
+    for chunk in raw.split("|"):
+        parts = [p.strip() for p in chunk.split(",")]
+        if len(parts) < 5:
+            continue
+        d_str = parts[0][:10]
+        if len(d_str) != 10:
+            continue
+        try:
+            dt_utc = datetime.strptime(d_str, "%Y-%m-%d").replace(
+                hour=15, minute=0, tzinfo=SHANGHAI_TZ
+            ).astimezone(timezone.utc)
+        except ValueError:
+            continue
+        o = _safe_float(parts[1])
+        l = _safe_float(parts[2])
+        h = _safe_float(parts[3])
+        c = _safe_float(parts[4])
+        if c is None:
+            continue
+        bars.append(
+            Bar(
+                symbol=spec.code,
+                market=spec.market,
+                period=Period.DAY,
+                timestamp=dt_utc,
+                open=o if o is not None else c,
+                high=h if h is not None else c,
+                low=l if l is not None else c,
+                close=c,
+                volume=0,
+                raw_volume=0,
+                turnover=0.0,
+            )
+        )
+    return bars
+
+
+def _parse_sina_intraday_bars(text: str, spec: GlobalAssetSpec, period_enum: Period) -> list[Bar]:
+    """Parse Sina intraday JSONP array (`{d/day, o/open, h/high, l/low, c/close, v/volume}`)."""
+    rows = _extract_jsonp_payload(text)
+    if not isinstance(rows, list):
+        return []
+    bars: list[Bar] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        ts_str = str(row.get("d") or row.get("day") or "").strip()
+        if len(ts_str) < 16:
+            continue
+        try:
+            dt_utc = datetime.strptime(ts_str[:16], "%Y-%m-%d %H:%M").replace(tzinfo=SHANGHAI_TZ).astimezone(timezone.utc)
+        except ValueError:
+            continue
+        c = _safe_float(row.get("c") if "c" in row else row.get("close"))
+        if c is None:
+            continue
+        o = _safe_float(row.get("o") if "o" in row else row.get("open"))
+        h = _safe_float(row.get("h") if "h" in row else row.get("high"))
+        l = _safe_float(row.get("l") if "l" in row else row.get("low"))
+        vol = int(_safe_float(row.get("v") if "v" in row else row.get("volume")) or 0)
+        bars.append(
+            Bar(
+                symbol=spec.code,
+                market=spec.market,
+                period=period_enum,
+                timestamp=dt_utc,
+                open=o if o is not None else c,
+                high=h if h is not None else c,
+                low=l if l is not None else c,
+                close=c,
+                volume=max(0, vol),
+                raw_volume=max(0, vol),
+                turnover=0.0,
+            )
+        )
+    return bars
+
+
+def _parse_eastmoney_trends_bars(payload: dict[str, Any], spec: GlobalAssetSpec) -> list[Bar]:
+    """Parse Eastmoney `trends2/get` intraday minute points as fallback 1m bars."""
+    rows = ((payload.get("data") or {}).get("trends")) or []
+    bars: list[Bar] = []
+    for raw in rows:
+        parts = str(raw).split(",")
+        if len(parts) < 2:
+            continue
+        ts_str = parts[0].strip()
+        try:
+            dt_utc = datetime.strptime(ts_str[:16], "%Y-%m-%d %H:%M").replace(tzinfo=SHANGHAI_TZ).astimezone(timezone.utc)
+        except ValueError:
+            continue
+        if len(parts) >= 5:
+            o = _safe_float(parts[1])
+            c = _safe_float(parts[2])
+            h = _safe_float(parts[3])
+            l = _safe_float(parts[4])
+            vol = int(_safe_float(parts[5]) or 0) if len(parts) > 5 else 0
+            turnover = float(_safe_float(parts[6]) or 0.0) if len(parts) > 6 else 0.0
+        else:
+            c = _safe_float(parts[1])
+            o = h = l = c
+            vol = 0
+            turnover = 0.0
+        if c is None:
+            continue
+        bars.append(
+            Bar(
+                symbol=spec.code,
+                market=spec.market,
+                period=Period("1m"),
+                timestamp=dt_utc,
+                open=o if o is not None else c,
+                high=h if h is not None else c,
+                low=l if l is not None else c,
+                close=c,
+                volume=max(0, vol),
+                raw_volume=max(0, vol),
+                turnover=max(0.0, turnover),
+            )
+        )
+    return bars
+
+
 class GlobalMarketService:
     """Fetches & caches global market quotes, 1-year daily timeline history, and multi-period K-lines."""
 
@@ -193,22 +662,28 @@ class GlobalMarketService:
         quote_ttl_seconds: float = 20.0,
         daily_history_ttl_seconds: float = 600.0,
         kline_ttl_seconds: float = 60.0,
+        eastmoney_cooldown_seconds: float = 300.0,
         http_client: httpx.AsyncClient | None = None,
         ops_log: OpsLogDatabase | None = None,
     ) -> None:
         self._quote_ttl = quote_ttl_seconds
         self._daily_ttl = daily_history_ttl_seconds
         self._kline_ttl = kline_ttl_seconds
+        self._cooldown_seconds = eastmoney_cooldown_seconds
         self._external_client = http_client
         self._ops_log = ops_log
 
         self._quote_cache: tuple[float, dict[str, dict[str, Any]]] | None = None
+        self._quote_lock = asyncio.Lock()
         self._daily_cache: tuple[float, dict[str, list[dict[str, Any]]]] | None = None
         self._sentiment_cache: tuple[float, list[dict[str, Any]], dict[str, list[dict[str, Any]]]] | None = None
         self._macro_econ_cache: tuple[float, dict[str, list[dict[str, Any]]]] | None = None
         self._macro_econ_lock = asyncio.Lock()
         self._kline_cache: dict[tuple[str, str], tuple[float, list[Bar]]] = {}
         self._daily_lock = asyncio.Lock()
+        self._eastmoney_ulist_blocked_until: float = 0.0
+        self._eastmoney_kline_blocked_until: float = 0.0
+        self._last_quote_source: str = "eastmoney"
 
     async def _fetch_macro_economy_bundle(
         self, force_refresh: bool = False
@@ -650,54 +1125,240 @@ class GlobalMarketService:
         self._sentiment_cache = (time.monotonic(), gauges, history_map)
         return gauges, history_map
 
+    async def _fetch_live_quotes_sina_and_bonds(
+        self, client: httpx.AsyncClient
+    ) -> dict[str, dict[str, Any]]:
+        """Fast 2-request fallback: 1 Sina batch call for 32 assets + 1 Eastmoney datacenter call for US10Y/CN10Y."""
+        sina_codes = [a.sina_quote for a in GLOBAL_MARKET_ASSETS if a.sina_quote]
+        by_secid: dict[str, dict[str, Any]] = {}
+
+        async def _get_sina() -> dict[str, dict[str, Any]]:
+            if not sina_codes:
+                return {}
+            try:
+                resp = await client.get(
+                    SINA_HQ_URL + ",".join(sina_codes),
+                    headers=SINA_HEADERS,
+                )
+                resp.raise_for_status()
+                return _parse_sina_batch_quotes(resp.text)
+            except Exception:
+                return {}
+
+        async def _get_bond_yields() -> dict[str, dict[str, Any]]:
+            out: dict[str, dict[str, Any]] = {}
+            t_map = await self._fetch_treasury_yield_daily(client, limit=10)
+            for asset_id in ("US10Y", "CN10Y"):
+                bars = t_map.get(asset_id) or []
+                if not bars:
+                    continue
+                spec = ASSETS_BY_ID[asset_id]
+                last_b = bars[-1]
+                prev_b = bars[-2] if len(bars) >= 2 else None
+                chg = round(last_b.close - prev_b.close, 4) if prev_b else 0.0
+                chg_pct = round(chg / prev_b.close * 100.0, 2) if (prev_b and prev_b.close != 0) else 0.0
+                out[spec.secid] = {
+                    "price": last_b.close,
+                    "change": chg,
+                    "change_pct": chg_pct,
+                    "high": last_b.high,
+                    "low": last_b.low,
+                    "open": last_b.open,
+                    "prev_close": prev_b.close if prev_b else last_b.close,
+                }
+            return out
+
+        sina_map, bond_map = await asyncio.gather(_get_sina(), _get_bond_yields())
+        if not sina_map:
+            return {}
+        by_secid.update(sina_map)
+        by_secid.update(bond_map)
+        return by_secid
+
+    async def _fetch_live_quotes_eastmoney_stock_get(
+        self, client: httpx.AsyncClient, specs: list[GlobalAssetSpec] | None = None
+    ) -> dict[str, dict[str, Any]]:
+        """Fallback live quote fetcher via Eastmoney single-asset `stock/get`."""
+        target_specs = specs if specs is not None else list(GLOBAL_MARKET_ASSETS)
+        sem = asyncio.Semaphore(4)
+        by_secid: dict[str, dict[str, Any]] = {}
+
+        async def _one(spec: GlobalAssetSpec) -> None:
+            async with sem:
+                try:
+                    resp = await client.get(
+                        EASTMONEY_STOCK_GET_URL,
+                        params={
+                            "fltt": 2,
+                            "invt": 2,
+                            "secid": spec.secid,
+                            "fields": "f43,f44,f45,f46,f57,f58,f60,f169,f170",
+                        },
+                    )
+                    resp.raise_for_status()
+                    data = (resp.json() or {}).get("data") or {}
+                    price = _safe_float(data.get("f43"))
+                    if price is None:
+                        return
+                    by_secid[spec.secid] = {
+                        "price": price,
+                        "high": _safe_float(data.get("f44")),
+                        "low": _safe_float(data.get("f45")),
+                        "open": _safe_float(data.get("f46")),
+                        "prev_close": _safe_float(data.get("f60")),
+                        "change": _safe_float(data.get("f169")),
+                        "change_pct": _safe_float(data.get("f170")),
+                    }
+                except Exception:
+                    return
+
+        await asyncio.gather(*(_one(a) for a in target_specs))
+        return by_secid
+
+    async def _fetch_live_quotes_yahoo(
+        self, client: httpx.AsyncClient
+    ) -> dict[str, dict[str, Any]]:
+        """Cross-provider live quote fallback via Yahoo Finance `/v8/finance/chart`."""
+        sem = asyncio.Semaphore(3)
+        by_secid: dict[str, dict[str, Any]] = {}
+
+        async def _one(spec: GlobalAssetSpec) -> None:
+            if not spec.yahoo_symbol:
+                return
+            async with sem:
+                try:
+                    resp = await client.get(
+                        f"{YAHOO_CHART_URL}/{spec.yahoo_symbol}",
+                        params={"range": "5d", "interval": "1d"},
+                    )
+                    resp.raise_for_status()
+                    results = ((resp.json() or {}).get("chart") or {}).get("result") or []
+                    if not results:
+                        return
+                    res0 = results[0] or {}
+                    meta = res0.get("meta") or {}
+                    price = _safe_float(meta.get("regularMarketPrice"))
+                    if price is None:
+                        return
+                    prev_close = _safe_float(meta.get("chartPreviousClose")) or _safe_float(
+                        meta.get("previousClose")
+                    )
+                    quotes = ((res0.get("indicators") or {}).get("quote") or [{}])[0] or {}
+                    closes = [v for v in (quotes.get("close") or []) if _safe_float(v) is not None]
+                    if prev_close is None and len(closes) >= 2:
+                        prev_close = _safe_float(closes[-2])
+                    chg = (price - prev_close) if prev_close is not None else None
+                    chg_pct = (
+                        (chg / prev_close * 100.0)
+                        if (chg is not None and prev_close and prev_close != 0)
+                        else None
+                    )
+                    opens = [v for v in (quotes.get("open") or []) if _safe_float(v) is not None]
+                    by_secid[spec.secid] = {
+                        "price": price,
+                        "change": round(chg, spec.decimals + 1) if chg is not None else None,
+                        "change_pct": round(chg_pct, 2) if chg_pct is not None else None,
+                        "high": _safe_float(meta.get("regularMarketDayHigh")),
+                        "low": _safe_float(meta.get("regularMarketDayLow")),
+                        "open": _safe_float(opens[-1]) if opens else None,
+                        "prev_close": prev_close,
+                    }
+                except Exception:
+                    return
+
+        await asyncio.gather(*(_one(a) for a in GLOBAL_MARKET_ASSETS))
+        return by_secid
+
     async def _fetch_live_quotes(self, force_refresh: bool = False) -> dict[str, dict[str, Any]]:
         now = time.monotonic()
         if not force_refresh and self._quote_cache and (now - self._quote_cache[0]) < self._quote_ttl:
             return self._quote_cache[1]
 
-        secids = ",".join(a.secid for a in GLOBAL_MARKET_ASSETS)
-        params = {
-            "fltt": 2,
-            "invt": 2,
-            "fields": "f12,f13,f14,f2,f3,f4,f15,f16,f17,f18",
-            "secids": secids,
-        }
-        client = self._external_client
-        own_client = client is None
-        if client is None:
-            client = httpx.AsyncClient(headers={"User-Agent": DEFAULT_UA}, timeout=10.0)
-        try:
-            resp = await client.get(EASTMONEY_QUOTE_URL, params=params)
-            resp.raise_for_status()
-            diff = (resp.json().get("data") or {}).get("diff") or []
-            by_secid: dict[str, dict[str, Any]] = {}
-            for row in diff:
-                sid = f"{row.get('f13')}.{row.get('f12')}"
-                by_secid[sid] = {
-                    "price": _safe_float(row.get("f2")),
-                    "change_pct": _safe_float(row.get("f3")),
-                    "change": _safe_float(row.get("f4")),
-                    "high": _safe_float(row.get("f15")),
-                    "low": _safe_float(row.get("f16")),
-                    "open": _safe_float(row.get("f17")),
-                    "prev_close": _safe_float(row.get("f18")),
-                }
-            self._quote_cache = (now, by_secid)
-            return by_secid
-        except Exception as exc:
-            if self._ops_log is not None:
-                self._ops_log.safe_record_api_error(
-                    source="eastmoney",
-                    endpoint=EASTMONEY_QUOTE_URL,
-                    method="GET",
-                    status_code=getattr(getattr(exc, "response", None), "status_code", None),
-                    error_type=type(exc).__name__,
-                    message=str(exc),
-                )
-            raise
-        finally:
-            if own_client:
-                await client.aclose()
+        async with self._quote_lock:
+            now = time.monotonic()
+            if not force_refresh and self._quote_cache and (now - self._quote_cache[0]) < self._quote_ttl:
+                return self._quote_cache[1]
+
+            secids = ",".join(a.secid for a in GLOBAL_MARKET_ASSETS)
+            params = {
+                "fltt": 2,
+                "invt": 2,
+                "fields": "f12,f13,f14,f2,f3,f4,f15,f16,f17,f18",
+                "secids": secids,
+            }
+            client = self._external_client
+            own_client = client is None
+            if client is None:
+                client = httpx.AsyncClient(headers={"User-Agent": DEFAULT_UA}, timeout=10.0)
+            primary_exc: Exception | None = None
+            try:
+                # Tier 1: Eastmoney batch `ulist.np/get` (skipped during WAF cooldown)
+                if now >= self._eastmoney_ulist_blocked_until:
+                    try:
+                        resp = await client.get(EASTMONEY_QUOTE_URL, params=params)
+                        resp.raise_for_status()
+                        diff = (resp.json().get("data") or {}).get("diff") or []
+                        by_secid: dict[str, dict[str, Any]] = {}
+                        for row in diff:
+                            sid = f"{row.get('f13')}.{row.get('f12')}"
+                            by_secid[sid] = {
+                                "price": _safe_float(row.get("f2")),
+                                "change_pct": _safe_float(row.get("f3")),
+                                "change": _safe_float(row.get("f4")),
+                                "high": _safe_float(row.get("f15")),
+                                "low": _safe_float(row.get("f16")),
+                                "open": _safe_float(row.get("f17")),
+                                "prev_close": _safe_float(row.get("f18")),
+                            }
+                        if by_secid:
+                            self._last_quote_source = "eastmoney"
+                            self._quote_cache = (time.monotonic(), by_secid)
+                            return by_secid
+                    except Exception as exc:
+                        primary_exc = exc
+                        if _is_eastmoney_block_error(exc):
+                            self._eastmoney_ulist_blocked_until = time.monotonic() + self._cooldown_seconds
+
+                # Tier 2: Single-batch Sina HQ + Eastmoney datacenter treasury yields (2 requests total, no Eastmoney burst)
+                fallback_sina = await self._fetch_live_quotes_sina_and_bonds(client)
+                if fallback_sina:
+                    self._last_quote_source = "sina_fallback"
+                    self._quote_cache = (time.monotonic(), fallback_sina)
+                    return fallback_sina
+
+                # Tier 3: Eastmoney single-asset `stock/get`
+                fallback_em = await self._fetch_live_quotes_eastmoney_stock_get(client)
+                if fallback_em:
+                    self._last_quote_source = "eastmoney_stock"
+                    self._quote_cache = (time.monotonic(), fallback_em)
+                    return fallback_em
+
+                # Tier 4: Cross-provider Yahoo Finance fallback
+                fallback_yf = await self._fetch_live_quotes_yahoo(client)
+                if fallback_yf:
+                    self._last_quote_source = "yahoo"
+                    self._quote_cache = (time.monotonic(), fallback_yf)
+                    return fallback_yf
+
+                # Tier 5: Stale cache fallback before failing
+                if self._quote_cache and self._quote_cache[1]:
+                    self._last_quote_source = "stale_cache"
+                    return self._quote_cache[1]
+
+                err = primary_exc or RuntimeError("无法从任何行情源获取全球市场实时行情")
+                if self._ops_log is not None:
+                    self._ops_log.safe_record_api_error(
+                        source="eastmoney",
+                        endpoint=EASTMONEY_QUOTE_URL,
+                        method="GET",
+                        status_code=getattr(getattr(err, "response", None), "status_code", None),
+                        error_type=type(err).__name__,
+                        message=str(err),
+                    )
+                raise err
+            finally:
+                if own_client:
+                    await client.aclose()
 
     async def _fetch_raw_kline(
         self,
@@ -722,6 +1383,222 @@ class GlobalMarketService:
         resp.raise_for_status()
         return list((resp.json().get("data") or {}).get("klines") or [])
 
+    async def _fetch_treasury_yield_daily(
+        self, client: httpx.AsyncClient, limit: int = 800
+    ) -> dict[str, list[Bar]]:
+        """Fetch CN10Y & US10Y daily yield history from Eastmoney datacenter (`RPTA_WEB_TREASURYYIELD`)."""
+        try:
+            resp = await client.get(
+                EASTMONEY_US_MACRO_URL,
+                params={
+                    "reportName": "RPTA_WEB_TREASURYYIELD",
+                    "columns": "SOLAR_DATE,EMM00166466,EMG00001310",
+                    "pageNumber": 1,
+                    "pageSize": min(max(limit, 100), 800),
+                    "sortColumns": "SOLAR_DATE",
+                    "sortTypes": -1,
+                },
+            )
+            resp.raise_for_status()
+            rows = ((resp.json() or {}).get("result") or {}).get("data") or []
+        except Exception:
+            return {}
+
+        out: dict[str, dict[str, Bar]] = {"CN10Y": {}, "US10Y": {}}
+        spec_cn = ASSETS_BY_ID["CN10Y"]
+        spec_us = ASSETS_BY_ID["US10Y"]
+        for row in rows:
+            d_str = str(row.get("SOLAR_DATE") or "").strip()[:10]
+            if len(d_str) != 10:
+                continue
+            try:
+                dt_utc = datetime.strptime(d_str, "%Y-%m-%d").replace(
+                    hour=15, minute=0, tzinfo=SHANGHAI_TZ
+                ).astimezone(timezone.utc)
+            except ValueError:
+                continue
+            cn_val = _safe_float(row.get("EMM00166466"))
+            if cn_val is not None:
+                out["CN10Y"][d_str] = Bar(
+                    symbol=spec_cn.code,
+                    market=spec_cn.market,
+                    period=Period.DAY,
+                    timestamp=dt_utc,
+                    open=cn_val,
+                    high=cn_val,
+                    low=cn_val,
+                    close=cn_val,
+                    volume=0,
+                    raw_volume=0,
+                    turnover=0.0,
+                )
+            us_val = _safe_float(row.get("EMG00001310"))
+            if us_val is not None:
+                out["US10Y"][d_str] = Bar(
+                    symbol=spec_us.code,
+                    market=spec_us.market,
+                    period=Period.DAY,
+                    timestamp=dt_utc,
+                    open=us_val,
+                    high=us_val,
+                    low=us_val,
+                    close=us_val,
+                    volume=0,
+                    raw_volume=0,
+                    turnover=0.0,
+                )
+        return {
+            k: [by_d[d] for d in sorted(by_d.keys())]
+            for k, by_d in out.items()
+            if by_d
+        }
+
+    async def _fetch_fallback_kline_bars(
+        self,
+        client: httpx.AsyncClient,
+        spec: GlobalAssetSpec,
+        *,
+        period_key: str,
+        period_enum: Period,
+        limit: int,
+        treasury_cache: dict[str, list[Bar]] | None = None,
+    ) -> list[Bar]:
+        """Fallback multi-period K-line fetcher prioritizing domestic zero-429 feeds (Tencent, Sina, EM datacenter), then Yahoo."""
+        if period_key == "day":
+            # 1) CN10Y & US10Y daily yields via Eastmoney datacenter `RPTA_WEB_TREASURYYIELD`
+            if spec.id in ("CN10Y", "US10Y"):
+                t_map = treasury_cache if treasury_cache is not None else await self._fetch_treasury_yield_daily(client, limit=limit)
+                bars = t_map.get(spec.id) or []
+                if bars:
+                    return bars[-limit:]
+
+            # 2) CN / HK / US indices & ETFs via Tencent `fqkline` / `usfqkline` (fast, zero 429)
+            if spec.tencent_symbol:
+                tc_url = TENCENT_US_KLINE_URL if spec.tencent_symbol.startswith("us") else TENCENT_KLINE_URL
+                try:
+                    resp = await client.get(
+                        tc_url,
+                        params={"param": f"{spec.tencent_symbol},day,,,{min(limit, 640)},qfq"},
+                    )
+                    resp.raise_for_status()
+                    bars = _parse_tencent_kline_bars(resp.json() or {}, spec.tencent_symbol, spec, period_enum)
+                    if bars:
+                        return bars[-limit:]
+                except Exception:
+                    pass
+
+            # 3) Commodities (`fut:*`) and FX (`fx:*`) via Sina Finance (fast, zero 429, true spot XAU/XAG)
+            if spec.sina_kline:
+                kind, _, sym = spec.sina_kline.partition(":")
+                try:
+                    if kind == "fut":
+                        resp = await client.get(SINA_FUTURES_DAILY_URL, params={"symbol": sym}, headers=SINA_HEADERS)
+                        resp.raise_for_status()
+                        bars = _parse_sina_futures_daily_bars(resp.text, spec)
+                        if bars:
+                            return bars[-limit:]
+                    elif kind == "fx":
+                        resp = await client.get(SINA_FOREX_DAILY_URL, params={"symbol": sym}, headers=SINA_HEADERS)
+                        resp.raise_for_status()
+                        bars = _parse_sina_forex_daily_bars(resp.text, spec)
+                        if bars:
+                            return bars[-limit:]
+                except Exception:
+                    pass
+
+            # 4) Yahoo Finance fallback (used primarily for APAC/EU indices or if domestic source failed)
+            if spec.yahoo_symbol:
+                try:
+                    resp = await client.get(
+                        f"{YAHOO_CHART_URL}/{spec.yahoo_symbol}",
+                        params={"range": "3y", "interval": "1d"},
+                    )
+                    resp.raise_for_status()
+                    bars = _parse_yahoo_chart_bars(resp.json() or {}, spec, period_enum)
+                    if bars:
+                        return bars[-limit:]
+                except Exception:
+                    pass
+            return []
+
+        # Intraday fallback (`1h` / `5m` / `1m`)
+        # 1) Domestic Sina intraday (`1h` / `5m`) for CN, US, and FX
+        if period_key in ("1h", "5m") and spec.sina_kline:
+            kind, _, sym = spec.sina_kline.partition(":")
+            scale = "60" if period_key == "1h" else "5"
+            try:
+                if kind == "cn":
+                    resp = await client.get(
+                        SINA_CN_MIN_URL,
+                        params={"symbol": sym, "scale": scale, "ma": "no", "datalen": min(limit, 500)},
+                        headers=SINA_HEADERS,
+                    )
+                    resp.raise_for_status()
+                    bars = _parse_sina_intraday_bars(resp.text, spec, period_enum)
+                    if bars:
+                        return bars[-limit:]
+                elif kind == "us":
+                    resp = await client.get(
+                        SINA_US_MIN_URL,
+                        params={"symbol": sym, "type": scale},
+                        headers=SINA_HEADERS,
+                    )
+                    resp.raise_for_status()
+                    bars = _parse_sina_intraday_bars(resp.text, spec, period_enum)
+                    if bars:
+                        return bars[-limit:]
+                elif kind == "fx":
+                    resp = await client.get(
+                        SINA_FOREX_MIN_URL,
+                        params={"symbol": sym, "scale": scale, "datalen": min(limit, 500)},
+                        headers=SINA_HEADERS,
+                    )
+                    resp.raise_for_status()
+                    bars = _parse_sina_intraday_bars(resp.text, spec, period_enum)
+                    if bars:
+                        return bars[-limit:]
+            except Exception:
+                pass
+
+        # 2) Intraday 1m via Eastmoney `trends2/get` (unaffected by `kline/get` WAF across CN/HK/US/APAC/EU/FX/Commodities)
+        if period_key == "1m":
+            try:
+                resp = await client.get(
+                    EASTMONEY_TRENDS_URL,
+                    params={
+                        "secid": spec.secid,
+                        "fields1": "f1,f2,f3",
+                        "fields2": "f51,f52,f53,f54,f55,f56,f57",
+                    },
+                )
+                resp.raise_for_status()
+                bars = _parse_eastmoney_trends_bars(resp.json() or {}, spec)
+                if bars:
+                    return bars[-limit:]
+            except Exception:
+                pass
+
+        # 3) Yahoo Finance intraday fallback
+        if spec.yahoo_symbol:
+            yahoo_params = {
+                "1h": {"range": "3mo", "interval": "1h"},
+                "5m": {"range": "5d", "interval": "5m"},
+                "1m": {"range": "1d", "interval": "1m"},
+            }.get(period_key)
+            if yahoo_params:
+                try:
+                    resp = await client.get(
+                        f"{YAHOO_CHART_URL}/{spec.yahoo_symbol}",
+                        params=yahoo_params,
+                    )
+                    resp.raise_for_status()
+                    bars = _parse_yahoo_chart_bars(resp.json() or {}, spec, period_enum)
+                    if bars:
+                        return bars[-limit:]
+                except Exception:
+                    pass
+        return []
+
     async def _ensure_daily_history(self, force_refresh: bool = False) -> dict[str, list[dict[str, Any]]]:
         now = time.monotonic()
         if not force_refresh and self._daily_cache and (now - self._daily_cache[0]) < self._daily_ttl:
@@ -739,42 +1616,44 @@ class GlobalMarketService:
 
             sem = asyncio.Semaphore(8)
             history_map: dict[str, list[dict[str, Any]]] = {}
+            treasury_lock = asyncio.Lock()
+            treasury_state: dict[str, Any] = {"loaded": False, "data": {}}
+
+            async def _get_treasury_map() -> dict[str, list[Bar]]:
+                if treasury_state["loaded"]:
+                    return treasury_state["data"]
+                async with treasury_lock:
+                    if not treasury_state["loaded"]:
+                        treasury_state["data"] = await self._fetch_treasury_yield_daily(client, limit=800)
+                        treasury_state["loaded"] = True
+                    return treasury_state["data"]
 
             async def _fetch_one(spec: GlobalAssetSpec) -> None:
                 async with sem:
-                    try:
-                        raw_rows = await self._fetch_raw_kline(client, spec, klt=101, limit=800)
-                        parsed: list[dict[str, Any]] = []
-                        prev_c: float | None = None
-                        for raw in raw_rows:
-                            parts = raw.split(",")
-                            if len(parts) < 5:
-                                continue
-                            date_str = parts[0].strip()[:10]
-                            o = _safe_float(parts[1])
-                            c = _safe_float(parts[2])
-                            h = _safe_float(parts[3])
-                            l = _safe_float(parts[4])
-                            if c is None:
-                                continue
-                            chg = (c - prev_c) if prev_c is not None else 0.0
-                            chg_pct = ((c - prev_c) / prev_c * 100.0) if (prev_c and prev_c != 0) else 0.0
-                            parsed.append(
-                                {
-                                    "date": date_str,
-                                    "open": o if o is not None else c,
-                                    "close": c,
-                                    "high": h if h is not None else c,
-                                    "low": l if l is not None else c,
-                                    "prev_close": prev_c,
-                                    "change": round(chg, spec.decimals + 1),
-                                    "change_pct": round(chg_pct, 2),
-                                }
-                            )
-                            prev_c = c
-                        history_map[spec.id] = parsed
-                    except Exception:
-                        history_map[spec.id] = []
+                    raw_rows: list[str] = []
+                    if time.monotonic() >= self._eastmoney_kline_blocked_until:
+                        try:
+                            raw_rows = await self._fetch_raw_kline(client, spec, klt=101, limit=800)
+                        except Exception as exc:
+                            if _is_eastmoney_block_error(exc):
+                                self._eastmoney_kline_blocked_until = time.monotonic() + self._cooldown_seconds
+
+                    if raw_rows:
+                        bars = _parse_eastmoney_kline_rows(raw_rows, spec, Period.DAY)
+                        if bars:
+                            history_map[spec.id] = _bars_to_daily_rows(bars, spec)
+                            return
+
+                    t_cache = await _get_treasury_map() if spec.id in ("CN10Y", "US10Y") else None
+                    fb_bars = await self._fetch_fallback_kline_bars(
+                        client,
+                        spec,
+                        period_key="day",
+                        period_enum=Period.DAY,
+                        limit=800,
+                        treasury_cache=t_cache,
+                    )
+                    history_map[spec.id] = _bars_to_daily_rows(fb_bars, spec) if fb_bars else []
 
             try:
                 await asyncio.gather(*(_fetch_one(a) for a in GLOBAL_MARKET_ASSETS))
@@ -782,7 +1661,12 @@ class GlobalMarketService:
                 if own_client:
                     await client.aclose()
 
-            self._daily_cache = (time.monotonic(), history_map)
+            has_any_bars = any(bool(v) for v in history_map.values())
+            if has_any_bars:
+                self._daily_cache = (time.monotonic(), history_map)
+                return history_map
+            if self._daily_cache and any(bool(v) for v in self._daily_cache[1].values()):
+                return self._daily_cache[1]
             return history_map
 
     async def get_snapshot(
@@ -795,6 +1679,7 @@ class GlobalMarketService:
         """Return grouped global market snapshot (latest live or historical `as_of` date)."""
         target_date = as_of.strip()[:10] if as_of and as_of.strip() else None
 
+        snapshot_warning: str | None = None
         if target_date:
             daily_map, (_, sent_hist), macro_bundle = await asyncio.gather(
                 self._ensure_daily_history(force_refresh=force_refresh),
@@ -822,12 +1707,35 @@ class GlobalMarketService:
                         }
                     )
         else:
+            # Run all 4 concurrently while isolating live-quote failures so partial/daily/macro data can degrade gracefully.
+            live_err: Exception | None = None
+
+            async def _safe_live() -> dict[str, dict[str, Any]]:
+                nonlocal live_err
+                try:
+                    return await self._fetch_live_quotes(force_refresh=force_refresh)
+                except Exception as exc:
+                    live_err = exc
+                    return {}
+
             live_map, daily_map, (sentiment_gauges, _), macro_bundle = await asyncio.gather(
-                self._fetch_live_quotes(force_refresh=force_refresh),
+                _safe_live(),
                 self._ensure_daily_history(force_refresh=False),
                 self._fetch_sentiment_bundle(force_refresh=force_refresh),
                 self._fetch_macro_economy_bundle(force_refresh=force_refresh),
             )
+            if live_err is not None:
+                has_fallback_data = (
+                    any(bool(rows) for rows in daily_map.values())
+                    or bool(sentiment_gauges)
+                    or any(bool(rows) for rows in macro_bundle.values())
+                    or bool(market_temperatures)
+                )
+                if not has_fallback_data:
+                    raise live_err
+                snapshot_warning = f"实时行情源暂时受限，当前已降级展示最近收盘/宏观数据（{live_err}）"
+            elif self._last_quote_source == "stale_cache":
+                snapshot_warning = "实时行情源暂时受限，当前展示最近一次成功缓存的快照"
 
         # Collect sorted timeline dates across all assets (for the interactive history scrubber)
         date_set: set[str] = set()
@@ -1058,6 +1966,8 @@ class GlobalMarketService:
             "as_of": target_date,
             "is_historical": target_date is not None,
             "fetched_at": datetime.now(timezone.utc).isoformat(),
+            "quote_source": "history" if target_date else self._last_quote_source,
+            "warning": snapshot_warning,
             "groups": list(GLOBAL_MARKET_GROUPS),
             "items": items,
             "available_dates": available_dates,
@@ -1101,10 +2011,36 @@ class GlobalMarketService:
             own_client = client is None
             if client is None:
                 client = httpx.AsyncClient(headers={"User-Agent": DEFAULT_UA}, timeout=12.0)
+            primary_exc: Exception | None = None
             try:
-                raw_rows = await self._fetch_raw_kline(client, spec, klt=klt, limit=default_limit)
-                bars = _parse_eastmoney_kline_rows(raw_rows, spec, period_enum)
-                self._kline_cache[cache_key] = (now, bars)
+                if time.monotonic() >= self._eastmoney_kline_blocked_until:
+                    try:
+                        raw_rows = await self._fetch_raw_kline(client, spec, klt=klt, limit=default_limit)
+                        bars = _parse_eastmoney_kline_rows(raw_rows, spec, period_enum)
+                    except Exception as exc:
+                        primary_exc = exc
+                        if _is_eastmoney_block_error(exc):
+                            self._eastmoney_kline_blocked_until = time.monotonic() + self._cooldown_seconds
+
+                if not bars:
+                    fb_bars = await self._fetch_fallback_kline_bars(
+                        client,
+                        spec,
+                        period_key=p_key,
+                        period_enum=period_enum,
+                        limit=default_limit,
+                    )
+                    if fb_bars:
+                        bars = fb_bars
+                    elif cache_key in self._kline_cache and self._kline_cache[cache_key][1]:
+                        bars = self._kline_cache[cache_key][1]
+                    elif primary_exc is not None:
+                        raise primary_exc
+                    else:
+                        bars = []
+
+                if bars:
+                    self._kline_cache[cache_key] = (time.monotonic(), bars)
             finally:
                 if own_client:
                     await client.aclose()

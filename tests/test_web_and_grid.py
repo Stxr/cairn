@@ -1167,6 +1167,202 @@ def test_ops_error_log_db_isolation_pruning_and_api(tmp_path: Path) -> None:
     assert (tmp_path / "data" / "cairn_ops.sqlite").is_file()
 
 
+def test_global_markets_eastmoney_disconnect_failover_and_cooldown(tmp_path: Path) -> None:
+    import httpx
+    from cairn.service.global_market_service import GlobalMarketService
+
+    ulist_calls = 0
+    push2his_kline_calls = 0
+
+    def _failover_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal ulist_calls, push2his_kline_calls
+        url = str(request.url)
+        if "ulist.np/get" in url:
+            ulist_calls += 1
+            raise httpx.RemoteProtocolError("Server disconnected without sending a response.")
+        if "push2his.eastmoney.com/api/qt/stock/kline/get" in url:
+            push2his_kline_calls += 1
+            raise httpx.RemoteProtocolError("Server disconnected without sending a response.")
+        if "hq.sinajs.cn/list=" in url:
+            return httpx.Response(
+                200,
+                text="\n".join(
+                    [
+                        'var hq_str_s_sh000001="上证指数,3674.49,68.0,1.89,6439709,109482026";',
+                        'var hq_str_rt_hkHSTECH="HSTECH,恒生科技指数,3679.48,3616.79,3686.18,3587.45,3671.79,55.0,1.52";',
+                        'var hq_str_gb_$inx="标普500指数,7297.49,1.60,2026-11-28,114.71,7262.61,7304.10,7211.46";',
+                        'var hq_str_hf_XAU="3661.48,3665.02,3661.48,3661.80,3704.27,3646.53,19:00:00,3665.02,3654.39";',
+                        'var hq_str_hf_XAG="44.00,43.50,44.00,44.05,44.97,43.61,19:00:00,43.50,43.76";',
+                        'var hq_str_hf_HG="559.60,0,559.70,559.80,565.30,556.80,19:00:00,560.05,560.70";',
+                        'var hq_str_fx_susdcnh="19:00:00,6.6542,6.6543,6.6551,52,6.6559,6.6568,6.6516,6.6542";',
+                    ]
+                ),
+            )
+        if "GlobalFuturesService.getGlobalFuturesDailyKLine" in url:
+            return httpx.Response(
+                200,
+                text='x=([{"date":"2026-11-26","open":"3600","high":"3660","low":"3590","close":"3650","volume":"100"},{"date":"2026-11-27","open":"3650","high":"3704","low":"3646","close":"3661.48","volume":"120"}]);',
+            )
+        if "NewForexService.getDayKLine" in url:
+            return httpx.Response(
+                200,
+                text='x=("2026-11-26,6.66,6.65,6.67,6.655,|2026-11-27,6.655,6.651,6.657,6.654");',
+            )
+        if "CN_MarketDataService.getKLineData" in url:
+            return httpx.Response(
+                200,
+                text='x=([{"day":"2026-11-27 10:30:00","open":"3600","high":"3625","low":"3595","close":"3620","volume":"500"},{"day":"2026-11-27 11:30:00","open":"3620","high":"3655","low":"3615","close":"3650","volume":"600"},{"day":"2026-11-27 15:00:00","open":"3650","high":"3675","low":"3645","close":"3674.49","volume":"700"}]);',
+            )
+        if "US_MinKService.getMinK" in url:
+            return httpx.Response(
+                200,
+                text='x=([{"d":"2026-11-27 10:30:00","o":"7250","h":"7280","l":"7240","c":"7275","v":"500"},{"d":"2026-11-27 11:30:00","o":"7275","h":"7304","l":"7270","c":"7297.49","v":"600"}]);',
+            )
+        if "web.ifzq.gtimg.cn" in url:
+            param = request.url.params.get("param", "")
+            sym = param.split(",")[0]
+            return httpx.Response(
+                200,
+                json={
+                    "code": 0,
+                    "data": {
+                        sym: {
+                            "day": [
+                                ["2026-11-26", "3500.0", "3550.0", "3560.0", "3490.0", "10000"],
+                                ["2026-11-27", "3550.0", "3671.79", "3680.0", "3540.0", "12000"],
+                            ]
+                        }
+                    },
+                },
+            )
+        if "datacenter-web.eastmoney.com" in url:
+            if request.url.params.get("reportName") == "RPTA_WEB_TREASURYYIELD":
+                return httpx.Response(
+                    200,
+                    json={
+                        "result": {
+                            "data": [
+                                {"SOLAR_DATE": "2026-11-27 00:00:00", "EMM00166466": 1.58, "EMG00001310": 4.92},
+                                {"SOLAR_DATE": "2026-11-26 00:00:00", "EMM00166466": 1.60, "EMG00001310": 4.93},
+                            ]
+                        }
+                    },
+                )
+            return httpx.Response(200, json={"result": {"data": []}})
+        return httpx.Response(404)
+
+    mock_client = httpx.AsyncClient(transport=httpx.MockTransport(_failover_handler))
+    global_svc = GlobalMarketService(http_client=mock_client, eastmoney_cooldown_seconds=300.0)
+
+    settings = CairnSettings(
+        CAIRN_HOME=tmp_path,
+        CAIRN_DATA_DIR=tmp_path / "data",
+        CAIRN_REPORTS_DIR=tmp_path / "reports",
+    )
+    settings.ensure_dirs()
+    state_db = StateDatabase(settings.cairn_data_dir / "cairn_state.sqlite")
+    store = MarketDataStore(settings.cairn_data_dir, state_db)
+    app = create_app(
+        settings=settings,
+        state_db=state_db,
+        store=store,
+        universe_path=tmp_path / "empty_uni.yaml",
+        strategies_path=settings.strategies_file,
+        global_market_service=global_svc,
+        dist_dir=tmp_path / "nonexistent_dist",
+    )
+    client = TestClient(app)
+
+    r1 = client.get("/api/markets/global")
+    assert r1.status_code == 200, r1.text
+    body = r1.json()
+    assert body["quote_source"] == "sina_fallback"
+    assert body["warning"] is None
+    assert len(body["available_dates"]) >= 2
+    szzs = next(x for x in body["items"] if x["id"] == "SZZS")
+    assert szzs["price"] == 3674.49
+    hstech = next(x for x in body["items"] if x["id"] == "HSTECH")
+    assert hstech["price"] == 3671.79 and len(hstech["sparkline"]) >= 2
+    cn10y = next(x for x in body["items"] if x["id"] == "CN10Y")
+    assert cn10y["price"] == 1.58 and len(cn10y["sparkline"]) >= 2
+    hg = next(x for x in body["items"] if x["id"] == "HG")
+    assert hg["price"] == 5.596
+    assert ulist_calls == 1
+
+    # Second call with force_refresh=true must NOT re-hit blocked ulist.np/get during cooldown
+    r2 = client.get("/api/markets/global", params={"force_refresh": "true"})
+    assert r2.status_code == 200
+    assert ulist_calls == 1
+
+    # Multi-period K-lines also fail over seamlessly when push2his kline/get disconnects
+    r_k_1h = client.get("/api/markets/global/kline", params={"asset_id": "SZZS", "period": "1h"})
+    assert r_k_1h.status_code == 200 and r_k_1h.json()["count"] == 3
+    r_k_spx_1h = client.get("/api/markets/global/kline", params={"asset_id": "SPX", "period": "1h"})
+    assert r_k_spx_1h.status_code == 200 and r_k_spx_1h.json()["count"] == 2
+    r_k_hstech = client.get("/api/markets/global/kline", params={"asset_id": "HSTECH", "period": "day"})
+    assert r_k_hstech.status_code == 200 and r_k_hstech.json()["count"] == 2
+    r_k_cn10y = client.get("/api/markets/global/kline", params={"asset_id": "CN10Y", "period": "day"})
+    assert r_k_cn10y.status_code == 200 and r_k_cn10y.json()["count"] == 2
+    assert push2his_kline_calls <= 8
+
+
+def test_global_markets_partial_degradation_when_live_quotes_all_fail(tmp_path: Path) -> None:
+    import httpx
+    from cairn.service.global_market_service import GlobalMarketService
+
+    def _partial_handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "datacenter-web.eastmoney.com" in url:
+            if request.url.params.get("reportName") == "RPTA_WEB_TREASURYYIELD":
+                return httpx.Response(
+                    200,
+                    json={
+                        "result": {
+                            "data": [
+                                {"SOLAR_DATE": "2026-11-27 00:00:00", "EMM00166466": 1.58, "EMG00001310": 4.92},
+                            ]
+                        }
+                    },
+                )
+            if request.url.params.get("reportName") == "RPT_ECONOMY_CPI":
+                return httpx.Response(
+                    200,
+                    json={"result": {"data": [{"REPORT_DATE": "2026-10-01 00:00:00", "NATIONAL_SAME": 0.7, "NATIONAL_SEQUENTIAL": 0.0}]}},
+                )
+            return httpx.Response(200, json={"result": {"data": []}})
+        raise httpx.RemoteProtocolError("Server disconnected without sending a response.")
+
+    mock_client = httpx.AsyncClient(transport=httpx.MockTransport(_partial_handler))
+    global_svc = GlobalMarketService(http_client=mock_client)
+
+    settings = CairnSettings(
+        CAIRN_HOME=tmp_path,
+        CAIRN_DATA_DIR=tmp_path / "data",
+        CAIRN_REPORTS_DIR=tmp_path / "reports",
+    )
+    settings.ensure_dirs()
+    state_db = StateDatabase(settings.cairn_data_dir / "cairn_state.sqlite")
+    store = MarketDataStore(settings.cairn_data_dir, state_db)
+    app = create_app(
+        settings=settings,
+        state_db=state_db,
+        store=store,
+        universe_path=tmp_path / "empty_uni.yaml",
+        strategies_path=settings.strategies_file,
+        global_market_service=global_svc,
+        dist_dir=tmp_path / "nonexistent_dist",
+    )
+    client = TestClient(app)
+
+    r = client.get("/api/markets/global")
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["warning"] and "降级" in body["warning"]
+    cn10y = next(x for x in body["items"] if x["id"] == "CN10Y")
+    assert cn10y["price"] == 1.58
+    assert any(m["id"] == "CN_CPI" for m in body["macro_economy"])
+
+
 async def test_monitor_sse_stream_exits_immediately_on_shutdown(tmp_path: Path) -> None:
     import asyncio
     import time

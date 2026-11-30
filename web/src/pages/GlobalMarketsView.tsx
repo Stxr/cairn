@@ -240,6 +240,7 @@ export function GlobalMarketsView({
   const [snapshot, setSnapshot] = useState<GlobalMarketSnapshotResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [consecutiveErrors, setConsecutiveErrors] = useState(0);
 
   // Timeline state: null = latest live, string YYYY-MM-DD = historical snapshot (commits on release)
   const [asOfDate, setAsOfDate] = useState<string | null>(() => {
@@ -399,14 +400,18 @@ export function GlobalMarketsView({
   );
 
   const loadSnapshot = useCallback(
-    async (targetAsOf: string | null, forceRefresh = false) => {
+    async (targetAsOf: string | null, forceRefresh = false, silent = false) => {
       const seq = ++snapSeqRef.current;
-      setLoading(true);
-      setError(null);
+      if (!silent) {
+        setLoading(true);
+        setError(null);
+      }
       try {
         const res = await api.getGlobalMarkets({ asOf: targetAsOf, forceRefresh });
         if (snapSeqRef.current !== seq) return;
         setSnapshot(res);
+        setError(null);
+        setConsecutiveErrors(0);
         if (res.available_dates.length > 0) {
           if (!targetAsOf) {
             setSliderIdx(res.available_dates.length - 1);
@@ -418,24 +423,33 @@ export function GlobalMarketsView({
       } catch (err) {
         if (snapSeqRef.current !== seq) return;
         setError(err instanceof Error ? err.message : String(err));
+        setConsecutiveErrors((prev) => Math.min(prev + 1, 5));
       } finally {
-        if (snapSeqRef.current === seq) setLoading(false);
+        if (snapSeqRef.current === seq && !silent) setLoading(false);
       }
     },
     []
   );
 
   useEffect(() => {
-    void loadSnapshot(asOfDate, false);
+    void loadSnapshot(asOfDate, false, false);
   }, [asOfDate, loadSnapshot]);
 
-  // Auto-refresh every 30s ONLY when tab is active and in live mode
-  useInterval(
-    () => {
-      void loadSnapshot(null, true);
-    },
-    active && autoRefresh && asOfDate === null ? 30_000 : undefined
-  );
+  // Auto-refresh ONLY when tab is active and in live mode; respects backend TTL cache and backs off on errors
+  const snapshotRefreshMs =
+    active && autoRefresh && asOfDate === null
+      ? consecutiveErrors === 0
+        ? 30_000
+        : consecutiveErrors === 1
+        ? 60_000
+        : consecutiveErrors === 2
+        ? 120_000
+        : 300_000
+      : undefined;
+
+  useInterval(() => {
+    void loadSnapshot(null, false, true);
+  }, snapshotRefreshMs);
 
   // Allow Esc key to collapse any currently expanded K-line or macro trend card cleanly
   useKeyPress("esc", () => {
@@ -1425,6 +1439,13 @@ export function GlobalMarketsView({
         <div className="flex items-start gap-2.5 rounded-xl border border-rose-500/35 bg-rose-500/10 px-4 py-3 text-xs text-rose-200">
           <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
           <span>{error}</span>
+        </div>
+      )}
+
+      {!error && snapshot?.warning && (
+        <div className="flex items-start gap-2.5 rounded-xl border border-amber-500/35 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-200">
+          <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+          <span>{snapshot.warning}</span>
         </div>
       )}
 
