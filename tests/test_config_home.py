@@ -216,3 +216,39 @@ def test_upgrade_restarts_daemon_with_refreshed_global_python(tmp_path: Path, mo
     assert started_argvs[0][1:] == prev.argv[1:]
 
 
+def test_upgrade_builds_web_dist_when_present_and_respects_no_web(tmp_path: Path, monkeypatch) -> None:
+    repo = tmp_path / "cairn-main"
+    (repo / "web" / "node_modules").mkdir(parents=True)
+    (repo / "pyproject.toml").write_text('[project]\nname = "cairn"\n', encoding="utf-8")
+    (repo / "web" / "package.json").write_text('{"name": "cairn-web"}\n', encoding="utf-8")
+
+    monkeypatch.setenv("CAIRN_HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(
+        "cairn.cli.main.shutil.which",
+        lambda name: f"/usr/local/bin/{name}" if name in ("uv", "npm") else None,
+    )
+
+    calls: list[tuple[list[str], str | None]] = []
+
+    def _fake_run(cmd: list[str], cwd: str | None = None, check: bool = False):
+        calls.append((list(cmd), cwd))
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr("cairn.cli.main.subprocess.run", _fake_run)
+    runner = CliRunner()
+
+    # Default (--web): runs `npm run build` inside web/ BEFORE `uv tool install`
+    res_web = runner.invoke(app, ["upgrade", "--no-restart", "--source", str(repo)])
+    assert res_web.exit_code == 0, res_web.output
+    assert len(calls) == 2
+    assert calls[0] == (["/usr/local/bin/npm", "run", "build"], str((repo / "web").resolve()))
+    assert calls[1][0][0] == "/usr/local/bin/uv"
+
+    # --no-web skips frontend build cleanly
+    calls.clear()
+    res_no_web = runner.invoke(app, ["upgrade", "--no-web", "--no-restart", "--source", str(repo)])
+    assert res_no_web.exit_code == 0, res_no_web.output
+    assert len(calls) == 1
+    assert calls[0][0][0] == "/usr/local/bin/uv"
+
+

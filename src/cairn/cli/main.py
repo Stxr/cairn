@@ -215,9 +215,14 @@ def upgrade_cmd(
         help="显式指定源码目录/worktree（不传时：若当前目录在 Cairn worktree 内则切换到当前 worktree，否则刷新已链接源码）",
     ),
     python: str = typer.Option("3.12", help="uv tool 目标 Python 版本"),
+    build_web: bool = typer.Option(
+        True,
+        "--web/--no-web",
+        help="源码目录包含前端依赖时自动执行 web npm run build",
+    ),
     restart_daemon: bool = typer.Option(True, "--restart/--no-restart", help="若后台 daemon 正在运行，更新后自动重启"),
 ) -> None:
-    """强制刷新或切换全局 cairn 可编辑安装（支持多 git worktree 自动识别），并按需重启后台 daemon。"""
+    """一键编译前端（web/dist）、刷新全局 cairn 可编辑安装，并按需平滑重启后台 daemon。"""
     uv_bin = shutil.which("uv")
     if not uv_bin:
         console.print("[bold red]✗ 未找到 `uv` 命令，请先确认 uv 已安装并在 PATH 中。[/bold red]")
@@ -254,6 +259,23 @@ def upgrade_cmd(
         )
     else:
         console.print(f"[dim]目标源码 ({origin}): {repo}[/dim]")
+
+    web_dir = repo / "web"
+    if build_web and (web_dir / "package.json").is_file():
+        npm_bin = shutil.which("npm")
+        if not npm_bin:
+            console.print("[yellow]⚠ 未找到 `npm` 命令，跳过前端构建。[/yellow]")
+        elif not (web_dir / "node_modules").exists():
+            console.print(
+                f"[yellow]⚠ 未检测到 {web_dir / 'node_modules'}，跳过前端构建（如需编译请先在 web/ 安装依赖）。[/yellow]"
+            )
+        else:
+            console.print(f"[cyan]正在编译前端资源：[/cyan][dim]{npm_bin} run build ({web_dir})[/dim]")
+            web_res = subprocess.run([npm_bin, "run", "build"], cwd=str(web_dir), check=False)
+            if web_res.returncode != 0:
+                console.print(f"[bold red]✗ 前端构建失败（exit_code={web_res.returncode}），已中止升级。[/bold red]")
+                raise typer.Exit(code=web_res.returncode)
+            console.print(f"[bold green]✓ 前端构建完成[/bold green]（输出: [dim]{web_dir / 'dist'}[/dim]）")
 
     _, mgr = _build_daemon_manager()
     launchd_st = (
