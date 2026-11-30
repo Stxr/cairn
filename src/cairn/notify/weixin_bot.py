@@ -90,35 +90,100 @@ def _join_endpoint(base_url: str, endpoint: str) -> str:
     return urljoin(norm, endpoint.lstrip("/"))
 
 
-def format_signal_weixin_text(signal: Signal) -> str:
-    """Format a Cairn `Signal` into a clean, readable plain-text Weixin alert."""
+_STRATEGY_LABELS: dict[str, str] = {
+    "macro_all_weather": "五维宏观全天候打分卡",
+    "us_macro_all_weather": "美股五维宏观全天候",
+    "etf_flow_regime": "300ETF 宏观资金流双引擎",
+    "cross_asset_rotation": "跨资产 ETF 抗溢价动量轮动",
+    "ema_cross": "EMA 双均线交叉",
+    "rsi_reversion": "RSI + 布林带均值回归",
+    "orb_breakout": "ORB 开盘区间突破",
+    "cairn_self_test": "多通道联调测试",
+}
+
+_INDICATOR_LABELS: dict[str, tuple[str, str]] = {
+    "score": ("亮灯评分", ""),
+    "erp_pct": ("股债性价比 ERP", "%"),
+    "ERP_PCT": ("股债性价比 ERP", "%"),
+    "m1_accel_3m": ("M1 3个月加速", "%"),
+    "M1_ACCEL_3M": ("M1 3个月加速", "%"),
+    "credit_impulse": ("社融信用脉冲", "%"),
+    "CREDIT_IMPULSE": ("社融信用脉冲", "%"),
+    "cpi_ppi_scissors": ("CPI-PPI 剪刀差", "%"),
+    "CPI_PPI_SCISSORS": ("CPI-PPI 剪刀差", "%"),
+    "SMA_60": ("60日均线 SMA60", ""),
+    "ema_9": ("EMA 9", ""),
+    "ema_21": ("EMA 21", ""),
+    "vol_ratio": ("量比", "x"),
+}
+
+
+def format_weight_bar(weight_pct: float) -> str:
+    """Render a compact 5-slot visual bar for 0~100% target weight."""
+    clamped = max(0.0, min(100.0, float(weight_pct)))
+    filled = int(round(clamped / 20.0))
+    return "🟩" * filled + "⬜" * (5 - filled)
+
+
+def _format_ind_value(val: Any, suffix: str) -> str:
+    if isinstance(val, (int, float)):
+        return f"`{val}{suffix}`"
+    return f"`{val}`"
+
+
+def format_signal_weixin_text(signal: Signal, *, symbol_name: str = "") -> str:
+    """Format a Cairn `Signal` into a clean, card-like Weixin-compatible Markdown alert.
+
+    Uses only syntax natively supported by Tencent Weixin iLink clients
+    (H3 headings, bold, inline code, blockquotes, tables, horizontal rules, bullet lists).
+    """
     local_time = signal.timestamp.astimezone(SHANGHAI_TZ).strftime("%Y-%m-%d %H:%M")
-    side_emoji = "🟢 买入/加仓信号 (BUY)" if signal.side == SignalSide.BUY else "🔴 卖出/减仓信号 (SELL)"
-    timing_hint = (
-        "📅 日线(D1)收盘触发 → 建议下一交易日开盘执行"
-        if signal.period == Period.DAY
-        else f"⏱ 周期 {signal.period.value} 实时触发"
-    )
-    mode_note = "仅信号推送（A股锁定只读）" if signal.market == Market.CN else "信号提醒"
-    lines = [
-        f"【Cairn 叠石量化】{side_emoji}",
-        f"标的：{signal.symbol} ({signal.market.value})",
-        timing_hint,
-        f"参考价：{signal.price:.4f}",
-        f"策略：{signal.strategy} | {mode_note}",
+    is_buy = signal.side == SignalSide.BUY
+    side_title = "🟢 买入 / 加仓信号" if is_buy else "🔴 卖出 / 减仓信号"
+    sym_display = f"{signal.symbol} {symbol_name.strip()}" if symbol_name.strip() else signal.symbol
+    strat_label = _STRATEGY_LABELS.get(signal.strategy, signal.strategy)
+
+    if signal.period == Period.DAY:
+        action_quote = (
+            "> 📅 **日线 (D1) 收盘触发** · 建议下一个交易日开盘"
+            + ("买入 / 加仓" if is_buy else "卖出 / 减仓")
+        )
+    else:
+        action_quote = f"> ⏱ **周期 `{signal.period.value}` 实时触发** · 请结合盘面及时确认"
+
+    rows = [
+        f"| 标的 | `{sym_display}` ({signal.market.value}) |",
+        f"| 参考价 | **`{signal.price:.4f}`** |",
     ]
     if signal.target_weight is not None:
-        lines.append(f"目标仓位：{signal.target_weight * 100:.0f}%")
-    lines.append(f"触发原因：{signal.reason}")
-    if signal.indicators:
-        ind_items = [
-            f"{k}={v}"
-            for k, v in signal.indicators.items()
-            if k not in ("target_weight",)
-        ]
-        if ind_items:
-            lines.append("指标快照：" + " | ".join(ind_items[:6]))
-    lines.append(f"时间：{local_time} CST")
+        w_pct = round(signal.target_weight * 100.0, 1)
+        rows.append(f"| 目标仓位 | {format_weight_bar(w_pct)} **`{w_pct:.0f}%`** |")
+    rows.append(f"| 策略 | {strat_label} |")
+
+    lines = [
+        f"### {side_title} · {signal.symbol}",
+        "",
+        action_quote,
+        "",
+        "| 项目 | 内容 |",
+        "| :--- | :--- |",
+        *rows,
+        "",
+        "**触发说明**",
+        f"- {signal.reason}",
+    ]
+
+    ind_lines: list[str] = []
+    for k, v in signal.indicators.items():
+        if k in ("target_weight", "TARGET_WEIGHT_PCT"):
+            continue
+        label, suffix = _INDICATOR_LABELS.get(k, (k, ""))
+        ind_lines.append(f"- {label}：{_format_ind_value(v, suffix)}")
+    if ind_lines:
+        lines.extend(["", "**指标快照**", *ind_lines[:6]])
+
+    mode_note = "A股锁定只读 · 仅信号提醒" if signal.market == Market.CN else "信号提醒"
+    lines.extend(["", "---", f"Cairn 叠石量化 · `{local_time} CST` · {mode_note}"])
     return "\n".join(lines)
 
 
@@ -307,10 +372,12 @@ class WeixinNotifier(BaseNotifier):
         account_path: Path,
         *,
         client: WeixinIlinkClient | None = None,
+        symbol_name_resolver: Callable[[str], str] | None = None,
         timeout: float = 15.0,
     ) -> None:
         self.account_path = account_path
         self.client = client or WeixinIlinkClient()
+        self._symbol_name_resolver = symbol_name_resolver
         self.timeout = timeout
         self.last_error: str | None = None
 
@@ -336,7 +403,13 @@ class WeixinNotifier(BaseNotifier):
             return False
 
     async def send(self, signal: Signal) -> bool:
-        return await self.send_text_message(format_signal_weixin_text(signal))
+        sym_name = ""
+        if self._symbol_name_resolver is not None:
+            try:
+                sym_name = self._symbol_name_resolver(signal.symbol) or ""
+            except Exception:
+                sym_name = ""
+        return await self.send_text_message(format_signal_weixin_text(signal, symbol_name=sym_name))
 
 
 @dataclass

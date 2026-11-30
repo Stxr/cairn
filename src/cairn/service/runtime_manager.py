@@ -41,7 +41,7 @@ from cairn.notify.dispatcher import (
     SignalDispatcher,
 )
 from cairn.notify.lark_bot import LarkAppNotifier, LarkCommandRouter, LarkWsBot
-from cairn.notify.weixin_bot import WeixinBotManager, WeixinNotifier, load_weixin_account
+from cairn.notify.weixin_bot import WeixinBotManager, WeixinNotifier, format_weight_bar, load_weixin_account
 from cairn.notify.slash_commands import (
     CAIRN_SLASH_COMMANDS,
     LarkSlashCommandManager,
@@ -205,13 +205,29 @@ class RuntimeManager:
             )
         return None
 
+    def _resolve_symbol_display_name(self, symbol: str) -> str:
+        sym = symbol.upper().strip()
+        try:
+            names = self.state_db.get_catalog_names([sym])
+            if names.get(sym):
+                return names[sym]
+            st = self.state_db.get_static(sym)
+            if st and (st.name_zh or st.name_en):
+                return st.name_zh or st.name_en
+        except Exception:
+            pass
+        return ""
+
     def build_weixin_notifier(self) -> WeixinNotifier | None:
         s = self.auth_service.settings
         if not s.cairn_weixin_enabled:
             return None
         acct = load_weixin_account(self.weixin_account_path)
         if acct.is_connected:
-            return WeixinNotifier(self.weixin_account_path)
+            return WeixinNotifier(
+                self.weixin_account_path,
+                symbol_name_resolver=self._resolve_symbol_display_name,
+            )
         return None
 
     def build_lark_slash_command_manager(self) -> LarkSlashCommandManager | None:
@@ -777,22 +793,42 @@ class RuntimeManager:
         low = cmd.lower()
         if low in ("/help", "help", "帮助"):
             return (
-                "Cairn 叠石量化 · 微信助手\n"
-                "- /status : 查看系统与监控状态\n"
-                "- /macro  : 查看五维宏观全天候最新监听状态\n"
-                "- /ping   : 连通性测试\n"
-                "提示：每次给机器人发消息都会自动刷新微信推送会话上下文。"
+                "### 🧭 Cairn 叠石量化 · 微信助手\n\n"
+                "| 指令 | 说明 |\n"
+                "| :--- | :--- |\n"
+                "| `/macro` | 查看五维宏观全天候最新仓位与 5 盏灯状态 |\n"
+                "| `/status` | 查看监控、飞书/微信通道与监听标的 |\n"
+                "| `/ping` | 测试微信通道连通性 |\n\n"
+                "> 💡 每次发消息都会自动刷新推送会话上下文。"
             )
         if low in ("/ping", "ping", "hi", "hello", "测试", "绑定"):
-            return "Cairn 微信通道已连通！盘后五维宏观信号与实盘提醒将同步推送到此微信。"
+            return (
+                "### ✅ Cairn 微信通道已连通\n\n"
+                "> 盘后五维宏观信号与实盘买卖提醒将同步推送到此微信。\n\n"
+                "- 发送 `/macro` 查看创业板最新五维打分\n"
+                "- 发送 `/status` 查看系统运行状态"
+            )
         if low in ("/status", "status", "状态"):
             st = self.get_status()
+            watch_syms = [
+                x.strip().upper()
+                for x in self.auth_service.settings.cairn_macro_watch_symbols.split(",")
+                if x.strip()
+            ]
+            watch_labels = [
+                f"`{sym}` {self._resolve_symbol_display_name(sym)}".strip() for sym in watch_syms
+            ]
             return (
-                f"Cairn 运行状态\n"
-                f"- 实时监控：{'运行中' if st['monitor_running'] else '未启动'}\n"
-                f"- 飞书 WS：{'在线' if st['feishu_ws_running'] else '离线'}\n"
-                f"- 微信长轮询：在线\n"
-                f"- 宏观监听标的：{self.auth_service.settings.cairn_macro_watch_symbols}"
+                "### ⚙️ Cairn 叠石量化 · 运行状态\n\n"
+                "| 模块 | 状态 |\n"
+                "| :--- | :--- |\n"
+                f"| 实时监控 | {'🟢 运行中' if st['monitor_running'] else '⚪ 未启动'} |\n"
+                f"| 飞书长连接 | {'🟢 在线' if st['feishu_ws_running'] else '⚪ 离线'} |\n"
+                "| 微信通道 | 🟢 在线（长轮询） |\n"
+                f"| 宏观监听 | {', '.join(watch_labels) or '`159915.SZ`'} |\n"
+                f"| 推送过滤 | {'仅买入/加仓' if self.auth_service.settings.cairn_macro_buy_only else '买卖变动均推送'} |\n\n"
+                "---\n"
+                "发送 `/macro` 查看最新五维宏观全天候打分"
             )
         if low.startswith("/macro") or low in ("宏观", "创业板", "信号"):
             from cairn.data.tushare import MacroDataStore
@@ -804,7 +840,7 @@ class RuntimeManager:
             syms = parse_watch_symbols(self.auth_service.settings.cairn_macro_watch_symbols)
             macro_store = MacroDataStore(self.store.data_dir)
             bundle = await asyncio.to_thread(macro_store.get_macro_all_weather_bundle)
-            lines = ["【Cairn 五维宏观全天候 · 最新状态】"]
+            blocks = ["### 📊 五维宏观全天候 · D1 盘后状态"]
             for sym in syms[:5]:
                 ev = await asyncio.to_thread(
                     evaluate_macro_all_weather_symbol,
@@ -812,17 +848,45 @@ class RuntimeManager:
                     store=self.store,
                     macro_bundle=bundle,
                 )
+                sym_name = self._resolve_symbol_display_name(sym)
+                title = f"`{sym}` {sym_name}".strip()
                 if not ev.get("ok"):
-                    lines.append(f"- {sym}: {ev.get('error')}")
+                    blocks.append(f"- {title}：⚠️ {ev.get('error')}")
                     continue
+                w_pct = float(ev["target_weight_pct"])
+                ind = ev.get("indicators") or {}
                 ls = ev.get("last_signal") or {}
-                lines.append(
-                    f"- {sym} ({ev['latest_date']} 收 {ev['latest_close']})\n"
-                    f"  目标仓位: {ev['target_weight_pct']:.0f}% | "
-                    f"今日新信号: {'是' if ev['triggered_today'] else '无'}\n"
-                    f"  最近信号: {ls.get('date', '-')} {ls.get('side', '-')} {ls.get('reason', '')}"
-                )
-            return "\n".join(lines)
+                today_badge = "🔥 **今日触发新信号（建议明早开盘操作）**" if ev["triggered_today"] else "今日仓位无变动"
+                card_lines = [
+                    "",
+                    f"#### {title}",
+                    f"> {today_badge}",
+                    "",
+                    "| 项目 | 数值 |",
+                    "| :--- | :--- |",
+                    f"| 最新收盘 | `{ev['latest_date']}` · **`{ev['latest_close']:.4f}`** |",
+                    f"| 目标仓位 | {format_weight_bar(w_pct)} **`{w_pct:.0f}%`** |",
+                ]
+                if "ERP_PCT" in ind:
+                    card_lines.append(f"| 股债性价比 ERP | `{ind['ERP_PCT']:.2f}%` |")
+                if "M1_ACCEL_3M" in ind:
+                    card_lines.append(f"| M1 3个月加速 | `{ind['M1_ACCEL_3M']:+.2f}%` |")
+                if "CREDIT_IMPULSE" in ind:
+                    card_lines.append(f"| 社融信用脉冲 | `{ind['CREDIT_IMPULSE']:+.2f}%` |")
+                if "CPI_PPI_SCISSORS" in ind:
+                    card_lines.append(f"| CPI-PPI 剪刀差 | `{ind['CPI_PPI_SCISSORS']:+.2f}%` |")
+                if "SMA_60" in ind:
+                    card_lines.append(f"| 60日均线 SMA60 | `{ind['SMA_60']:.4f}` |")
+                if ls:
+                    side_icon = "🟢 BUY" if ls.get("side") == "BUY" else "🔴 SELL"
+                    card_lines.append("")
+                    card_lines.append(
+                        f"**最近信号**：`{ls.get('date')}` {side_icon} @`{ls.get('price')}`\n"
+                        f"- {ls.get('reason')}"
+                    )
+                blocks.append("\n".join(card_lines))
+            blocks.append("\n---\n📅 工作日 15:35 自动盘后巡检 · 变动时双推飞书 + 微信")
+            return "\n".join(blocks)
         return None
 
     async def start_weixin_bot(self) -> dict[str, Any]:

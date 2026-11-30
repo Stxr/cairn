@@ -179,8 +179,11 @@ async def test_weixin_qr_login_verify_polling_and_notifier(tmp_path: Path) -> No
     last_sent = fake_cli.sent[-1]
     assert last_sent["to_user_id"] == "usr_123456@im.wechat"
     assert last_sent["context_token"] == "ctx_tok_live_999"
-    assert "日线(D1)收盘触发" in last_sent["text"]
-    assert "目标仓位：80%" in format_signal_weixin_text(sig)
+    assert "日线 (D1) 收盘触发" in last_sent["text"]
+    md_preview = format_signal_weixin_text(sig, symbol_name="创业板ETF")
+    assert "### 🟢 买入 / 加仓信号 · 159915.SZ" in md_preview
+    assert "🟩🟩🟩🟩⬜ **`80%`**" in md_preview
+    assert "股债性价比 ERP" in md_preview
 
 
 def test_free_cn_macro_parsers() -> None:
