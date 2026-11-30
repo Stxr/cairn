@@ -198,8 +198,40 @@ def test_runtime_manager_single_ws_lock_and_notify_test(tmp_path: Path) -> None:
     assert r_snap.status_code == 200
     assert r_snap.json()["runtime"]["external_monitor"]["pid"] == ext_pid
 
-    # 3. Notify test works from Web API & writes to signals_log
+    # 3. Notify test works from Web API & NEVER pollutes signals_log (NotificationKind.TEST)
     r_nt = client.post("/api/monitor/notify-test", json={"symbol": "600519.SH"})
     assert r_nt.status_code == 200
     assert r_nt.json()["symbol"] == "600519.SH"
-    assert state_db.get_signal_summary()["total_signals"] == 1
+    assert r_nt.json()["kind"] == "test"
+    assert state_db.get_signal_summary()["total_signals"] == 0
+
+    # 4. Channel preferences toggle & SQLite monitor strategy CRUD
+    r_ch = client.get("/api/channels")
+    assert r_ch.status_code == 200
+    keys = {c["key"] for c in r_ch.json()["channels"]}
+    assert {"feishu", "weixin", "macos"}.issubset(keys)
+
+    r_tog = client.post("/api/channels/macos/toggle", json={"enabled": False})
+    assert r_tog.status_code == 200
+    macos_item = next(c for c in r_tog.json()["channels"] if c["key"] == "macos")
+    assert macos_item["enabled"] is False
+
+    r_create = client.post(
+        "/api/monitor/strategies",
+        json={
+            "name": "custom_macro_sz",
+            "type": "macro_all_weather",
+            "enabled": True,
+            "period": "day",
+            "symbols": ["159915.SZ"],
+            "params": {"min_lights": 2},
+            "channels": ["feishu", "weixin"],
+            "buy_only": True,
+        },
+    )
+    assert r_create.status_code == 200
+    assert any(s["name"] == "custom_macro_sz" and s["buy_only"] is True for s in r_create.json()["strategies"])
+
+    r_del = client.delete("/api/monitor/strategies/custom_macro_sz")
+    assert r_del.status_code == 200
+    assert not any(s["name"] == "custom_macro_sz" for s in r_del.json()["strategies"])

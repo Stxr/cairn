@@ -341,3 +341,77 @@ async def test_macro_signal_service_triggers_once_and_fans_out_to_feishu_and_wei
     assert r_cfg.status_code == 200
     assert r_cfg.json()["watch_symbols"] == ["159915.SZ", "399006.SZ"]
     assert r_cfg.json()["buy_only"] is True
+
+    # Unified Channels API: toggle channels dynamically in SQLite
+    r_ch = client.get("/api/channels")
+    assert r_ch.status_code == 200
+    ch_keys = [c["key"] for c in r_ch.json()["channels"]]
+    assert ch_keys == ["feishu", "weixin", "macos"]
+
+    r_tog = client.post("/api/channels/weixin/toggle", json={"enabled": False})
+    assert r_tog.status_code == 200
+    wx_ch = next(c for c in r_tog.json()["channels"] if c["key"] == "weixin")
+    assert wx_ch["enabled"] is False
+
+    # Dynamic Monitor Strategies CRUD in SQLite (no longer hardcoded to YAML)
+    r_create = client.post(
+        "/api/monitor/strategies",
+        json={
+            "name": "cyb_custom_d1",
+            "type": "macro_all_weather",
+            "enabled": True,
+            "period": "day",
+            "symbols": ["159915.SZ"],
+            "params": {"erp_threshold": 5.0},
+            "channels": ["feishu", "weixin"],
+            "buy_only": True,
+        },
+    )
+    assert r_create.status_code == 200, r_create.text
+    assert r_create.json()["strategy"]["channels"] == ["feishu", "weixin"]
+    assert r_create.json()["strategy"]["buy_only"] is True
+
+    r_list = client.get("/api/monitor/strategies")
+    assert r_list.status_code == 200
+    assert any(st["name"] == "cyb_custom_d1" for st in r_list.json()["strategies"])
+
+    r_del = client.delete("/api/monitor/strategies/cyb_custom_d1")
+    assert r_del.status_code == 200
+    assert r_del.json()["deleted"] is True
+
+
+def test_notification_channel_render_separates_test_snapshot_and_signal() -> None:
+    """Test and snapshot notifications must NEVER render as BUY/SELL trade alerts or log to signals_log."""
+    from cairn.notify.cards import build_notification_card
+    from cairn.notify.channel import NotificationKind, NotificationMessage
+    from cairn.notify.weixin_bot import render_weixin_notification_markdown
+
+    sig = Signal(
+        signal_id="sig:159915.SZ:snap",
+        strategy="macro_all_weather",
+        symbol="159915.SZ",
+        market=Market.CN,
+        period=Period.DAY,
+        side=SignalSide.BUY,
+        price=2.557,
+        timestamp=datetime(2026, 11, 30, 7, 0, tzinfo=timezone.utc),
+        reason="今日仓位维持 80% 无变动",
+        indicators={"ERP_PCT": 5.9},
+        target_weight=0.8,
+    )
+
+    snap_msg = NotificationMessage.from_signal(sig, kind=NotificationKind.SNAPSHOT, symbol_name="创业板ETF")
+    wx_snap = render_weixin_notification_markdown(snap_msg)
+    feishu_snap = build_notification_card(snap_msg)
+    assert "### 📋 盘后状态快照 · 159915.SZ" in wx_snap
+    assert "买入 / 加仓信号" not in wx_snap
+    assert feishu_snap["header"]["template"] == "blue"
+    assert "快照" in feishu_snap["header"]["title"]["content"]
+
+    test_msg = NotificationMessage.from_signal(sig, kind=NotificationKind.TEST, symbol_name="创业板ETF")
+    wx_test = render_weixin_notification_markdown(test_msg)
+    feishu_test = build_notification_card(test_msg)
+    assert "### 🧪 通道联调测试 · 159915.SZ" in wx_test
+    assert "买入 / 加仓信号" not in wx_test
+    assert feishu_test["header"]["template"] == "indigo"
+

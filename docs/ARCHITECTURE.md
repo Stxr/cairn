@@ -137,7 +137,7 @@ flowchart TB
 | :--- | :--- | :--- | :--- | :--- |
 | **Longbridge 注册与授权** | `AuthService` | `cairn auth register` + 终端拉起浏览器授权 | 弹窗**一键自动注册 + 跳转浏览器授权 + 热生效**（亦支持 Token 模式） | `/status` 查看状态 |
 | **系统全链路体检** | `AuthService.run_doctor()` | `cairn doctor` (Rich 表格) | 「连接与体检」页一键运行，可视化呈现权限包与三地探针 | `/doctor` 全链路体检卡片 + `/status` 摘要 |
-| **消息推送与双端控制** | `RuntimeManager` (`LarkAppNotifier` + `WeixinBotManager` + `MacroSignalService`) | `cairn notify-test` / `cairn weixin login\|status\|test` / `cairn ops macro-signal` | 飞书自建应用 + 原生微信 iLink 扫码通道 + D1 五维宏观全天候盘后自动巡检（`/api/weixin/*`、`/api/ops/macro-signal*`） | `/status` / `/macro` |
+| **消息推送与双端控制** | `RuntimeManager` (`NotificationChannel`：飞书 Card 2.0 / 微信 Markdown / macOS + `MacroSignalService`) | `cairn notify-test` / `cairn weixin login\|status\|test` / `cairn ops macro-signal` | 统一渠道中心（`/api/channels*` 按需勾选与凭证热更新）+ 实时监控策略 SQLite CRUD（`/api/monitor/strategies*`）+ 严格分离 `SIGNAL`/`SNAPSHOT`/`TEST`/`ALERT` 语义 | `/status` / `/macro` |
 | **行情同步与配额管理** | `DataSyncService` (`HistorySyncer` + `TushareSyncer` + `StateDatabase`) | `cairn sync --source auto\|longbridge\|tushare` / `cache` / `quota --seed` | 回测缺失自动同步 + 在线同步（支持 `auto`/`longbridge`/`tushare`）+ `/api/sync/status` + `/api/sync/tushare-config`（`TUSHARE_ENABLED` 热开关） | `/sync` / `/cache` / `/quota [seed]` |
 | **三地观察池与证券目录** | `WatchlistService` + `catalog.py` | `cairn watchlist` / `cairn catalog` | 页面管理三地观察池 + 在线证券代码检索 | `/watchlist`（兼容 `/watch`）+ `/catalog` |
 | **历史回测与参数寻优** | `BacktestEngine` + `run_parameter_grid` | `cairn backtest` + HTML 报告 | 回测工作台（K 线/指标/买卖点联动）+ 2D 参数热力图 | `/backtest <标的> [策略] [周期] [天数]` |

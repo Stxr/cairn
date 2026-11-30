@@ -62,13 +62,16 @@ from cairn.web.schemas import (
     BackupRunRequest,
     BackupScheduleRequest,
     CatalogSyncRequest,
+    ChannelToggleRequest,
     ConnectionPrefsRequest,
+    FeishuChannelConfigRequest,
     GlobalFavoritesUpdateRequest,
     GridSearchRequest,
     MacroSignalConfigRequest,
     MacroSignalRunRequest,
     MacroSignalScheduleRequest,
     MonitorStartRequest,
+    MonitorStrategyUpsertRequest,
     NotifyTestRequest,
     OAuthStartRequest,
     OpsRepairGapsRequest,
@@ -754,17 +757,9 @@ def create_app(
                 "budget": s.cairn_monthly_quota_budget,
             },
             "watchlist": watchlist,
-            "strategies": [
-                {
-                    "name": st.name,
-                    "type": st.type,
-                    "enabled": st.enabled,
-                    "period": st.period.value,
-                    "symbols": st.symbols,
-                    "params": st.params,
-                }
-                for st in strat_cfg.strategies
-            ],
+            "channels": runtime_mgr.list_channels_status(),
+            "strategies": runtime_mgr.list_monitor_strategies(),
+            "macro_signal": macro_signal_svc.get_status(),
             "summary": sig_summary,
             "signals": signals,
             "orders": orders,
@@ -2569,9 +2564,63 @@ def create_app(
     @app.post("/api/monitor/notify-test")
     async def monitor_notify_test(req: NotifyTestRequest) -> dict[str, Any]:
         try:
-            return await runtime_mgr.send_test_signal(symbol=req.symbol)
+            return await runtime_mgr.send_test_signal(symbol=req.symbol, channels=req.channels)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    # --- Unified Notification Channels (Feishu / Weixin / macOS) ---
+
+    @app.get("/api/channels")
+    async def get_channels() -> dict[str, Any]:
+        return {"channels": runtime_mgr.list_channels_status()}
+
+    @app.post("/api/channels/{channel_key}/toggle")
+    async def toggle_channel(channel_key: str, req: ChannelToggleRequest) -> dict[str, Any]:
+        try:
+            channels = runtime_mgr.set_channel_enabled(channel_key, req.enabled)
+            return {"channels": channels}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/channels/feishu/config")
+    async def update_feishu_channel_config(req: FeishuChannelConfigRequest) -> dict[str, Any]:
+        auth_svc.update_feishu_config(
+            app_id=req.app_id,
+            app_secret=req.app_secret,
+            receive_id=req.receive_id,
+            domain=req.domain,
+        )
+        return {"channels": runtime_mgr.list_channels_status()}
+
+    # --- Dynamic Monitor Strategies (SQLite CRUD) ---
+
+    @app.get("/api/monitor/strategies")
+    async def list_monitor_strategies() -> dict[str, Any]:
+        return {"strategies": runtime_mgr.list_monitor_strategies()}
+
+    @app.post("/api/monitor/strategies")
+    async def upsert_monitor_strategy(req: MonitorStrategyUpsertRequest) -> dict[str, Any]:
+        try:
+            saved = runtime_mgr.upsert_monitor_strategy(
+                name=req.name,
+                strategy_type=req.type,
+                enabled=req.enabled,
+                period=req.period,
+                symbols=req.symbols,
+                params=req.params,
+                channels=req.channels,
+                buy_only=req.buy_only,
+            )
+            return {"strategy": saved, "strategies": runtime_mgr.list_monitor_strategies()}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.delete("/api/monitor/strategies/{name}")
+    async def delete_monitor_strategy(name: str) -> dict[str, Any]:
+        deleted = runtime_mgr.delete_monitor_strategy(name)
+        if not deleted:
+            raise HTTPException(status_code=404, detail=f"未找到监控策略 '{name}'")
+        return {"deleted": True, "name": name, "strategies": runtime_mgr.list_monitor_strategies()}
 
     # --- Native Tencent Weixin iLink Channel (Zero OpenClaw dependency) ---
 
@@ -2624,6 +2673,21 @@ def create_app(
     async def ops_macro_signal_config(req: MacroSignalConfigRequest) -> dict[str, Any]:
         try:
             auth_svc.update_macro_watch_config(symbols=req.symbols, buy_only=req.buy_only)
+            # Keep primary DB `macro_all_weather` strategy in sync when legacy endpoint is called
+            db_strats = runtime_mgr.list_monitor_strategies()
+            macro_rows = [r for r in db_strats if r["type"] == "macro_all_weather"]
+            target_name = macro_rows[0]["name"] if macro_rows else "macro_all_weather_d1"
+            existing = macro_rows[0] if macro_rows else None
+            runtime_mgr.upsert_monitor_strategy(
+                name=target_name,
+                strategy_type="macro_all_weather",
+                enabled=existing["enabled"] if existing else True,
+                period="day",
+                symbols=req.symbols if req.symbols is not None else (existing["symbols"] if existing else ["159915.SZ"]),
+                params=existing["params"] if existing else {},
+                channels=existing["channels"] if existing else [],
+                buy_only=req.buy_only if req.buy_only is not None else (existing["buy_only"] if existing else False),
+            )
             return await asyncio.to_thread(macro_signal_svc.get_status)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc

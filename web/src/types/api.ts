@@ -382,6 +382,16 @@ export interface AiStatus {
   available_providers?: string[];
 }
 
+export interface NotificationChannelItem {
+  key: "feishu" | "weixin" | "macos" | "console";
+  label: string;
+  enabled: boolean;
+  ready: boolean;
+  render_format: string;
+  summary: string;
+  detail: Record<string, unknown>;
+}
+
 export interface ConfiguredStrategy {
   name: string;
   type: string;
@@ -389,6 +399,9 @@ export interface ConfiguredStrategy {
   period: Period;
   symbols: string[];
   params: Record<string, number>;
+  channels?: string[];
+  buy_only?: boolean;
+  updated_at?: string;
 }
 
 export interface StrategiesResponse {
@@ -890,7 +903,9 @@ export interface MonitorSnapshot {
     budget: number;
   };
   watchlist: WatchlistItem[];
+  channels?: NotificationChannelItem[];
   strategies: ConfiguredStrategy[];
+  macro_signal?: MacroSignalStatus;
   summary: {
     total_signals: number;
     total_orders: number;

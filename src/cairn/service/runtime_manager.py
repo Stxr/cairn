@@ -33,6 +33,7 @@ from cairn.execution.oms import OrderManager
 from cairn.execution.risk import RiskManager
 from cairn.live.quote_hub import QuoteHub
 from cairn.notify.cards import QuoteSnapshot, build_backup_card
+from cairn.notify.channel import NotificationKind, NotificationMessage
 from cairn.notify.dispatcher import (
     BaseNotifier,
     ConsoleNotifier,
@@ -41,7 +42,15 @@ from cairn.notify.dispatcher import (
     SignalDispatcher,
 )
 from cairn.notify.lark_bot import LarkAppNotifier, LarkCommandRouter, LarkWsBot
-from cairn.notify.weixin_bot import WeixinBotManager, WeixinNotifier, format_weight_bar, load_weixin_account
+from cairn.notify.weixin_bot import (
+    WeixinBotManager,
+    WeixinNotifier,
+    load_weixin_account,
+    render_weixin_help_markdown,
+    render_weixin_macro_markdown,
+    render_weixin_ping_markdown,
+    render_weixin_status_markdown,
+)
 from cairn.notify.slash_commands import (
     CAIRN_SLASH_COMMANDS,
     LarkSlashCommandManager,
@@ -265,26 +274,203 @@ class RuntimeManager:
             dry_run=dry_run,
         )
 
+    def is_channel_enabled(self, channel_key: str) -> bool:
+        """Resolve effective channel toggle (SQLite `channel_prefs` overrides `.env` defaults)."""
+        key = channel_key.strip().lower()
+        prefs = self.state_db.get_channel_prefs()
+        if key in prefs:
+            return bool(prefs[key])
+        s = self.auth_service.settings
+        if key == "console":
+            return bool(s.cairn_notify_console)
+        if key == "macos":
+            return bool(s.cairn_notify_macos)
+        if key == "weixin":
+            return bool(s.cairn_weixin_enabled)
+        if key == "feishu":
+            return True
+        return False
+
+    def set_channel_enabled(self, channel_key: str, enabled: bool) -> list[dict[str, Any]]:
+        self.state_db.set_channel_enabled(channel_key, enabled)
+        return self.list_channels_status()
+
+    def list_channels_status(self) -> list[dict[str, Any]]:
+        """Unified status view for all outbound notification channels (Feishu / Weixin / macOS)."""
+        import platform as _plat
+
+        s = self.auth_service.settings
+        wx = self.weixin_bot.get_status()
+        feishu_app_ok = bool(s.cairn_feishu_app_id.strip() and s.cairn_feishu_app_secret.strip() and s.cairn_feishu_receive_id.strip())
+        feishu_webhook_ok = bool(s.cairn_feishu_webhook_url.strip())
+        feishu_ready = feishu_app_ok or feishu_webhook_ok
+        app_id_raw = s.cairn_feishu_app_id.strip()
+        app_id_hint = (app_id_raw[:6] + "***" + app_id_raw[-4:]) if len(app_id_raw) > 10 else app_id_raw
+        recv_raw = s.cairn_feishu_receive_id.strip()
+        recv_hint = (recv_raw[:6] + "***" + recv_raw[-4:]) if len(recv_raw) > 10 else recv_raw
+
+        return [
+            {
+                "key": "feishu",
+                "label": "飞书通知",
+                "enabled": self.is_channel_enabled("feishu"),
+                "ready": feishu_ready,
+                "render_format": "飞书 Card 2.0 交互卡片",
+                "summary": (
+                    f"自建应用 {app_id_hint} · 接收人 {recv_hint}"
+                    if feishu_app_ok
+                    else ("自定义群 Webhook" if feishu_webhook_ok else "未配置飞书应用凭证")
+                ),
+                "detail": {
+                    "app_configured": bool(s.cairn_feishu_app_id.strip() and s.cairn_feishu_app_secret.strip()),
+                    "app_id_hint": app_id_hint,
+                    "receive_id_hint": recv_hint,
+                    "domain": s.cairn_feishu_domain,
+                    "ws_running": self._ws_bot is not None,
+                    "webhook_configured": feishu_webhook_ok,
+                },
+            },
+            {
+                "key": "weixin",
+                "label": "微信通知",
+                "enabled": self.is_channel_enabled("weixin"),
+                "ready": bool(wx["connected"]),
+                "render_format": "微信卡片风 Markdown",
+                "summary": (
+                    f"账号 {wx['user_id_hint'] or '已绑定'} · {'会话已激活' if wx['has_context_token'] else '待发消息激活'}"
+                    if wx["connected"]
+                    else "未扫码绑定（支持原生 iLink 扫码）"
+                ),
+                "detail": wx,
+            },
+            {
+                "key": "macos",
+                "label": "macOS 桌面通知",
+                "enabled": self.is_channel_enabled("macos"),
+                "ready": _plat.system() == "Darwin",
+                "render_format": "系统原生弹窗通知",
+                "summary": "本机 macOS 通知中心" if _plat.system() == "Darwin" else "仅 macOS 可用",
+                "detail": {"platform": _plat.system()},
+            },
+        ]
+
+    # --- Dynamic Monitor Strategies (SQLite CRUD with one-time YAML migration) ---
+
+    def ensure_monitor_strategies_seeded(self) -> list[dict[str, Any]]:
+        """Return DB strategies, automatically migrating from `strategies.yaml` + default D1 macro watch on first run."""
+        existing = self.state_db.list_monitor_strategies()
+        if existing:
+            return existing
+        seed_rows: list[dict[str, Any]] = []
+        try:
+            cfg = load_strategies_config(self.strategies_path)
+            for item in cfg.strategies:
+                seed_rows.append(
+                    {
+                        "name": item.name,
+                        "type": item.type,
+                        "enabled": item.enabled,
+                        "period": item.period.value,
+                        "symbols": list(item.symbols),
+                        "params": dict(item.params),
+                        "channels": [],
+                        "buy_only": False,
+                    }
+                )
+        except Exception:
+            pass
+        if not any(r["type"] == "macro_all_weather" for r in seed_rows):
+            watch_syms = [
+                x.strip().upper()
+                for x in self.auth_service.settings.cairn_macro_watch_symbols.replace(";", ",").split(",")
+                if x.strip()
+            ] or ["159915.SZ"]
+            seed_rows.append(
+                {
+                    "name": "macro_all_weather_d1",
+                    "type": "macro_all_weather",
+                    "enabled": True,
+                    "period": "day",
+                    "symbols": watch_syms,
+                    "params": {},
+                    "channels": [],
+                    "buy_only": bool(self.auth_service.settings.cairn_macro_buy_only),
+                }
+            )
+        self.state_db.seed_monitor_strategies_if_empty(seed_rows)
+        return self.state_db.list_monitor_strategies()
+
+    def list_monitor_strategies(self) -> list[dict[str, Any]]:
+        return self.ensure_monitor_strategies_seeded()
+
+    def upsert_monitor_strategy(
+        self,
+        *,
+        name: str,
+        strategy_type: str,
+        enabled: bool = True,
+        period: str = "1m",
+        symbols: list[str] | None = None,
+        params: dict[str, Any] | None = None,
+        channels: list[str] | None = None,
+        buy_only: bool = False,
+    ) -> dict[str, Any]:
+        self.ensure_monitor_strategies_seeded()
+        st_type = strategy_type.strip().lower()
+        if st_type not in STRATEGY_REGISTRY:
+            raise ValueError(f"未知策略类型 '{strategy_type}'，可选: {', '.join(sorted(STRATEGY_REGISTRY))}")
+        try:
+            eff_period = Period(period.strip().lower())
+        except ValueError as exc:
+            raise ValueError(f"不支持的周期 '{period}'") from exc
+        clean_syms: list[str] = []
+        for raw_s in symbols or []:
+            sym = raw_s.strip().upper()
+            if not sym:
+                continue
+            Market.from_symbol(sym)
+            clean_syms.append(sym)
+        if not clean_syms:
+            raise ValueError("请至少添加一个监听标的（如 159915.SZ / 700.HK / AAPL.US）")
+        valid_channels = {"feishu", "weixin", "macos", "console"}
+        clean_ch = [c.strip().lower() for c in (channels or []) if c.strip().lower() in valid_channels]
+        return self.state_db.upsert_monitor_strategy(
+            name=name.strip(),
+            strategy_type=st_type,
+            enabled=enabled,
+            period=eff_period.value,
+            symbols=clean_syms,
+            params=params or {},
+            channels=clean_ch,
+            buy_only=buy_only,
+        )
+
+    def delete_monitor_strategy(self, name: str) -> bool:
+        self.ensure_monitor_strategies_seeded()
+        return self.state_db.delete_monitor_strategy(name)
+
     def build_dispatcher(self) -> SignalDispatcher:
         s = self.auth_service.settings
         notifiers: list[BaseNotifier] = []
-        if s.cairn_notify_console:
+        if self.is_channel_enabled("console"):
             notifiers.append(ConsoleNotifier(self.console))
-        if s.cairn_notify_macos:
+        if self.is_channel_enabled("macos"):
             notifiers.append(MacOSNotifier())
-        lark_app = self.build_lark_app_notifier()
-        if lark_app is not None and s.cairn_feishu_receive_id.strip():
-            notifiers.append(lark_app)
-        if s.cairn_feishu_webhook_url.strip():
-            notifiers.append(
-                FeishuWebhookNotifier(
-                    webhook_url=s.cairn_feishu_webhook_url,
-                    secret=s.cairn_feishu_secret,
+        if self.is_channel_enabled("feishu"):
+            lark_app = self.build_lark_app_notifier()
+            if lark_app is not None and s.cairn_feishu_receive_id.strip():
+                notifiers.append(lark_app)
+            if s.cairn_feishu_webhook_url.strip():
+                notifiers.append(
+                    FeishuWebhookNotifier(
+                        webhook_url=s.cairn_feishu_webhook_url,
+                        secret=s.cairn_feishu_secret,
+                    )
                 )
-            )
-        wx_notifier = self.build_weixin_notifier()
-        if wx_notifier is not None:
-            notifiers.append(wx_notifier)
+        if self.is_channel_enabled("weixin"):
+            wx_notifier = self.build_weixin_notifier()
+            if wx_notifier is not None:
+                notifiers.append(wx_notifier)
         return SignalDispatcher(
             notifiers=notifiers,
             state_db=self.state_db,
@@ -327,7 +513,12 @@ class RuntimeManager:
 
     # --- Test Notification ---
 
-    async def send_test_signal(self, symbol: str = "600519.SH") -> dict[str, Any]:
+    async def send_test_signal(
+        self,
+        symbol: str = "600519.SH",
+        *,
+        channels: list[str] | None = None,
+    ) -> dict[str, Any]:
         sym = symbol.upper().strip() or "600519.SH"
         dispatcher = self.build_dispatcher()
         sig = Signal(
@@ -339,10 +530,16 @@ class RuntimeManager:
             side=SignalSide.BUY,
             price=1472.36,
             timestamp=datetime.now(timezone.utc),
-            reason="Cairn 信号推送通道联调测试（飞书自建应用 + 终端 + macOS 通知）",
+            reason="Cairn 多通道通知联调测试（非真实交易信号，仅验证各已启用渠道是否正常送达）",
             indicators={"ema_9": 1473.1, "ema_21": 1470.5, "vol_ratio": 1.45},
         )
-        outcomes = await dispatcher.dispatch(sig, force=True)
+        msg = NotificationMessage.from_signal(
+            sig,
+            kind=NotificationKind.TEST,
+            symbol_name=self._resolve_symbol_display_name(sym),
+            target_channels=channels,
+        )
+        outcomes = await dispatcher.dispatch_message(msg, force=True)
         feishu_error: str | None = None
         weixin_error: str | None = None
         for n in dispatcher.notifiers:
@@ -350,9 +547,10 @@ class RuntimeManager:
                 feishu_error = n.last_error
             if isinstance(n, WeixinNotifier) and n.last_error:
                 weixin_error = n.last_error
-        self._emit_status_event("system", f"已发送测试通知 ({sym})，回执: {outcomes}")
+        self._emit_status_event("system", f"已发送通道联调测试 ({sym})，回执: {outcomes}")
         return {
             "signal_id": sig.signal_id,
+            "kind": NotificationKind.TEST.value,
             "symbol": sym,
             "outcomes": outcomes,
             "feishu_error": feishu_error,
@@ -664,15 +862,20 @@ class RuntimeManager:
             self._acquire_lock(source=source, mode=mode)
             try:
                 uni = load_universe(self.universe_path)
-                strat_cfg = load_strategies_config(self.strategies_path)
+                db_strategies = self.list_monitor_strategies()
                 symbol_sessions = {sym: sess for sym, _, sess, _ in uni.all_symbols()}
+                # QuoteHub streams intraday bars; D1 macro strategies are evaluated post-close by MacroSignalService
                 active_strategies = [
-                    (create_strategy(item.type, name=item.name, params=item.params), item.period, item.symbols)
-                    for item in strat_cfg.strategies
-                    if item.enabled
+                    (
+                        create_strategy(item["type"], name=item["name"], params=item["params"]),
+                        Period(item["period"]),
+                        item["symbols"],
+                    )
+                    for item in db_strategies
+                    if item["enabled"] and item["period"] != Period.DAY.value and item["symbols"]
                 ]
                 if not active_strategies:
-                    raise ValueError("config/strategies.yaml 中没有处于启用状态的策略。")
+                    raise ValueError("数据库中没有处于启用状态的盘中监控策略（1m/5m/15m/1h）。")
 
                 cfg, _ = await self.auth_service.build_ws_sdk_config(
                     execution_mode=mode,
@@ -792,25 +995,17 @@ class RuntimeManager:
         cmd = text.strip()
         low = cmd.lower()
         if low in ("/help", "help", "帮助"):
-            return (
-                "### 🧭 Cairn 叠石量化 · 微信助手\n\n"
-                "| 指令 | 说明 |\n"
-                "| :--- | :--- |\n"
-                "| `/macro` | 查看五维宏观全天候最新仓位与 5 盏灯状态 |\n"
-                "| `/status` | 查看监控、飞书/微信通道与监听标的 |\n"
-                "| `/ping` | 测试微信通道连通性 |\n\n"
-                "> 💡 每次发消息都会自动刷新推送会话上下文。"
-            )
+            return render_weixin_help_markdown()
         if low in ("/ping", "ping", "hi", "hello", "测试", "绑定"):
-            return (
-                "### ✅ Cairn 微信通道已连通\n\n"
-                "> 盘后五维宏观信号与实盘买卖提醒将同步推送到此微信。\n\n"
-                "- 发送 `/macro` 查看创业板最新五维打分\n"
-                "- 发送 `/status` 查看系统运行状态"
-            )
+            return render_weixin_ping_markdown()
         if low in ("/status", "status", "状态"):
             st = self.get_status()
-            watch_syms = [
+            macro_strats = [
+                x for x in self.list_monitor_strategies() if x["enabled"] and x["type"] == "macro_all_weather"
+            ]
+            watch_syms = list(
+                dict.fromkeys(sym for ms in macro_strats for sym in ms["symbols"])
+            ) or [
                 x.strip().upper()
                 for x in self.auth_service.settings.cairn_macro_watch_symbols.split(",")
                 if x.strip()
@@ -818,17 +1013,16 @@ class RuntimeManager:
             watch_labels = [
                 f"`{sym}` {self._resolve_symbol_display_name(sym)}".strip() for sym in watch_syms
             ]
-            return (
-                "### ⚙️ Cairn 叠石量化 · 运行状态\n\n"
-                "| 模块 | 状态 |\n"
-                "| :--- | :--- |\n"
-                f"| 实时监控 | {'🟢 运行中' if st['monitor_running'] else '⚪ 未启动'} |\n"
-                f"| 飞书长连接 | {'🟢 在线' if st['feishu_ws_running'] else '⚪ 离线'} |\n"
-                "| 微信通道 | 🟢 在线（长轮询） |\n"
-                f"| 宏观监听 | {', '.join(watch_labels) or '`159915.SZ`'} |\n"
-                f"| 推送过滤 | {'仅买入/加仓' if self.auth_service.settings.cairn_macro_buy_only else '买卖变动均推送'} |\n\n"
-                "---\n"
-                "发送 `/macro` 查看最新五维宏观全天候打分"
+            buy_only_flag = (
+                all(ms["buy_only"] for ms in macro_strats)
+                if macro_strats
+                else bool(self.auth_service.settings.cairn_macro_buy_only)
+            )
+            return render_weixin_status_markdown(
+                monitor_running=bool(st["monitor_running"]),
+                feishu_ws_running=bool(st["feishu_ws_running"]),
+                watch_labels=watch_labels,
+                buy_only=buy_only_flag,
             )
         if low.startswith("/macro") or low in ("宏观", "创业板", "信号"):
             from cairn.data.tushare import MacroDataStore
@@ -837,10 +1031,15 @@ class RuntimeManager:
                 parse_watch_symbols,
             )
 
-            syms = parse_watch_symbols(self.auth_service.settings.cairn_macro_watch_symbols)
+            macro_strats = [
+                x for x in self.list_monitor_strategies() if x["enabled"] and x["type"] == "macro_all_weather"
+            ]
+            syms = list(dict.fromkeys(sym for ms in macro_strats for sym in ms["symbols"])) or parse_watch_symbols(
+                self.auth_service.settings.cairn_macro_watch_symbols
+            )
             macro_store = MacroDataStore(self.store.data_dir)
             bundle = await asyncio.to_thread(macro_store.get_macro_all_weather_bundle)
-            blocks = ["### 📊 五维宏观全天候 · D1 盘后状态"]
+            items: list[dict[str, Any]] = []
             for sym in syms[:5]:
                 ev = await asyncio.to_thread(
                     evaluate_macro_all_weather_symbol,
@@ -848,45 +1047,9 @@ class RuntimeManager:
                     store=self.store,
                     macro_bundle=bundle,
                 )
-                sym_name = self._resolve_symbol_display_name(sym)
-                title = f"`{sym}` {sym_name}".strip()
-                if not ev.get("ok"):
-                    blocks.append(f"- {title}：⚠️ {ev.get('error')}")
-                    continue
-                w_pct = float(ev["target_weight_pct"])
-                ind = ev.get("indicators") or {}
-                ls = ev.get("last_signal") or {}
-                today_badge = "🔥 **今日触发新信号（建议明早开盘操作）**" if ev["triggered_today"] else "今日仓位无变动"
-                card_lines = [
-                    "",
-                    f"#### {title}",
-                    f"> {today_badge}",
-                    "",
-                    "| 项目 | 数值 |",
-                    "| :--- | :--- |",
-                    f"| 最新收盘 | `{ev['latest_date']}` · **`{ev['latest_close']:.4f}`** |",
-                    f"| 目标仓位 | {format_weight_bar(w_pct)} **`{w_pct:.0f}%`** |",
-                ]
-                if "ERP_PCT" in ind:
-                    card_lines.append(f"| 股债性价比 ERP | `{ind['ERP_PCT']:.2f}%` |")
-                if "M1_ACCEL_3M" in ind:
-                    card_lines.append(f"| M1 3个月加速 | `{ind['M1_ACCEL_3M']:+.2f}%` |")
-                if "CREDIT_IMPULSE" in ind:
-                    card_lines.append(f"| 社融信用脉冲 | `{ind['CREDIT_IMPULSE']:+.2f}%` |")
-                if "CPI_PPI_SCISSORS" in ind:
-                    card_lines.append(f"| CPI-PPI 剪刀差 | `{ind['CPI_PPI_SCISSORS']:+.2f}%` |")
-                if "SMA_60" in ind:
-                    card_lines.append(f"| 60日均线 SMA60 | `{ind['SMA_60']:.4f}` |")
-                if ls:
-                    side_icon = "🟢 BUY" if ls.get("side") == "BUY" else "🔴 SELL"
-                    card_lines.append("")
-                    card_lines.append(
-                        f"**最近信号**：`{ls.get('date')}` {side_icon} @`{ls.get('price')}`\n"
-                        f"- {ls.get('reason')}"
-                    )
-                blocks.append("\n".join(card_lines))
-            blocks.append("\n---\n📅 工作日 15:35 自动盘后巡检 · 变动时双推飞书 + 微信")
-            return "\n".join(blocks)
+                ev["symbol_name"] = self._resolve_symbol_display_name(sym)
+                items.append(ev)
+            return render_weixin_macro_markdown(items)
         return None
 
     async def start_weixin_bot(self) -> dict[str, Any]:

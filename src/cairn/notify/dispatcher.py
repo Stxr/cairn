@@ -1,4 +1,4 @@
-"""Multi-channel signal notification dispatcher: Feishu webhook, macOS native, and Rich console."""
+"""Multi-channel notification dispatcher: Channel + Renderer abstraction over Console, macOS, Feishu, and Weixin."""
 
 from __future__ import annotations
 
@@ -9,17 +9,23 @@ import hmac
 import platform
 import subprocess
 import time
-from abc import ABC, abstractmethod
-from zoneinfo import ZoneInfo
+from typing import Any
 
 import httpx
 from rich.console import Console
 from rich.panel import Panel
 
-from cairn.core.models import Market, Signal, SignalSide
+from cairn.core.models import Market, Period, Signal, SignalSide
 from cairn.data.quota import StateDatabase
-
-SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
+from cairn.notify.channel import (
+    SHANGHAI_TZ,
+    NotificationChannel,
+    NotificationKind,
+    NotificationMessage,
+    format_weight_bar,
+    indicator_display,
+    strategy_display_name,
+)
 
 
 def compute_feishu_sign(secret: str, timestamp: int) -> str:
@@ -29,47 +35,117 @@ def compute_feishu_sign(secret: str, timestamp: int) -> str:
     return base64.b64encode(hmac_code).decode("utf-8")
 
 
-class BaseNotifier(ABC):
-    name: str = "base"
+class BaseNotifier(NotificationChannel):
+    """Backward-compatible base class for `NotificationChannel` subclasses."""
 
-    @abstractmethod
-    async def send(self, signal: Signal) -> bool:
-        """Send notification for a signal. Returns True on success."""
+    async def deliver(self, rendered: Any) -> bool:
+        raise NotImplementedError
 
 
-class ConsoleNotifier(BaseNotifier):
+class ConsoleNotifier(NotificationChannel):
     name = "console"
+    channel_key = "console"
 
     def __init__(self, console: Console | None = None) -> None:
         self.console = console or Console()
 
-    async def send(self, signal: Signal) -> bool:
-        style = "bold green" if signal.side == SignalSide.BUY else "bold red"
-        local_ts = signal.timestamp.astimezone(SHANGHAI_TZ).strftime("%Y-%m-%d %H:%M:%S CST")
-        ind_str = ", ".join(f"{k}={v}" for k, v in signal.indicators.items()) or "-"
-        body = (
-            f"[bold]{signal.symbol}[/bold] ({signal.market.value} · {signal.period.value})  "
-            f"[{style}]{signal.side.value}[/{style}] @ [bold]{signal.price:.4f}[/bold]\n"
-            f"策略: {signal.strategy} | 时间: {local_ts}\n"
-            f"原因: {signal.reason}\n"
-            f"指标: {ind_str}"
-        )
-        self.console.print(Panel(body, title="Cairn 交易信号", border_style=style))
+    def render(self, message: NotificationMessage) -> Panel:
+        local_ts = message.timestamp.astimezone(SHANGHAI_TZ).strftime("%Y-%m-%d %H:%M:%S CST")
+        sig = message.signal
+
+        if message.kind == NotificationKind.TEST:
+            border, panel_title = "cyan", "Cairn 通道联调测试（非真实信号）"
+        elif message.kind == NotificationKind.SNAPSHOT:
+            border, panel_title = "blue", "Cairn 盘后状态快照（今日无新信号）"
+        elif message.kind == NotificationKind.ALERT:
+            border = "bold red" if message.severity == "error" else "yellow"
+            panel_title = "Cairn 系统运维告警"
+        else:
+            is_buy = sig is not None and sig.side == SignalSide.BUY
+            border = "bold green" if is_buy else "bold red"
+            panel_title = "Cairn 交易信号"
+
+        lines: list[str] = []
+        if sig is not None:
+            sym_str = f"{sig.symbol} {message.symbol_name}".strip()
+            strat_cn = strategy_display_name(sig.strategy)
+            header = f"[bold]{sym_str}[/bold] ({sig.market.value} · {sig.period.value})"
+            if message.kind == NotificationKind.SIGNAL:
+                side_style = "bold green" if sig.side == SignalSide.BUY else "bold red"
+                header += f"  [{side_style}]{sig.side.value}[/{side_style}] @ [bold]{sig.price:.4f}[/bold]"
+            else:
+                header += f"  参考价 [bold]{sig.price:.4f}[/bold]"
+            lines.append(header)
+            if sig.target_weight is not None:
+                w_pct = sig.target_weight * 100.0
+                lines.append(f"目标仓位: {format_weight_bar(w_pct)} {w_pct:.0f}% | 策略: {strat_cn} | 时间: {local_ts}")
+            else:
+                lines.append(f"策略: {strat_cn} | 时间: {local_ts}")
+        else:
+            lines.append(f"[bold]{message.title}[/bold]  ({local_ts})")
+
+        lines.append(f"说明: {message.summary}")
+        for k, v in message.fields:
+            lines.append(f"{k}: {v}")
+        ind_items = [
+            f"{indicator_display(k, v)[0]}={indicator_display(k, v)[1]}"
+            for k, v in message.indicators.items()
+            if k not in ("target_weight", "TARGET_WEIGHT_PCT")
+        ]
+        if ind_items:
+            lines.append("指标: " + ", ".join(ind_items[:6]))
+
+        return Panel("\n".join(lines), title=panel_title, border_style=border)
+
+    async def deliver(self, rendered: Any) -> bool:
+        self.console.print(rendered)
         return True
 
 
-class MacOSNotifier(BaseNotifier):
+class MacOSNotifier(NotificationChannel):
     name = "macos"
+    channel_key = "macos"
 
-    async def send(self, signal: Signal) -> bool:
+    def render(self, message: NotificationMessage) -> dict[str, str]:
+        sig = message.signal
+        if message.kind == NotificationKind.TEST:
+            title = f"[测试] Cairn · {sig.symbol if sig else message.title}"
+            subtitle = "联调测试消息（非真实交易信号）"
+            sound = "Pop"
+        elif message.kind == NotificationKind.SNAPSHOT:
+            w_s = f"目标仓位 {sig.target_weight * 100:.0f}%" if sig and sig.target_weight is not None else "无新调仓"
+            title = f"[快照] Cairn · {sig.symbol if sig else message.title}"
+            subtitle = f"盘后状态快照 · {w_s}（今日无新信号）"
+            sound = "Pop"
+        elif message.kind == NotificationKind.ALERT:
+            title = f"[告警] {message.title}"
+            subtitle = "Cairn 运维告警"
+            sound = "Basso"
+        else:
+            side = sig.side.value if sig else "SIGNAL"
+            sym = sig.symbol if sig else message.title
+            title = f"Cairn {side} · {sym}"
+            subtitle = (
+                f"{strategy_display_name(sig.strategy)} @ {sig.price:.4f} ({sig.market.value})"
+                if sig
+                else message.title
+            )
+            sound = "Glass"
+        return {
+            "title": title,
+            "subtitle": subtitle,
+            "body": message.summary.replace("\n", " ")[:180],
+            "sound": sound,
+        }
+
+    async def deliver(self, rendered: Any) -> bool:
         if platform.system() != "Darwin":
             return False
-        title = f"Cairn {signal.side.value} · {signal.symbol}"
-        subtitle = f"{signal.strategy} @ {signal.price:.4f} ({signal.market.value})"
-        msg = signal.reason.replace('"', '\\"').replace("\n", " ")
-        title_esc = title.replace('"', '\\"')
-        sub_esc = subtitle.replace('"', '\\"')
-        script = f'display notification "{msg}" with title "{title_esc}" subtitle "{sub_esc}" sound name "Glass"'
+        title_esc = str(rendered["title"]).replace('"', '\\"')
+        sub_esc = str(rendered["subtitle"]).replace('"', '\\"')
+        msg_esc = str(rendered["body"]).replace('"', '\\"')
+        sound = str(rendered.get("sound") or "Glass")
+        script = f'display notification "{msg_esc}" with title "{title_esc}" subtitle "{sub_esc}" sound name "{sound}"'
         try:
             await asyncio.to_thread(
                 subprocess.run,
@@ -83,8 +159,9 @@ class MacOSNotifier(BaseNotifier):
             return False
 
 
-class FeishuWebhookNotifier(BaseNotifier):
+class FeishuWebhookNotifier(NotificationChannel):
     name = "feishu"
+    channel_key = "feishu"
 
     def __init__(self, webhook_url: str, secret: str = "", timeout: float = 10.0) -> None:
         self.webhook_url = webhook_url.strip()
@@ -92,35 +169,60 @@ class FeishuWebhookNotifier(BaseNotifier):
         self.timeout = timeout
 
     def build_payload(self, signal: Signal, now_ts: int | None = None) -> dict[str, object]:
+        return self.render(NotificationMessage.from_signal(signal, kind=NotificationKind.SIGNAL), now_ts=now_ts)
+
+    def render(self, message: NotificationMessage, *, now_ts: int | None = None) -> dict[str, object]:
         ts = now_ts if now_ts is not None else int(time.time())
-        local_time = signal.timestamp.astimezone(SHANGHAI_TZ).strftime("%Y-%m-%d %H:%M:%S CST")
-        template = "green" if signal.side == SignalSide.BUY else "red"
-        side_label = "买入信号 BUY" if signal.side == SignalSide.BUY else "卖出信号 SELL"
-        exec_note = "仅信号推送（A股锁定只读）" if signal.market == Market.CN else "信号提醒"
-        ind_lines = "\n".join(f"- **{k}**: `{v}`" for k, v in signal.indicators.items()) or "- 无"
+        local_time = message.timestamp.astimezone(SHANGHAI_TZ).strftime("%Y-%m-%d %H:%M:%S CST")
+        sig = message.signal
+
+        if message.kind == NotificationKind.TEST:
+            template, header_title = "indigo", f"[Cairn 测试] {message.title}"
+        elif message.kind == NotificationKind.SNAPSHOT:
+            template, header_title = "blue", f"[Cairn 快照] {message.title}"
+        elif message.kind == NotificationKind.ALERT:
+            template = "red" if message.severity == "error" else "orange"
+            header_title = f"[Cairn 告警] {message.title}"
+        else:
+            is_buy = sig is not None and sig.side == SignalSide.BUY
+            template = "green" if is_buy else "red"
+            side_label = "买入信号 BUY" if is_buy else "卖出信号 SELL"
+            header_title = (
+                f"[Cairn] {side_label} · {sig.symbol} ({sig.market.value})"
+                if sig
+                else f"[Cairn] {message.title}"
+            )
+
+        body_lines: list[str] = []
+        if sig is not None:
+            exec_note = "仅信号推送（A股锁定只读）" if sig.market == Market.CN else "信号提醒"
+            timing = "日线(D1)收盘触发 → 建议下个交易日开盘操作" if sig.period == Period.DAY else f"周期 `{sig.period.value}`"
+            body_lines.append(f"**参考价**: `{sig.price:.4f}`  |  **时机**: {timing}")
+            if sig.target_weight is not None:
+                w_pct = sig.target_weight * 100.0
+                body_lines.append(f"**目标仓位**: {format_weight_bar(w_pct)} **`{w_pct:.0f}%`**")
+            body_lines.append(f"**策略**: `{strategy_display_name(sig.strategy)}`  |  **模式**: {exec_note}")
+        body_lines.append(f"**时间**: `{local_time}`")
+        body_lines.append(f"**说明**: {message.summary}")
+        for k, v in message.fields:
+            body_lines.append(f"**{k}**: {v}")
+
+        ind_lines = [
+            f"- **{indicator_display(k, v)[0]}**: `{indicator_display(k, v)[1]}`"
+            for k, v in message.indicators.items()
+            if k not in ("target_weight", "TARGET_WEIGHT_PCT")
+        ]
+        if ind_lines:
+            body_lines.append("\n**指标快照**:\n" + "\n".join(ind_lines[:6]))
 
         payload: dict[str, object] = {
             "msg_type": "interactive",
             "card": {
                 "header": {
                     "template": template,
-                    "title": {
-                        "tag": "plain_text",
-                        "content": f"[Cairn] {side_label} · {signal.symbol} ({signal.market.value})",
-                    },
+                    "title": {"tag": "plain_text", "content": header_title},
                 },
-                "elements": [
-                    {
-                        "tag": "markdown",
-                        "content": (
-                            f"**触发价格**: `{signal.price:.4f}`  |  **周期**: `{signal.period.value}`\n"
-                            f"**策略**: `{signal.strategy}`  |  **模式**: {exec_note}\n"
-                            f"**K线时间**: `{local_time}`\n"
-                            f"**触发原因**: {signal.reason}\n\n"
-                            f"**指标快照**:\n{ind_lines}"
-                        ),
-                    }
-                ],
+                "elements": [{"tag": "markdown", "content": "\n".join(body_lines)}],
             },
         }
         if self.secret:
@@ -128,12 +230,11 @@ class FeishuWebhookNotifier(BaseNotifier):
             payload["sign"] = compute_feishu_sign(self.secret, ts)
         return payload
 
-    async def send(self, signal: Signal) -> bool:
+    async def deliver(self, rendered: Any) -> bool:
         if not self.webhook_url:
             return False
-        payload = self.build_payload(signal)
         async with httpx.AsyncClient(timeout=self.timeout) as client:
-            resp = await client.post(self.webhook_url, json=payload)
+            resp = await client.post(self.webhook_url, json=rendered)
             if resp.status_code != 200:
                 return False
             data = resp.json()
@@ -141,11 +242,11 @@ class FeishuWebhookNotifier(BaseNotifier):
 
 
 class SignalDispatcher:
-    """Fans out strategy signals to all enabled notifiers with cooldown deduplication & audit log."""
+    """Fans out `NotificationMessage` / `Signal` to enabled channels with cooldown & audit log."""
 
     def __init__(
         self,
-        notifiers: list[BaseNotifier],
+        notifiers: list[NotificationChannel],
         state_db: StateDatabase | None = None,
         cooldown_seconds: int = 300,
     ) -> None:
@@ -174,27 +275,59 @@ class SignalDispatcher:
         t = now if now is not None else time.monotonic()
         return last is not None and (t - last) < self.cooldown_seconds
 
-    async def dispatch(self, signal: Signal, force: bool = False) -> dict[str, bool]:
+    async def _send_to_channel(self, channel: NotificationChannel, message: NotificationMessage) -> bool:
+        # Backward compatibility for test stubs subclassing BaseNotifier and overriding only `send(signal)`
+        if type(channel).deliver is BaseNotifier.deliver and message.signal is not None:
+            return await channel.send(message.signal)
+        return await channel.send_message(message)
+
+    async def dispatch_message(
+        self,
+        message: NotificationMessage,
+        *,
+        force: bool = False,
+    ) -> dict[str, bool]:
         now = time.monotonic()
-        if not force and self.paused:
-            return {"_skipped_paused": True}
-        if not force and self.is_muted(signal.symbol, now=now):
-            return {"_skipped_muted": True}
-        if not force and self.is_in_cooldown(signal, now=now):
-            return {"_skipped_cooldown": True}
+        sig = message.signal
 
-        key = (signal.strategy, signal.symbol.upper(), signal.side.value)
-        self._last_sent[key] = now
-        if self.state_db is not None:
-            self.state_db.log_signal(signal)
+        if message.kind == NotificationKind.SIGNAL and sig is not None:
+            if not force and self.paused:
+                return {"_skipped_paused": True}
+            if not force and self.is_muted(sig.symbol, now=now):
+                return {"_skipped_muted": True}
+            if not force and self.is_in_cooldown(sig, now=now):
+                return {"_skipped_cooldown": True}
 
+            key = (sig.strategy, sig.symbol.upper(), sig.side.value)
+            self._last_sent[key] = now
+            if self.state_db is not None:
+                self.state_db.log_signal(sig)
+
+        target_set = (
+            {c.strip().lower() for c in message.target_channels if c.strip()}
+            if message.target_channels is not None
+            else None
+        )
+        selected = [
+            ch
+            for ch in self.notifiers
+            if target_set is None
+            or ch.channel_key.lower() in target_set
+            or ch.name.lower() in target_set
+        ]
         results: dict[str, bool] = {}
-        if not self.notifiers:
+        if not selected:
             return results
         outcomes = await asyncio.gather(
-            *(n.send(signal) for n in self.notifiers),
+            *(self._send_to_channel(ch, message) for ch in selected),
             return_exceptions=True,
         )
-        for notifier, outcome in zip(self.notifiers, outcomes, strict=True):
-            results[notifier.name] = bool(outcome) if not isinstance(outcome, Exception) else False
+        for ch, outcome in zip(selected, outcomes, strict=True):
+            results[ch.name] = bool(outcome) if not isinstance(outcome, Exception) else False
         return results
+
+    async def dispatch(self, signal: Signal, force: bool = False) -> dict[str, bool]:
+        return await self.dispatch_message(
+            NotificationMessage.from_signal(signal, kind=NotificationKind.SIGNAL),
+            force=force,
+        )

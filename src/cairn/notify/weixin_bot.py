@@ -23,9 +23,15 @@ from zoneinfo import ZoneInfo
 import httpx
 
 from cairn.core.models import Market, Period, Signal, SignalSide
-from cairn.notify.dispatcher import BaseNotifier
-
-SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
+from cairn.notify.channel import (
+    SHANGHAI_TZ,
+    NotificationChannel,
+    NotificationKind,
+    NotificationMessage,
+    format_weight_bar,
+    indicator_display,
+    strategy_display_name,
+)
 
 DEFAULT_WEIXIN_BASE_URL = "https://ilinkai.weixin.qq.com"
 DEFAULT_WEIXIN_BOT_TYPE = "3"
@@ -90,101 +96,166 @@ def _join_endpoint(base_url: str, endpoint: str) -> str:
     return urljoin(norm, endpoint.lstrip("/"))
 
 
-_STRATEGY_LABELS: dict[str, str] = {
-    "macro_all_weather": "五维宏观全天候打分卡",
-    "us_macro_all_weather": "美股五维宏观全天候",
-    "etf_flow_regime": "300ETF 宏观资金流双引擎",
-    "cross_asset_rotation": "跨资产 ETF 抗溢价动量轮动",
-    "ema_cross": "EMA 双均线交叉",
-    "rsi_reversion": "RSI + 布林带均值回归",
-    "orb_breakout": "ORB 开盘区间突破",
-    "cairn_self_test": "多通道联调测试",
-}
+def render_weixin_notification_markdown(message: NotificationMessage, *, fallback_symbol_name: str = "") -> str:
+    """Render any `NotificationMessage` into clean, Weixin-compatible card-style Markdown."""
+    local_time = message.timestamp.astimezone(SHANGHAI_TZ).strftime("%Y-%m-%d %H:%M")
+    sig = message.signal
+    sym_name = (message.symbol_name or fallback_symbol_name).strip()
 
-_INDICATOR_LABELS: dict[str, tuple[str, str]] = {
-    "score": ("亮灯评分", ""),
-    "erp_pct": ("股债性价比 ERP", "%"),
-    "ERP_PCT": ("股债性价比 ERP", "%"),
-    "m1_accel_3m": ("M1 3个月加速", "%"),
-    "M1_ACCEL_3M": ("M1 3个月加速", "%"),
-    "credit_impulse": ("社融信用脉冲", "%"),
-    "CREDIT_IMPULSE": ("社融信用脉冲", "%"),
-    "cpi_ppi_scissors": ("CPI-PPI 剪刀差", "%"),
-    "CPI_PPI_SCISSORS": ("CPI-PPI 剪刀差", "%"),
-    "SMA_60": ("60日均线 SMA60", ""),
-    "ema_9": ("EMA 9", ""),
-    "ema_21": ("EMA 21", ""),
-    "vol_ratio": ("量比", "x"),
-}
-
-
-def format_weight_bar(weight_pct: float) -> str:
-    """Render a compact 5-slot visual bar for 0~100% target weight."""
-    clamped = max(0.0, min(100.0, float(weight_pct)))
-    filled = int(round(clamped / 20.0))
-    return "🟩" * filled + "⬜" * (5 - filled)
-
-
-def _format_ind_value(val: Any, suffix: str) -> str:
-    if isinstance(val, (int, float)):
-        return f"`{val}{suffix}`"
-    return f"`{val}`"
-
-
-def format_signal_weixin_text(signal: Signal, *, symbol_name: str = "") -> str:
-    """Format a Cairn `Signal` into a clean, card-like Weixin-compatible Markdown alert.
-
-    Uses only syntax natively supported by Tencent Weixin iLink clients
-    (H3 headings, bold, inline code, blockquotes, tables, horizontal rules, bullet lists).
-    """
-    local_time = signal.timestamp.astimezone(SHANGHAI_TZ).strftime("%Y-%m-%d %H:%M")
-    is_buy = signal.side == SignalSide.BUY
-    side_title = "🟢 买入 / 加仓信号" if is_buy else "🔴 卖出 / 减仓信号"
-    sym_display = f"{signal.symbol} {symbol_name.strip()}" if symbol_name.strip() else signal.symbol
-    strat_label = _STRATEGY_LABELS.get(signal.strategy, signal.strategy)
-
-    if signal.period == Period.DAY:
-        action_quote = (
-            "> 📅 **日线 (D1) 收盘触发** · 建议下一个交易日开盘"
-            + ("买入 / 加仓" if is_buy else "卖出 / 减仓")
-        )
+    if message.kind == NotificationKind.TEST:
+        sym_tag = f" · {sig.symbol}" if sig else ""
+        heading = f"### 🧪 通道联调测试{sym_tag}"
+        quote_line = "> ℹ️ **这是一条联调测试消息** · 非真实交易信号，无需操作"
+    elif message.kind == NotificationKind.SNAPSHOT:
+        sym_tag = f" · {sig.symbol}" if sig else ""
+        heading = f"### 📋 盘后状态快照{sym_tag}"
+        quote_line = "> ℹ️ **今日仓位无变动（仅状态巡检快照）** · 无需加仓或减仓"
+    elif message.kind == NotificationKind.ALERT:
+        icon = "🚨" if message.severity == "error" else "⚠️"
+        heading = f"### {icon} {message.title}"
+        quote_line = "> ⚠️ **系统运维告警** · 请及时检查任务日志"
     else:
-        action_quote = f"> ⏱ **周期 `{signal.period.value}` 实时触发** · 请结合盘面及时确认"
+        is_buy = sig is not None and sig.side == SignalSide.BUY
+        side_title = "🟢 买入 / 加仓信号" if is_buy else "🔴 卖出 / 减仓信号"
+        sym_tag = f" · {sig.symbol}" if sig else ""
+        heading = f"### {side_title}{sym_tag}"
+        if sig is not None and sig.period == Period.DAY:
+            quote_line = (
+                "> 📅 **日线 (D1) 收盘触发** · 建议下一个交易日开盘"
+                + ("买入 / 加仓" if is_buy else "卖出 / 减仓")
+            )
+        elif sig is not None:
+            quote_line = f"> ⏱ **周期 `{sig.period.value}` 实时触发** · 请结合盘面及时确认"
+        else:
+            quote_line = "> 📢 策略信号提醒"
 
-    rows = [
-        f"| 标的 | `{sym_display}` ({signal.market.value}) |",
-        f"| 参考价 | **`{signal.price:.4f}`** |",
-    ]
-    if signal.target_weight is not None:
-        w_pct = round(signal.target_weight * 100.0, 1)
-        rows.append(f"| 目标仓位 | {format_weight_bar(w_pct)} **`{w_pct:.0f}%`** |")
-    rows.append(f"| 策略 | {strat_label} |")
+    rows: list[str] = []
+    if sig is not None:
+        sym_display = f"{sig.symbol} {sym_name}".strip()
+        rows.append(f"| 标的 | `{sym_display}` ({sig.market.value}) |")
+        rows.append(f"| 参考价 | **`{sig.price:.4f}`** |")
+        if sig.target_weight is not None:
+            w_pct = round(sig.target_weight * 100.0, 1)
+            rows.append(f"| 目标仓位 | {format_weight_bar(w_pct)} **`{w_pct:.0f}%`** |")
+        rows.append(f"| 策略 | {strategy_display_name(sig.strategy)} |")
+    for k, v in message.fields:
+        rows.append(f"| {k} | {v} |")
 
-    lines = [
-        f"### {side_title} · {signal.symbol}",
-        "",
-        action_quote,
-        "",
-        "| 项目 | 内容 |",
-        "| :--- | :--- |",
-        *rows,
-        "",
-        "**触发说明**",
-        f"- {signal.reason}",
-    ]
+    lines = [heading, "", quote_line]
+    if rows:
+        lines.extend(["", "| 项目 | 内容 |", "| :--- | :--- |", *rows])
+
+    section_label = "**触发说明**" if message.kind == NotificationKind.SIGNAL else "**详细信息**"
+    lines.extend(["", section_label, f"- {message.summary}"])
 
     ind_lines: list[str] = []
-    for k, v in signal.indicators.items():
+    for k, v in message.indicators.items():
         if k in ("target_weight", "TARGET_WEIGHT_PCT"):
             continue
-        label, suffix = _INDICATOR_LABELS.get(k, (k, ""))
-        ind_lines.append(f"- {label}：{_format_ind_value(v, suffix)}")
+        label, formatted_val = indicator_display(k, v)
+        ind_lines.append(f"- {label}：`{formatted_val}`")
     if ind_lines:
         lines.extend(["", "**指标快照**", *ind_lines[:6]])
 
-    mode_note = "A股锁定只读 · 仅信号提醒" if signal.market == Market.CN else "信号提醒"
+    mode_note = (
+        "A股锁定只读 · 仅信号提醒"
+        if (sig is not None and sig.market == Market.CN)
+        else "Cairn 通知通道"
+    )
     lines.extend(["", "---", f"Cairn 叠石量化 · `{local_time} CST` · {mode_note}"])
     return "\n".join(lines)
+
+
+def format_signal_weixin_text(signal: Signal, *, symbol_name: str = "") -> str:
+    """Backward-compatible wrapper rendering a trading `Signal` as Weixin Markdown."""
+    return render_weixin_notification_markdown(
+        NotificationMessage.from_signal(signal, kind=NotificationKind.SIGNAL, symbol_name=symbol_name)
+    )
+
+
+def render_weixin_help_markdown() -> str:
+    return (
+        "### 🧭 Cairn 叠石量化 · 微信助手\n\n"
+        "| 指令 | 说明 |\n"
+        "| :--- | :--- |\n"
+        "| `/macro` | 查看五维宏观全天候最新仓位与 5 盏灯状态 |\n"
+        "| `/status` | 查看监控、飞书/微信通道与监听标的 |\n"
+        "| `/ping` | 测试微信通道连通性 |\n\n"
+        "> 💡 每次发消息都会自动刷新推送会话上下文。"
+    )
+
+
+def render_weixin_ping_markdown() -> str:
+    return (
+        "### ✅ Cairn 微信通道已连通\n\n"
+        "> 盘后五维宏观信号与实盘买卖提醒将同步推送到此微信。\n\n"
+        "- 发送 `/macro` 查看创业板最新五维打分\n"
+        "- 发送 `/status` 查看系统运行状态"
+    )
+
+
+def render_weixin_status_markdown(
+    *,
+    monitor_running: bool,
+    feishu_ws_running: bool,
+    watch_labels: list[str],
+    buy_only: bool,
+) -> str:
+    return (
+        "### ⚙️ Cairn 叠石量化 · 运行状态\n\n"
+        "| 模块 | 状态 |\n"
+        "| :--- | :--- |\n"
+        f"| 实时监控 | {'🟢 运行中' if monitor_running else '⚪ 未启动'} |\n"
+        f"| 飞书长连接 | {'🟢 在线' if feishu_ws_running else '⚪ 离线'} |\n"
+        "| 微信通道 | 🟢 在线（长轮询） |\n"
+        f"| 宏观监听 | {', '.join(watch_labels) or '`159915.SZ`'} |\n"
+        f"| 推送过滤 | {'仅买入/加仓' if buy_only else '买卖变动均推送'} |\n\n"
+        "---\n"
+        "发送 `/macro` 查看最新五维宏观全天候打分"
+    )
+
+
+def render_weixin_macro_markdown(items: list[dict[str, Any]]) -> str:
+    blocks = ["### 📊 五维宏观全天候 · D1 盘后状态"]
+    for item in items:
+        sym = item["symbol"]
+        sym_name = item.get("symbol_name") or ""
+        title = f"`{sym}` {sym_name}".strip()
+        if not item.get("ok"):
+            blocks.append(f"- {title}：⚠️ {item.get('error')}")
+            continue
+        w_pct = float(item["target_weight_pct"])
+        ind = item.get("indicators") or {}
+        ls = item.get("last_signal") or {}
+        today_badge = (
+            "🔥 **今日触发新信号（建议明早开盘操作）**"
+            if item.get("triggered_today")
+            else "今日仓位无变动"
+        )
+        card_lines = [
+            "",
+            f"#### {title}",
+            f"> {today_badge}",
+            "",
+            "| 项目 | 数值 |",
+            "| :--- | :--- |",
+            f"| 最新收盘 | `{item['latest_date']}` · **`{item['latest_close']:.4f}`** |",
+            f"| 目标仓位 | {format_weight_bar(w_pct)} **`{w_pct:.0f}%`** |",
+        ]
+        for key in ("ERP_PCT", "M1_ACCEL_3M", "CREDIT_IMPULSE", "CPI_PPI_SCISSORS", "SMA_60"):
+            if key in ind:
+                lbl, val_str = indicator_display(key, ind[key])
+                card_lines.append(f"| {lbl} | `{val_str}` |")
+        if ls:
+            side_icon = "🟢 BUY" if ls.get("side") == "BUY" else "🔴 SELL"
+            card_lines.append("")
+            card_lines.append(
+                f"**最近信号**：`{ls.get('date')}` {side_icon} @`{ls.get('price')}`\n"
+                f"- {ls.get('reason')}"
+            )
+        blocks.append("\n".join(card_lines))
+    blocks.append("\n---\n📅 工作日 15:35 自动盘后巡检 · 变动时按已勾选渠道推送")
+    return "\n".join(blocks)
 
 
 @dataclass
@@ -362,10 +433,11 @@ class WeixinIlinkClient:
             return data if isinstance(data, dict) else {"ret": 0}
 
 
-class WeixinNotifier(BaseNotifier):
-    """Direct Weixin iLink notifier — reads persisted account state dynamically on each send."""
+class WeixinNotifier(NotificationChannel):
+    """Direct Weixin iLink channel — renders Weixin Markdown and delivers via iLink HTTP JSON."""
 
     name = "weixin"
+    channel_key = "weixin"
 
     def __init__(
         self,
@@ -380,6 +452,18 @@ class WeixinNotifier(BaseNotifier):
         self._symbol_name_resolver = symbol_name_resolver
         self.timeout = timeout
         self.last_error: str | None = None
+
+    def render(self, message: NotificationMessage) -> str:
+        fallback_name = ""
+        if not message.symbol_name and message.signal is not None and self._symbol_name_resolver is not None:
+            try:
+                fallback_name = self._symbol_name_resolver(message.signal.symbol) or ""
+            except Exception:
+                fallback_name = ""
+        return render_weixin_notification_markdown(message, fallback_symbol_name=fallback_name)
+
+    async def deliver(self, rendered: Any) -> bool:
+        return await self.send_text_message(str(rendered))
 
     async def send_text_message(self, text: str, *, to_user_id: str | None = None) -> bool:
         self.last_error = None
@@ -401,15 +485,6 @@ class WeixinNotifier(BaseNotifier):
         except Exception as exc:
             self.last_error = str(exc)
             return False
-
-    async def send(self, signal: Signal) -> bool:
-        sym_name = ""
-        if self._symbol_name_resolver is not None:
-            try:
-                sym_name = self._symbol_name_resolver(signal.symbol) or ""
-            except Exception:
-                sym_name = ""
-        return await self.send_text_message(format_signal_weixin_text(signal, symbol_name=sym_name))
 
 
 @dataclass

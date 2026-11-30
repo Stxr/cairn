@@ -14,6 +14,7 @@ import type {
   BarsResponse,
   CacheResponse,
   CatalogSyncResponse,
+  ConfiguredStrategy,
   Csi300EtfRatioResponse,
   DoctorReport,
   GlobalKlinePeriod,
@@ -24,6 +25,7 @@ import type {
   MacroSignalRunResponse,
   MacroSignalStatus,
   MonitorSnapshot,
+  NotificationChannelItem,
   NotifyTestResponse,
   OverviewResponse,
   OpsAlertTestResponse,
@@ -199,11 +201,56 @@ export const api = {
     requestJson<RuntimeStatus>("/api/monitor/bot/stop", {
       method: "POST",
     }),
-  sendTestNotification: (symbol = "600519.SH") =>
+  sendTestNotification: (symbol = "600519.SH", channels?: string[]) =>
     requestJson<NotifyTestResponse>("/api/monitor/notify-test", {
       method: "POST",
-      body: JSON.stringify({ symbol }),
+      body: JSON.stringify({ symbol, channels }),
     }),
+  getChannels: () => requestJson<{ channels: NotificationChannelItem[] }>("/api/channels"),
+  toggleChannel: (channelKey: string, enabled: boolean) =>
+    requestJson<{ channels: NotificationChannelItem[] }>(
+      `/api/channels/${encodeURIComponent(channelKey)}/toggle`,
+      {
+        method: "POST",
+        body: JSON.stringify({ enabled }),
+      }
+    ),
+  updateFeishuChannelConfig: (body: {
+    app_id?: string;
+    app_secret?: string;
+    receive_id?: string;
+    domain?: string;
+  }) =>
+    requestJson<{ channels: NotificationChannelItem[] }>("/api/channels/feishu/config", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  listMonitorStrategies: () =>
+    requestJson<{ strategies: ConfiguredStrategy[] }>("/api/monitor/strategies"),
+  upsertMonitorStrategy: (body: {
+    name: string;
+    type: string;
+    enabled: boolean;
+    period: string;
+    symbols: string[];
+    params: Record<string, number>;
+    channels: string[];
+    buy_only: boolean;
+  }) =>
+    requestJson<{ strategy: ConfiguredStrategy; strategies: ConfiguredStrategy[] }>(
+      "/api/monitor/strategies",
+      {
+        method: "POST",
+        body: JSON.stringify(body),
+      }
+    ),
+  deleteMonitorStrategy: (name: string) =>
+    requestJson<{ deleted: boolean; name: string; strategies: ConfiguredStrategy[] }>(
+      `/api/monitor/strategies/${encodeURIComponent(name)}`,
+      {
+        method: "DELETE",
+      }
+    ),
   getWeixinStatus: () => requestJson<WeixinStatus>("/api/weixin/status"),
   startWeixinLogin: (force = false) =>
     requestJson<WeixinStatus>("/api/weixin/login/start", {

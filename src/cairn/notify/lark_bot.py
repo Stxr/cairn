@@ -50,6 +50,7 @@ from cairn.notify.cards import (
     build_doctor_card,
     build_help_card,
     build_notice_card,
+    build_notification_card,
     build_ping_card,
     build_quota_card,
     build_quote_card,
@@ -58,6 +59,7 @@ from cairn.notify.cards import (
     build_sync_card,
     build_watchlist_card,
 )
+from cairn.notify.channel import NotificationChannel, NotificationMessage
 from cairn.notify.dispatcher import BaseNotifier, SignalDispatcher
 from cairn.notify.slash_commands import (
     CAIRN_SLASH_COMMANDS,
@@ -87,10 +89,11 @@ def infer_receive_id_type(receive_id: str, configured: str = "auto") -> str:
     return "user_id"
 
 
-class LarkAppNotifier(BaseNotifier):
-    """Outbound Feishu notifier using official `lark-oapi` Self-Built App OpenAPI."""
+class LarkAppNotifier(NotificationChannel):
+    """Outbound Feishu channel using official `lark-oapi` Self-Built App OpenAPI."""
 
     name = "feishu_app"
+    channel_key = "feishu"
 
     def __init__(
         self,
@@ -116,12 +119,21 @@ class LarkAppNotifier(BaseNotifier):
             .build()
         )
 
-    async def send(self, signal: Signal) -> bool:
+    def render(self, message: NotificationMessage) -> tuple[dict[str, Any], str | None]:
+        card = build_notification_card(message)
+        idem_uuid = (
+            hashlib.md5(message.signal.signal_id.encode("utf-8")).hexdigest()
+            if message.signal is not None
+            else None
+        )
+        return card, idem_uuid
+
+    async def deliver(self, rendered: Any) -> bool:
         if not (self.app_id and self.app_secret and self.receive_id):
             self.last_error = "Missing app_id, app_secret, or receive_id"
             return False
-        card_json = json.dumps(build_signal_card(signal), ensure_ascii=False)
-        idem_uuid = hashlib.md5(signal.signal_id.encode("utf-8")).hexdigest()
+        card, idem_uuid = rendered if isinstance(rendered, tuple) else (rendered, None)
+        card_json = json.dumps(card, ensure_ascii=False)
         return await self.send_raw(
             receive_id=self.receive_id,
             msg_type="interactive",

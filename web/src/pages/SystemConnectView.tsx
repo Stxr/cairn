@@ -5,15 +5,15 @@ import {
   AlertTriangle,
   Bell,
   CheckCircle2,
-  Clock,
   Link2,
   Loader2,
   MessageSquare,
+  Monitor,
   PlusCircle,
   QrCode,
-  RefreshCw,
   Save,
   Send,
+  Settings2,
   ShieldCheck,
   Sparkles,
   Stethoscope,
@@ -29,7 +29,7 @@ import type {
   AiStatus,
   AuthStatus,
   DoctorReport,
-  MacroSignalStatus,
+  NotificationChannelItem,
   NotifyTestResponse,
   WeixinStatus,
 } from "../types/api";
@@ -161,33 +161,35 @@ export function SystemConnectView({
   const [aiThinking, setAiThinking] = useState(aiStatus?.thinking_level ?? "medium");
   const [aiBusy, setAiBusy] = useState(false);
 
+  // Unified Notification Channels (Feishu / Weixin / macOS)
+  const [channels, setChannels] = useState<NotificationChannelItem[]>([]);
+  const [channelBusyKey, setChannelBusyKey] = useState<string | null>(null);
+
+  // Feishu inline credentials form
+  const [feishuFormOpen, setFeishuFormOpen] = useState(false);
+  const [feishuAppId, setFeishuAppId] = useState("");
+  const [feishuAppSecret, setFeishuAppSecret] = useState("");
+  const [feishuReceiveId, setFeishuReceiveId] = useState("");
+  const [feishuBusy, setFeishuBusy] = useState(false);
+
   // Native Weixin iLink channel state
   const [wxStatus, setWxStatus] = useState<WeixinStatus | null>(null);
   const [wxQrDataUrl, setWxQrDataUrl] = useState<string | null>(null);
   const [wxBusy, setWxBusy] = useState(false);
   const [wxVerifyCode, setWxVerifyCode] = useState("");
 
-  // Post-close D1 Macro All-Weather signal watcher state
-  const [macroSigStatus, setMacroSigStatus] = useState<MacroSignalStatus | null>(null);
-  const [macroWatchInput, setMacroWatchInput] = useState("159915.SZ");
-  const [macroBuyOnly, setMacroBuyOnly] = useState(false);
-  const [macroBusy, setMacroBusy] = useState(false);
-  const [macroSchedBusy, setMacroSchedBusy] = useState(false);
-
-  const loadWeixinAndMacroStatus = async () => {
+  const loadChannelsAndWeixin = async () => {
     try {
-      const [wx, ms] = await Promise.all([api.getWeixinStatus(), api.getMacroSignalStatus()]);
+      const [chRes, wx] = await Promise.all([api.getChannels(), api.getWeixinStatus()]);
+      setChannels(chRes.channels);
       setWxStatus(wx);
-      setMacroSigStatus(ms);
-      setMacroWatchInput((ms.watch_symbols ?? ["159915.SZ"]).join(", "));
-      setMacroBuyOnly(Boolean(ms.buy_only));
     } catch {
       // Ignore transient poll errors
     }
   };
 
   useEffect(() => {
-    void loadWeixinAndMacroStatus();
+    void loadChannelsAndWeixin();
   }, []);
 
   // Generate QR code locally in-browser (never sends QR URL to any third-party server)
@@ -224,6 +226,7 @@ export function SystemConnectView({
             toast.success("微信通道扫码绑定成功！", {
               description: "建议现在在微信里给机器人发一句 /status 激活推送会话",
             });
+            void loadChannelsAndWeixin();
             onDataChanged();
           }
         })
@@ -231,6 +234,39 @@ export function SystemConnectView({
     }, 1500);
     return () => window.clearInterval(timer);
   }, [wxStatus?.qr_login?.status, onDataChanged]);
+
+  const handleToggleChannel = async (key: string, enabled: boolean) => {
+    setChannelBusyKey(key);
+    try {
+      const res = await api.toggleChannel(key, enabled);
+      setChannels(res.channels);
+      toast.success(`已${enabled ? "启用" : "停用"}通知渠道：${key}`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "切换渠道开关失败");
+    } finally {
+      setChannelBusyKey(null);
+    }
+  };
+
+  const handleSaveFeishuConfig = async () => {
+    setFeishuBusy(true);
+    try {
+      const res = await api.updateFeishuChannelConfig({
+        app_id: feishuAppId.trim() || undefined,
+        app_secret: feishuAppSecret.trim() || undefined,
+        receive_id: feishuReceiveId.trim() || undefined,
+      });
+      setChannels(res.channels);
+      setFeishuAppSecret("");
+      setFeishuFormOpen(false);
+      toast.success("飞书渠道凭证已保存并热生效");
+      onDataChanged();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "保存飞书凭证失败");
+    } finally {
+      setFeishuBusy(false);
+    }
+  };
 
   const handleStartWeixinQr = async (force = false) => {
     setWxBusy(true);
@@ -265,6 +301,7 @@ export function SystemConnectView({
       const next = await api.logoutWeixin();
       setWxStatus(next);
       setWxQrDataUrl(null);
+      await loadChannelsAndWeixin();
       toast.info("已解绑微信通道");
       onDataChanged();
     } catch (err) {
@@ -274,76 +311,9 @@ export function SystemConnectView({
     }
   };
 
-  const handleSaveMacroWatchConfig = async () => {
-    const syms = macroWatchInput
-      .split(/[,\s;]+/)
-      .map((s) => s.trim().toUpperCase())
-      .filter(Boolean);
-    if (syms.length === 0) {
-      toast.warning("请至少输入一个监听标的，如 159915.SZ");
-      return;
-    }
-    setMacroBusy(true);
-    try {
-      const next = await api.updateMacroSignalConfig({ symbols: syms, buy_only: macroBuyOnly });
-      setMacroSigStatus(next);
-      toast.success("已保存五维宏观全天候监听配置", {
-        description: `标的: ${next.watch_symbols.join(", ")} · ${next.buy_only ? "仅推买入/加仓" : "买卖变动均推"}`,
-      });
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : "保存监听配置失败");
-    } finally {
-      setMacroBusy(false);
-    }
-  };
-
-  const handleRunMacroScan = async (forceNotify: boolean) => {
-    setMacroBusy(true);
-    try {
-      const res = await api.runMacroSignalScan({
-        sync_data: true,
-        refresh_macro: true,
-        notify: true,
-        force_notify: forceNotify,
-      });
-      const st = await api.getMacroSignalStatus();
-      setMacroSigStatus(st);
-      const first = res.results[0];
-      toast.success(
-        forceNotify
-          ? `已发送当前五维宏观快照（共推送 ${res.sent_count} 条）`
-          : res.sent_count > 0
-          ? `检测到新信号并已推送（${res.sent_count} 条）`
-          : "盘后巡检完成：今日仓位无新变动",
-        {
-          description: first?.ok
-            ? `${first.symbol} (${first.latest_date}) 目标仓位 ${first.target_weight_pct ?? 0}%`
-            : undefined,
-        }
-      );
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : "执行五维宏观巡检失败");
-    } finally {
-      setMacroBusy(false);
-    }
-  };
-
-  const handleToggleMacroSchedule = async (enabled: boolean) => {
-    setMacroSchedBusy(true);
-    try {
-      const res = await api.updateMacroSignalSchedule({ enabled, hour: 15, minute: 35 });
-      setMacroSigStatus(res.status);
-      toast.success(
-        enabled
-          ? "已开启工作日 15:35 盘后自动巡检（macOS launchd）"
-          : "已关闭盘后自动巡检定时任务"
-      );
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : "设置定时任务失败");
-    } finally {
-      setMacroSchedBusy(false);
-    }
-  };
+  const feishuChannel = channels.find((c) => c.key === "feishu");
+  const weixinChannel = channels.find((c) => c.key === "weixin");
+  const macosChannel = channels.find((c) => c.key === "macos");
 
   useEffect(() => {
     if (aiStatus?.model) setAiModel(aiStatus.model);
@@ -869,229 +839,250 @@ export function SystemConnectView({
         )}
       </div>
 
-      {/* Native Weixin iLink Channel & Post-Close D1 Macro All-Weather Watcher */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-        {/* Native Weixin Channel Card */}
-        <div className="rounded-xl border border-emerald-500/25 bg-[#0d1424] p-4 flex flex-col justify-between gap-3">
-          <div className="space-y-3">
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <MessageSquare className="w-4 h-4 text-emerald-400" />
-                <h3 className="text-sm font-semibold text-slate-100">微信消息通道（原生 iLink 扫码）</h3>
-              </div>
-              <span
-                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold border ${
-                  wxStatus?.connected
-                    ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/35"
-                    : "bg-slate-800/80 text-slate-400 border-slate-700"
-                }`}
-              >
-                {wxStatus?.connected ? <CheckCircle2 className="w-3 h-3" /> : <QrCode className="w-3 h-3" />}
-                {wxStatus?.connected
-                  ? wxStatus.polling
-                    ? "已绑定 · 在线"
-                    : "已绑定"
-                  : "未绑定"}
-              </span>
-            </div>
+      {/* Unified Notification Channels Center (Feishu / Weixin / macOS) */}
+      <div className="rounded-xl border border-slate-800/80 bg-[#0d1424] p-4 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Bell className="w-4 h-4 text-cyan-400" />
+            <h3 className="text-sm font-semibold text-slate-100">消息通知渠道中心（独立 Render · 按需勾选）</h3>
+          </div>
+          <span className="text-[11px] text-slate-400">
+            勾选即启用全局默认推送；也可在「实时监控」中为单条策略单独指定渠道
+          </span>
+        </div>
 
-            <p className="text-[11px] text-slate-400 leading-relaxed">
-              直连腾讯官方微信 iLink 网关（无需安装 OpenClaw），与飞书并行接收买卖信号提醒；绑定后在微信里给机器人发一句{" "}
-              <span className="font-mono-num text-emerald-300">/status</span> 或{" "}
-              <span className="font-mono-num text-emerald-300">/macro</span> 即可激活会话上下文并随时查询信号。
-            </p>
-
-            {wxStatus?.connected && (
-              <div className="grid grid-cols-2 gap-2 text-xs font-mono-num">
-                <div className="rounded-lg bg-slate-900/70 border border-slate-800 px-3 py-2">
-                  <div className="text-[10px] text-slate-500 font-sans">绑定账号</div>
-                  <div className="text-slate-200 mt-0.5">{wxStatus.user_id_hint || "已连接"}</div>
-                </div>
-                <div className="rounded-lg bg-slate-900/70 border border-slate-800 px-3 py-2">
-                  <div className="text-[10px] text-slate-500 font-sans">推送会话上下文</div>
-                  <div className={`mt-0.5 ${wxStatus.has_context_token ? "text-emerald-300" : "text-amber-300"}`}>
-                    {wxStatus.has_context_token ? "已激活" : "待微信发消息激活"}
+        <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+          {/* 1. Feishu Channel Card */}
+          <div className="rounded-xl border border-sky-500/25 bg-slate-950/50 p-4 flex flex-col justify-between gap-3">
+            <div className="space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Send className="w-4 h-4 text-sky-400" />
+                  <div>
+                    <div className="text-sm font-semibold text-slate-100">飞书通道</div>
+                    <div className="text-[10px] text-slate-500">{feishuChannel?.render_format ?? "飞书 Card 2.0 交互卡片"}</div>
                   </div>
                 </div>
+                <label className="inline-flex items-center gap-1.5 text-[11px] text-slate-200 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={feishuChannel?.enabled ?? true}
+                    disabled={channelBusyKey === "feishu"}
+                    onChange={(e) => void handleToggleChannel("feishu", e.target.checked)}
+                    className="h-4 w-4 rounded border-slate-600 bg-slate-900 accent-sky-400 cursor-pointer"
+                  />
+                  <span>{feishuChannel?.enabled ?? true ? "已启用" : "已停用"}</span>
+                </label>
               </div>
-            )}
 
-            {wxQrDataUrl && (
-              <div className="rounded-lg border border-emerald-500/30 bg-slate-900/70 p-3 flex flex-col items-center gap-2">
-                <img
-                  src={wxQrDataUrl}
-                  alt="微信扫码绑定二维码"
-                  className="w-44 h-44 rounded-lg bg-white p-1.5"
-                />
-                <div className="text-[11px] text-emerald-300 text-center">
-                  {wxStatus?.qr_login?.message || "请用手机微信扫一扫"}
+              <div className="rounded-lg bg-slate-900/70 border border-slate-800 px-3 py-2 text-[11px] space-y-1">
+                <div className="flex items-center justify-between">
+                  <span className="text-slate-400">连接状态</span>
+                  <span className={feishuChannel?.ready ? "text-emerald-300 font-semibold" : "text-amber-300"}>
+                    {feishuChannel?.ready ? "已就绪" : "待配置凭证"}
+                  </span>
                 </div>
-                {wxStatus?.qr_login?.needs_verify_code && (
-                  <div className="flex items-center gap-2 w-full max-w-xs pt-1">
-                    <input
-                      type="text"
-                      value={wxVerifyCode}
-                      onChange={(e) => setWxVerifyCode(e.target.value)}
-                      placeholder="输入微信显示的数字配对码"
-                      className="flex-1 rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100"
-                    />
+                <div className="text-slate-300 font-mono-num truncate">{feishuChannel?.summary ?? "—"}</div>
+                <div className="text-[10px] text-slate-500">
+                  飞书开放平台基于企业自建应用凭证接入（支持 Card 2.0 卡片与斜杠指令，不提供免建应用个人扫码）
+                </div>
+              </div>
+
+              {feishuFormOpen && (
+                <div className="space-y-2 rounded-lg border border-sky-500/30 bg-slate-900/70 p-2.5 text-xs">
+                  <input
+                    type="text"
+                    value={feishuAppId}
+                    onChange={(e) => setFeishuAppId(e.target.value)}
+                    placeholder="App ID (cli_xxx，留空保持不变)"
+                    className="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 text-[11px] font-mono-num text-slate-100"
+                  />
+                  <input
+                    type="password"
+                    value={feishuAppSecret}
+                    onChange={(e) => setFeishuAppSecret(e.target.value)}
+                    placeholder="App Secret（留空保持不变）"
+                    className="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 text-[11px] font-mono-num text-slate-100"
+                  />
+                  <input
+                    type="text"
+                    value={feishuReceiveId}
+                    onChange={(e) => setFeishuReceiveId(e.target.value)}
+                    placeholder="默认接收人 open_id 或 chat_id"
+                    className="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 text-[11px] font-mono-num text-slate-100"
+                  />
+                  <div className="flex justify-end gap-2">
                     <button
                       type="button"
-                      disabled={wxBusy || !wxVerifyCode.trim()}
-                      onClick={() => void handleSubmitWxVerify()}
-                      className="rounded-md bg-emerald-500 px-3 py-1.5 text-xs font-semibold text-slate-950 disabled:opacity-50 cursor-pointer"
+                      onClick={() => setFeishuFormOpen(false)}
+                      className="rounded border border-slate-700 px-2.5 py-1 text-[11px] text-slate-300 cursor-pointer"
                     >
-                      提交
+                      取消
+                    </button>
+                    <button
+                      type="button"
+                      disabled={feishuBusy}
+                      onClick={() => void handleSaveFeishuConfig()}
+                      className="inline-flex items-center gap-1 rounded bg-sky-500 px-2.5 py-1 text-[11px] font-semibold text-slate-950 cursor-pointer"
+                    >
+                      {feishuBusy ? <Loader2 className="w-3 h-3 animate-spin" /> : <Save className="w-3 h-3" />}
+                      保存热生效
                     </button>
                   </div>
-                )}
-              </div>
-            )}
+                </div>
+              )}
+            </div>
 
-            {wxStatus?.poll_error && (
-              <Alert tone="warning" compact>
-                微信通道提示：{wxStatus.poll_error}
-              </Alert>
-            )}
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              disabled={wxBusy}
-              onClick={() => void handleStartWeixinQr(true)}
-              className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-lg bg-gradient-to-r from-emerald-500 to-teal-500 px-3.5 py-2 text-xs font-semibold text-slate-950 hover:brightness-110 disabled:opacity-60 transition cursor-pointer"
+              onClick={() => setFeishuFormOpen((v) => !v)}
+              className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/15 px-3 py-2 text-xs font-medium text-sky-200 hover:bg-sky-500/25 transition cursor-pointer"
             >
-              {wxBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <QrCode className="w-3.5 h-3.5" />}
-              {wxStatus?.connected ? "重新扫码绑定微信" : "生成微信扫码二维码"}
+              <Settings2 className="w-3.5 h-3.5" />
+              {feishuFormOpen ? "收起凭证配置" : "配置飞书自建应用凭证"}
             </button>
-            {wxStatus?.connected && (
+          </div>
+
+          {/* 2. Weixin Channel Card */}
+          <div className="rounded-xl border border-emerald-500/25 bg-slate-950/50 p-4 flex flex-col justify-between gap-3">
+            <div className="space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <MessageSquare className="w-4 h-4 text-emerald-400" />
+                  <div>
+                    <div className="text-sm font-semibold text-slate-100">微信通道（原生扫码）</div>
+                    <div className="text-[10px] text-slate-500">{weixinChannel?.render_format ?? "微信卡片风 Markdown"}</div>
+                  </div>
+                </div>
+                <label className="inline-flex items-center gap-1.5 text-[11px] text-slate-200 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={weixinChannel?.enabled ?? true}
+                    disabled={channelBusyKey === "weixin"}
+                    onChange={(e) => void handleToggleChannel("weixin", e.target.checked)}
+                    className="h-4 w-4 rounded border-slate-600 bg-slate-900 accent-emerald-400 cursor-pointer"
+                  />
+                  <span>{weixinChannel?.enabled ?? true ? "已启用" : "已停用"}</span>
+                </label>
+              </div>
+
+              <div className="rounded-lg bg-slate-900/70 border border-slate-800 px-3 py-2 text-[11px] space-y-1">
+                <div className="flex items-center justify-between">
+                  <span className="text-slate-400">绑定状态</span>
+                  <span className={wxStatus?.connected ? "text-emerald-300 font-semibold" : "text-amber-300"}>
+                    {wxStatus?.connected ? (wxStatus.polling ? "已绑定 · 在线" : "已绑定") : "未扫码绑定"}
+                  </span>
+                </div>
+                <div className="text-slate-300 font-mono-num truncate">
+                  {wxStatus?.connected
+                    ? `${wxStatus.user_id_hint || "已连接"} · ${wxStatus.has_context_token ? "会话已激活" : "发 /status 激活"}`
+                    : "直连腾讯 iLink 协议，无需 OpenClaw"}
+                </div>
+              </div>
+
+              {wxQrDataUrl && (
+                <div className="rounded-lg border border-emerald-500/30 bg-slate-900/70 p-2.5 flex flex-col items-center gap-2">
+                  <img src={wxQrDataUrl} alt="微信扫码绑定二维码" className="w-40 h-40 rounded-lg bg-white p-1.5" />
+                  <div className="text-[11px] text-emerald-300 text-center">
+                    {wxStatus?.qr_login?.message || "请用手机微信扫一扫"}
+                  </div>
+                  {wxStatus?.qr_login?.needs_verify_code && (
+                    <div className="flex items-center gap-1.5 w-full pt-1">
+                      <input
+                        type="text"
+                        value={wxVerifyCode}
+                        onChange={(e) => setWxVerifyCode(e.target.value)}
+                        placeholder="输入手机显示的数字配对码"
+                        className="flex-1 rounded border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-slate-100"
+                      />
+                      <button
+                        type="button"
+                        disabled={wxBusy || !wxVerifyCode.trim()}
+                        onClick={() => void handleSubmitWxVerify()}
+                        className="rounded bg-emerald-500 px-2.5 py-1 text-xs font-semibold text-slate-950 disabled:opacity-50 cursor-pointer"
+                      >
+                        提交
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {wxStatus?.poll_error && (
+                <Alert tone="warning" compact>
+                  {wxStatus.poll_error}
+                </Alert>
+              )}
+            </div>
+
+            <div className="flex items-center gap-2">
               <button
                 type="button"
                 disabled={wxBusy}
-                onClick={() => void handleLogoutWeixin()}
-                className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-slate-300 hover:border-rose-500/50 hover:text-rose-300 transition cursor-pointer"
+                onClick={() => void handleStartWeixinQr(true)}
+                className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-lg bg-gradient-to-r from-emerald-500 to-teal-500 px-3 py-2 text-xs font-semibold text-slate-950 hover:brightness-110 disabled:opacity-60 transition cursor-pointer"
               >
-                <Unlink className="w-3.5 h-3.5" />
-                解绑
+                {wxBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <QrCode className="w-3.5 h-3.5" />}
+                {wxStatus?.connected ? "重新扫码绑定" : "生成微信二维码"}
               </button>
-            )}
+              {wxStatus?.connected && (
+                <button
+                  type="button"
+                  disabled={wxBusy}
+                  onClick={() => void handleLogoutWeixin()}
+                  className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-2 text-xs text-slate-300 hover:border-rose-500/50 hover:text-rose-300 transition cursor-pointer"
+                >
+                  <Unlink className="w-3.5 h-3.5" />
+                  解绑
+                </button>
+              )}
+            </div>
           </div>
-        </div>
 
-        {/* Post-Close D1 Macro All-Weather Watcher Card */}
-        <div className="rounded-xl border border-cyan-500/25 bg-[#0d1424] p-4 flex flex-col justify-between gap-3">
-          <div className="space-y-3">
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <Clock className="w-4 h-4 text-cyan-400" />
-                <h3 className="text-sm font-semibold text-slate-100">五维宏观全天候 · D1 盘后信号监听</h3>
-              </div>
-              <span
-                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold border ${
-                  macroSigStatus?.schedule?.loaded
-                    ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/35"
-                    : "bg-slate-800/80 text-slate-400 border-slate-700"
-                }`}
-              >
-                {macroSigStatus?.schedule?.loaded
-                  ? `定时已开启 · 工作日 ${String(macroSigStatus.schedule.hour).padStart(2, "0")}:${String(
-                      macroSigStatus.schedule.minute
-                    ).padStart(2, "0")}`
-                  : "未开启定时"}
-              </span>
-            </div>
-
-            <p className="text-[11px] text-slate-400 leading-relaxed">
-              每个交易日收盘后自动刷新日线与免费公开宏观数据（国债/沪深300 PE/M1/CPI/PPI），当目标仓位发生变化时立刻双推
-              <strong className="text-slate-200"> 飞书 + 微信</strong>（今天收盘收信号 → 明天开盘操作）。
-            </p>
-
-            <div className="flex flex-wrap items-center gap-2">
-              <input
-                type="text"
-                value={macroWatchInput}
-                onChange={(e) => setMacroWatchInput(e.target.value)}
-                placeholder="如 159915.SZ, 399006.SZ"
-                className="flex-1 min-w-[160px] rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs font-mono-num text-slate-100"
-              />
-              <label className="inline-flex items-center gap-1.5 text-[11px] text-slate-300 cursor-pointer select-none">
-                <input
-                  type="checkbox"
-                  checked={macroBuyOnly}
-                  onChange={(e) => setMacroBuyOnly(e.target.checked)}
-                  className="h-3.5 w-3.5 rounded border-slate-600 bg-slate-900 accent-cyan-400 cursor-pointer"
-                />
-                仅推买入/加仓
-              </label>
-              <button
-                type="button"
-                disabled={macroBusy}
-                onClick={() => void handleSaveMacroWatchConfig()}
-                className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-200 hover:border-cyan-500/50 cursor-pointer"
-              >
-                <Save className="w-3.5 h-3.5" />
-                保存
-              </button>
-            </div>
-
-            {macroSigStatus && macroSigStatus.last_results.length > 0 && (
-              <div className="space-y-1.5">
-                {macroSigStatus.last_results.map((r) => (
-                  <div
-                    key={r.symbol}
-                    className="rounded-lg border border-slate-800 bg-slate-900/60 px-3 py-2 text-[11px] space-y-0.5"
-                  >
-                    <div className="flex items-center justify-between font-mono-num">
-                      <span className="font-semibold text-slate-100">
-                        {r.symbol} {symbolNames?.[r.symbol] ? `· ${symbolNames[r.symbol]}` : ""}
-                      </span>
-                      <span className="text-cyan-300">
-                        目标仓位 {r.target_weight_pct ?? 0}% · {r.latest_date ?? "-"}
-                      </span>
-                    </div>
-                    {r.last_signal && (
-                      <div className="text-slate-400 truncate" title={r.last_signal.reason}>
-                        最近信号：{r.last_signal.date} {r.last_signal.side} @{r.last_signal.price} · {r.last_signal.reason}
-                      </div>
-                    )}
+          {/* 3. macOS Desktop Notification Channel Card */}
+          <div className="rounded-xl border border-slate-700/70 bg-slate-950/50 p-4 flex flex-col justify-between gap-3">
+            <div className="space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Monitor className="w-4 h-4 text-slate-300" />
+                  <div>
+                    <div className="text-sm font-semibold text-slate-100">macOS 桌面通知</div>
+                    <div className="text-[10px] text-slate-500">{macosChannel?.render_format ?? "系统原生弹窗通知"}</div>
                   </div>
-                ))}
+                </div>
+                <label className="inline-flex items-center gap-1.5 text-[11px] text-slate-200 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={macosChannel?.enabled ?? true}
+                    disabled={channelBusyKey === "macos"}
+                    onChange={(e) => void handleToggleChannel("macos", e.target.checked)}
+                    className="h-4 w-4 rounded border-slate-600 bg-slate-900 accent-cyan-400 cursor-pointer"
+                  />
+                  <span>{macosChannel?.enabled ?? true ? "已启用" : "已停用"}</span>
+                </label>
               </div>
-            )}
-          </div>
 
-          <div className="flex flex-wrap items-center gap-2">
+              <div className="rounded-lg bg-slate-900/70 border border-slate-800 px-3 py-2 text-[11px] space-y-1">
+                <div className="flex items-center justify-between">
+                  <span className="text-slate-400">运行环境</span>
+                  <span className={macosChannel?.ready ? "text-emerald-300 font-semibold" : "text-slate-400"}>
+                    {macosChannel?.ready ? "本机可用" : "非 macOS 环境"}
+                  </span>
+                </div>
+                <div className="text-slate-400">
+                  支持清晰区分「🧪 测试 / 📋 快照 / 🟢 买入 / 🔴 卖出 / ⚠️ 告警」不同音效与标题前缀。
+                </div>
+              </div>
+            </div>
+
             <button
               type="button"
-              disabled={macroBusy}
-              onClick={() => void handleRunMacroScan(false)}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-cyan-500/20 border border-cyan-500/40 px-3 py-2 text-xs font-medium text-cyan-200 hover:bg-cyan-500/30 disabled:opacity-50 transition cursor-pointer"
+              disabled={notifyBusy}
+              onClick={() => void handleNotifyTest()}
+              className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg border border-cyan-500/40 bg-cyan-500/15 px-3 py-2 text-xs font-medium text-cyan-200 hover:bg-cyan-500/25 disabled:opacity-50 transition cursor-pointer"
             >
-              {macroBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
-              立即巡检
-            </button>
-            <button
-              type="button"
-              disabled={macroBusy}
-              onClick={() => void handleRunMacroScan(true)}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-slate-200 hover:border-emerald-500/50 hover:text-emerald-200 disabled:opacity-50 transition cursor-pointer"
-            >
-              <Send className="w-3.5 h-3.5" />
-              发当前快照（测试飞书+微信）
-            </button>
-            <button
-              type="button"
-              disabled={macroSchedBusy}
-              onClick={() => void handleToggleMacroSchedule(!macroSigStatus?.schedule?.loaded)}
-              className={`ml-auto inline-flex items-center gap-1.5 rounded-lg px-3 py-2 text-xs font-semibold transition cursor-pointer ${
-                macroSigStatus?.schedule?.loaded
-                  ? "border border-amber-500/40 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25"
-                  : "bg-gradient-to-r from-cyan-500 to-emerald-500 text-slate-950 hover:brightness-110"
-              }`}
-            >
-              {macroSchedBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Clock className="w-3.5 h-3.5" />}
-              {macroSigStatus?.schedule?.loaded ? "关闭 15:35 定时" : "开启工作日 15:35 自动巡检"}
+              {notifyBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Send className="w-3.5 h-3.5" />}
+              向已勾选渠道发一条联调测试
             </button>
           </div>
         </div>

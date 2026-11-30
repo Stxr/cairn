@@ -168,6 +168,7 @@ class MonitorStartRequest(BaseModel):
 
 class NotifyTestRequest(BaseModel):
     symbol: str = Field(default="600519.SH", min_length=3)
+    channels: list[str] | None = Field(default=None, description="可选限定测试渠道列表，如 ['feishu', 'weixin']")
 
 
 class AiAnalyzeRequest(BaseModel):
@@ -222,6 +223,28 @@ class MacroSignalScheduleRequest(BaseModel):
     enabled: bool = Field(..., description="是否开启工作日盘后自动扫描（macOS launchd）")
     hour: int = Field(default=15, ge=0, le=23)
     minute: int = Field(default=35, ge=0, le=59)
+
+
+class ChannelToggleRequest(BaseModel):
+    enabled: bool = Field(..., description="是否启用该通知渠道")
+
+
+class FeishuChannelConfigRequest(BaseModel):
+    app_id: str | None = Field(default=None, description="飞书自建应用 App ID")
+    app_secret: str | None = Field(default=None, description="飞书自建应用 App Secret（留空保持不变）")
+    receive_id: str | None = Field(default=None, description="默认推送目标 open_id 或 chat_id")
+    domain: str | None = Field(default=None, description="feishu | lark")
+
+
+class MonitorStrategyUpsertRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=80, description="策略实例唯一名称，如 macro_all_weather_cyb")
+    type: str = Field(..., min_length=1, description="策略类型 key，如 macro_all_weather / ema_cross")
+    enabled: bool = Field(default=True)
+    period: str = Field(default="1m", description="监控周期: 1m | 5m | 15m | 1h | day")
+    symbols: list[str] = Field(..., min_length=1, description="监听标的列表")
+    params: dict[str, Any] = Field(default_factory=dict)
+    channels: list[str] = Field(default_factory=list, description="推送渠道白名单（留空跟随全局已启用渠道）")
+    buy_only: bool = Field(default=False, description="仅推送买入/加仓信号")
 
 
 class WatchlistAddRequest(BaseModel):

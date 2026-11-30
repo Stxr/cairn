@@ -374,6 +374,32 @@ class AuthService:
             return self.reload_settings()
         return self.settings
 
+    def update_feishu_config(
+        self,
+        *,
+        app_id: str | None = None,
+        app_secret: str | None = None,
+        receive_id: str | None = None,
+        domain: str | None = None,
+    ) -> dict[str, Any]:
+        """Persist Feishu Self-Built App credentials to `.env` and hot-reload settings."""
+        updates: dict[str, str] = {}
+        if app_id is not None and app_id.strip():
+            updates["CAIRN_FEISHU_APP_ID"] = app_id.strip()
+        if app_secret is not None and app_secret.strip():
+            updates["CAIRN_FEISHU_APP_SECRET"] = app_secret.strip()
+        if receive_id is not None:
+            updates["CAIRN_FEISHU_RECEIVE_ID"] = receive_id.strip()
+        if domain is not None and domain.strip().lower() in ("feishu", "lark"):
+            updates["CAIRN_FEISHU_DOMAIN"] = domain.strip().lower()
+        if updates:
+            persist_env_vars(self.env_path, updates)
+            for k, v in updates.items():
+                if k in os.environ:
+                    os.environ[k] = v
+            self.reload_settings()
+        return self.get_status()
+
     def update_ai_config(
         self,
         *,

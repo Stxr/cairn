@@ -127,6 +127,7 @@ pnpm --dir web dev
 ### 📡 实盘与信号
 7. **实时监控看板（Live Monitor）**
    - 支持**网页一键启动 / 停止 `QuoteHub` 实时监控**（安全锁定 `SIGNAL_ONLY`）与**飞书 WS 机器人**，内置 `data/.monitor.lock` 跨进程单 WebSocket 防冲突锁（如终端已跑 `cairn monitor`，自动切换为只读实时观测）。
+   - **SQLite 动态监控策略 CRUD + 五维宏观全天候 D1 盘后巡检**：所有盘中与 D1 监控策略统一持久化于 SQLite `monitor_strategies`（首次启动自动从 `config/strategies.yaml` 一次性迁移并补齐默认 `macro_all_weather_d1`），支持在界面动态新增、编辑、启停、删除策略，按策略自定义标的、周期、参数、推送渠道（可独立勾选飞书/微信/macOS）及仅推买入开关；顶部可直接按勾选开关全局通知渠道并触发盘后巡检或发送**当前状态快照（不污染实盘信号表）**。
    - 内置**三地观察池管理条**（基于统一 `WatchlistService`），支持按名称/代码**多选自动补全批量添加**与**统一批量管理模式**（单列全选 / 筛选后全选 / 一键选无缓存 / 跨市场勾选 + 批量移除，保留单行快捷移除），原子写入 `universe.yaml` 并强制 A 股只读，与 CLI `cairn watchlist`、飞书 `/watch` 三端完全同步。
    - 通过 SSE（`/api/monitor/stream`，默认 3 秒间隔）持续推送最新快照、三地观察池最新价与**实时确认 K 线 / 系统事件流**；点击任意历史信号可一键跳转 K 线复盘。
 
@@ -135,7 +136,8 @@ pnpm --dir web dev
    - 内置「在线增量同步」工具条，支持按中文简称 / 英文 / 代码多标的自动补全，支持 7 天 / 15 天 / 30 天 / 90 天 / 1 年 / 3 年 / 8 年及自定义日期区间回补。
    - 内置「三地名称目录」一键同步与**Google Drive 云端自动备份状态/定时调度**，展示 `sync_coverage` 本地确定性缓存水位线、Parquet Zstd 磁盘占用与当月免费独立标的配额账本（`used / 380`），并支持一键跳转「大盘与历史研究」或「单标的回测」。
 9. **连接与体检（System & Doctor）**
-   - 管理 Longbridge 连接状态（OAuth 2.0 一键注册授权 / Token 凭证切换 / `cn|hk|global` 节点热切换）、运行全链路 **Doctor 系统体检**、推送通道联调（`notify-test`）与外部已查标的月度配额补登（`quota seed`）。
+   - 管理 Longbridge 连接状态（OAuth 2.0 一键注册授权 / Token 凭证切换 / `cn|hk|global` 节点热切换）、Tushare 启用开关、运行全链路 **Doctor 系统体检**与外部已查标的月度配额补登（`quota seed`）。
+   - 统一**通知渠道管理中心**（飞书自建应用凭证配置与 Card 2.0 渲染、微信原生 iLink 扫码绑定与卡片风 Markdown 渲染、macOS 原生桌面通知），支持逐渠道勾选启停与发送独立标识的**通道联调测试**（严格区分于真实买卖信号，不写入 `signals_log`）。
 
 ---
 
@@ -179,10 +181,12 @@ pnpm --dir web dev
 | `POST /api/backtest/batch` | 同策略多自选标的横向回测对比择优（支持 `auto_sync=true` 与多指标排序） |
 | `POST /api/backtest/grid` | 1D/2D 参数网格寻优与热力图数据（支持 `auto_sync=true`） |
 | `GET /api/watchlist` / `POST /api/watchlist` / `POST /api/watchlist/batch` / `POST /api/watchlist/batch-remove` / `DELETE /api/watchlist/{symbol}` | 查询、单个或批量添加/移除三地观察池（原子写入 `universe.yaml`，共享 `WatchlistService`） |
-| `GET /api/monitor/snapshot` / `GET /api/monitor/stream` | 实时监控看板快照与 SSE 推送流（含运行态与实时日志流） |
+| `GET /api/channels` / `POST /api/channels/{channel_key}/toggle` / `POST /api/channels/feishu/config` | 统一查询通知渠道状态（飞书/微信/macOS 及其 Render 格式）、勾选启停渠道、在线保存飞书自建应用凭证 |
+| `GET /api/monitor/strategies` / `POST /api/monitor/strategies` / `DELETE /api/monitor/strategies/{name}` | SQLite 监控策略动态 CRUD（支持盘中与 D1 策略、按策略配置目标渠道与仅推买入） |
+| `GET /api/monitor/snapshot` / `GET /api/monitor/stream` | 实时监控看板快照与 SSE 推送流（含运行态、渠道状态、SQLite 策略、D1 宏观状态与实时日志流） |
 | `POST /api/monitor/start` / `POST /api/monitor/stop` | 启停 `QuoteHub` 单长连接监控（Web 强制锁定 `SIGNAL_ONLY`） |
 | `POST /api/monitor/bot/start` / `POST /api/monitor/bot/stop` | 独立启停飞书 WebSocket 长连接机器人 |
-| `POST /api/monitor/notify-test` | 发送测试信号验证全推送通道并返回回执 |
+| `POST /api/monitor/notify-test` | 发送带 `NotificationKind.TEST` 标识的通道联调测试（不写入 `signals_log`，支持指定 `channels`） |
 | `GET /api/backup/status` / `POST /api/backup/run` / `POST /api/backup/schedule` | 查询 Google Drive 备份与 30T 容量状态、后台触发 SQLite WAL 热快照 + Parquet 增量备份、启停 macOS `launchd` 纯脚本定时同步（0 AI） |
 
 > **安全边界**：Web 服务默认监听 `0.0.0.0:8787` 以便局域网多设备访问（如需仅限本机，请传 `--host 127.0.0.1`）。所有 Web API **绝不返回**任何 Token、App Secret、Member ID 或 Webhook 密钥，也不暴露直接下单接口（实时监控在 Web 端强制锁定 `SIGNAL_ONLY`）。

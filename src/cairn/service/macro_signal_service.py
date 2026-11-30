@@ -24,6 +24,7 @@ from cairn.data.cn_macro_free import refresh_cn_macro_free
 from cairn.data.quota import StateDatabase
 from cairn.data.storage import MARKET_TIMEZONES, MarketDataStore
 from cairn.data.tushare import MacroDataStore
+from cairn.notify.channel import NotificationKind, NotificationMessage
 from cairn.service.data_sync_service import DataSource, DataSyncService
 from cairn.service.runtime_manager import RuntimeManager
 from cairn.strategy.base import StrategyContext
@@ -148,16 +149,29 @@ class MacroSignalService:
         tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
         os.replace(tmp, self.state_path)
 
+    def _active_db_macro_strategies(self) -> list[dict[str, Any]]:
+        rows = self.runtime_manager.list_monitor_strategies()
+        return [
+            r
+            for r in rows
+            if r.get("enabled") and r.get("type") == "macro_all_weather" and r.get("symbols")
+        ]
+
     def watch_symbols(self) -> list[str]:
+        db_strats = self._active_db_macro_strategies()
+        if db_strats:
+            return list(dict.fromkeys(sym for st in db_strats for sym in st["symbols"]))
         s = self.runtime_manager.auth_service.settings
         return parse_watch_symbols(s.cairn_macro_watch_symbols)
 
     def get_status(self) -> dict[str, Any]:
         st = self._load_state()
         s = self.runtime_manager.auth_service.settings
+        db_strats = self._active_db_macro_strategies()
+        eff_buy_only = all(bool(r.get("buy_only")) for r in db_strats) if db_strats else bool(s.cairn_macro_buy_only)
         return {
             "watch_symbols": self.watch_symbols(),
-            "buy_only": bool(s.cairn_macro_buy_only),
+            "buy_only": eff_buy_only,
             "last_run_at": st.get("last_run_at"),
             "last_macro_refresh": st.get("last_macro_refresh"),
             "last_results": st.get("last_results") or [],
@@ -176,8 +190,34 @@ class MacroSignalService:
     ) -> dict[str, Any]:
         """Refresh latest D1 bars + free CN macro data, evaluate MacroAllWeather, and dispatch alerts."""
         s = self.runtime_manager.auth_service.settings
-        eff_symbols = [x.strip().upper() for x in symbols if x.strip()] if symbols else self.watch_symbols()
-        eff_buy_only = bool(s.cairn_macro_buy_only) if buy_only is None else bool(buy_only)
+        db_strats = self._active_db_macro_strategies()
+
+        # Build evaluation jobs: (sym, params, buy_only, target_channels)
+        jobs: list[tuple[str, dict[str, Any], bool, list[str] | None]] = []
+        if symbols:
+            eff_buy_only_default = bool(s.cairn_macro_buy_only) if buy_only is None else bool(buy_only)
+            for raw in symbols:
+                clean = raw.strip().upper()
+                if clean:
+                    jobs.append((clean, {}, eff_buy_only_default, None))
+        elif db_strats:
+            seen_syms: set[str] = set()
+            for st_row in db_strats:
+                row_buy_only = bool(st_row.get("buy_only")) if buy_only is None else bool(buy_only)
+                row_channels = list(st_row.get("channels") or []) or None
+                row_params = dict(st_row.get("params") or {})
+                for sym in st_row["symbols"]:
+                    if sym in seen_syms:
+                        continue
+                    seen_syms.add(sym)
+                    jobs.append((sym, row_params, row_buy_only, row_channels))
+        else:
+            eff_buy_only_default = bool(s.cairn_macro_buy_only) if buy_only is None else bool(buy_only)
+            for sym in parse_watch_symbols(s.cairn_macro_watch_symbols):
+                jobs.append((sym, {}, eff_buy_only_default, None))
+
+        eff_symbols = [j[0] for j in jobs]
+        eff_buy_only = all(j[2] for j in jobs) if jobs else bool(s.cairn_macro_buy_only)
 
         macro_refresh: dict[str, Any] = {"skipped": not refresh_macro}
         if refresh_macro:
@@ -213,28 +253,30 @@ class MacroSignalService:
         results_summary: list[dict[str, Any]] = []
         sent_count = 0
 
-        for sym in eff_symbols:
+        for sym, row_params, row_buy_only, row_channels in jobs:
             eval_res = await asyncio.to_thread(
                 evaluate_macro_all_weather_symbol,
                 symbol=sym,
                 store=self.store,
                 macro_bundle=bundle,
+                params=row_params,
             )
             sig: Signal | None = eval_res.pop("signal", None)
             dispatched_outcomes: dict[str, bool] = {}
             skipped_reason: str | None = None
+            sym_name = self.runtime_manager._resolve_symbol_display_name(sym)
 
             if eval_res.get("ok") and notify and dispatcher is not None:
                 signal_to_send = sig
-                is_force_snapshot = False
+                msg_kind = NotificationKind.SIGNAL
                 if signal_to_send is None and force_notify:
-                    # Send an immediate status preview signal for channel verification
-                    is_force_snapshot = True
+                    # Distinct SNAPSHOT notification — never mislabeled as a BUY signal or logged to signals_log
+                    msg_kind = NotificationKind.SNAPSHOT
                     latest_dt = datetime.now(timezone.utc)
                     w_pct = float(eval_res.get("target_weight_pct") or 0.0)
                     last_s = eval_res.get("last_signal") or {}
                     signal_to_send = Signal(
-                        signal_id=f"macro_aw_preview:{sym}:{int(latest_dt.timestamp())}",
+                        signal_id=f"macro_aw_snapshot:{sym}:{int(latest_dt.timestamp())}",
                         strategy="macro_all_weather",
                         symbol=sym,
                         market=Market.from_symbol(sym),
@@ -243,9 +285,9 @@ class MacroSignalService:
                         price=float(eval_res.get("latest_close") or 0.0),
                         timestamp=latest_dt,
                         reason=(
-                            f"【盘后巡检快照 · 今日无新仓位变动】当前目标仓位 {w_pct:.0f}%"
+                            f"今日仓位维持 {w_pct:.0f}% 无变动（无需加仓或减仓）"
                             + (
-                                f"（最近一次信号：{last_s.get('date')} {last_s.get('side')} · {last_s.get('reason')}）"
+                                f"；最近一次真实调仓信号：{last_s.get('date')} {last_s.get('side')} · {last_s.get('reason')}"
                                 if last_s
                                 else ""
                             )
@@ -255,18 +297,25 @@ class MacroSignalService:
                     )
 
                 if signal_to_send is not None:
-                    if not is_force_snapshot and eff_buy_only and signal_to_send.side != SignalSide.BUY:
+                    is_snapshot = msg_kind == NotificationKind.SNAPSHOT
+                    if not is_snapshot and row_buy_only and signal_to_send.side != SignalSide.BUY:
                         skipped_reason = "buy_only_filtered"
                     else:
                         dedup_key = (
                             f"{eval_res['latest_date']}:{signal_to_send.side.value}:"
                             f"{round((signal_to_send.target_weight or 0.0) * 100.0, 1)}"
                         )
-                        if not is_force_snapshot and dispatched_map.get(sym) == dedup_key:
+                        if not is_snapshot and dispatched_map.get(sym) == dedup_key:
                             skipped_reason = "already_dispatched_today"
                         else:
-                            dispatched_outcomes = await dispatcher.dispatch(signal_to_send, force=True)
-                            if not is_force_snapshot:
+                            msg = NotificationMessage.from_signal(
+                                signal_to_send,
+                                kind=msg_kind,
+                                symbol_name=sym_name,
+                                target_channels=row_channels,
+                            )
+                            dispatched_outcomes = await dispatcher.dispatch_message(msg, force=True)
+                            if not is_snapshot:
                                 dispatched_map[sym] = dedup_key
                             sent_count += 1
 

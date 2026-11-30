@@ -162,6 +162,24 @@ class StateDatabase:
 
                 CREATE INDEX IF NOT EXISTS idx_ai_analyses_symbol_created
                     ON ai_analyses(symbol, created_at DESC);
+
+                CREATE TABLE IF NOT EXISTS monitor_strategies (
+                    name TEXT PRIMARY KEY,
+                    strategy_type TEXT NOT NULL,
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    period TEXT NOT NULL DEFAULT '1m',
+                    symbols_json TEXT NOT NULL DEFAULT '[]',
+                    params_json TEXT NOT NULL DEFAULT '{}',
+                    channels_json TEXT NOT NULL DEFAULT '[]',
+                    buy_only INTEGER NOT NULL DEFAULT 0,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS channel_prefs (
+                    channel_key TEXT PRIMARY KEY,
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    updated_at TEXT NOT NULL
+                );
                 """
             )
 
@@ -986,6 +1004,169 @@ class StateDatabase:
                     [(eff_scope, item_id, idx, now) for idx, item_id in enumerate(deduped)],
                 )
         return deduped
+
+    # --- Dynamic Monitor Strategies (SQLite CRUD, migrated from strategies.yaml) ---
+
+    @staticmethod
+    def _row_to_monitor_strategy(row: sqlite3.Row) -> dict[str, Any]:
+        try:
+            symbols = json.loads(row["symbols_json"] or "[]")
+        except json.JSONDecodeError:
+            symbols = []
+        try:
+            params = json.loads(row["params_json"] or "{}")
+        except json.JSONDecodeError:
+            params = {}
+        try:
+            channels = json.loads(row["channels_json"] or "[]")
+        except json.JSONDecodeError:
+            channels = []
+        return {
+            "name": row["name"],
+            "type": row["strategy_type"],
+            "enabled": bool(row["enabled"]),
+            "period": row["period"],
+            "symbols": [str(s).strip().upper() for s in symbols if str(s).strip()],
+            "params": params if isinstance(params, dict) else {},
+            "channels": [str(c).strip().lower() for c in channels if str(c).strip()],
+            "buy_only": bool(row["buy_only"]),
+            "updated_at": row["updated_at"],
+        }
+
+    def list_monitor_strategies(self) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT name, strategy_type, enabled, period, symbols_json,
+                       params_json, channels_json, buy_only, updated_at
+                FROM monitor_strategies
+                ORDER BY CASE WHEN period = 'day' THEN 0 ELSE 1 END, name ASC
+                """
+            ).fetchall()
+        return [self._row_to_monitor_strategy(r) for r in rows]
+
+    def get_monitor_strategy(self, name: str) -> dict[str, Any] | None:
+        clean = name.strip()
+        if not clean:
+            return None
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT name, strategy_type, enabled, period, symbols_json,
+                       params_json, channels_json, buy_only, updated_at
+                FROM monitor_strategies
+                WHERE name = ?
+                """,
+                (clean,),
+            ).fetchone()
+        return self._row_to_monitor_strategy(row) if row is not None else None
+
+    def upsert_monitor_strategy(
+        self,
+        *,
+        name: str,
+        strategy_type: str,
+        enabled: bool = True,
+        period: str = "1m",
+        symbols: list[str] | None = None,
+        params: dict[str, Any] | None = None,
+        channels: list[str] | None = None,
+        buy_only: bool = False,
+    ) -> dict[str, Any]:
+        clean_name = name.strip()
+        clean_type = strategy_type.strip().lower()
+        if not clean_name:
+            raise ValueError("策略名称不能为空")
+        if not clean_type:
+            raise ValueError("策略类型不能为空")
+        norm_syms = list(dict.fromkeys(str(s).strip().upper() for s in (symbols or []) if str(s).strip()))
+        norm_ch = list(dict.fromkeys(str(c).strip().lower() for c in (channels or []) if str(c).strip()))
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO monitor_strategies
+                    (name, strategy_type, enabled, period, symbols_json, params_json, channels_json, buy_only, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(name) DO UPDATE SET
+                    strategy_type = excluded.strategy_type,
+                    enabled = excluded.enabled,
+                    period = excluded.period,
+                    symbols_json = excluded.symbols_json,
+                    params_json = excluded.params_json,
+                    channels_json = excluded.channels_json,
+                    buy_only = excluded.buy_only,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    clean_name,
+                    clean_type,
+                    1 if enabled else 0,
+                    str(period).strip().lower() or "1m",
+                    json.dumps(norm_syms, ensure_ascii=False),
+                    json.dumps(params or {}, ensure_ascii=False),
+                    json.dumps(norm_ch, ensure_ascii=False),
+                    1 if buy_only else 0,
+                    now_iso,
+                ),
+            )
+        return self.get_monitor_strategy(clean_name) or {}
+
+    def delete_monitor_strategy(self, name: str) -> bool:
+        clean = name.strip()
+        if not clean:
+            return False
+        with self._connect() as conn:
+            cur = conn.execute("DELETE FROM monitor_strategies WHERE name = ?", (clean,))
+            return int(cur.rowcount or 0) > 0
+
+    def seed_monitor_strategies_if_empty(self, entries: list[dict[str, Any]]) -> int:
+        """One-time migration from `strategies.yaml` when the SQLite table is empty."""
+        if not entries:
+            return 0
+        with self._connect() as conn:
+            cnt = int(conn.execute("SELECT COUNT(*) FROM monitor_strategies").fetchone()[0])
+            if cnt > 0:
+                return 0
+        added = 0
+        for e in entries:
+            self.upsert_monitor_strategy(
+                name=str(e["name"]),
+                strategy_type=str(e["type"]),
+                enabled=bool(e.get("enabled", True)),
+                period=str(e.get("period", "1m")),
+                symbols=list(e.get("symbols") or []),
+                params=dict(e.get("params") or {}),
+                channels=list(e.get("channels") or []),
+                buy_only=bool(e.get("buy_only", False)),
+            )
+            added += 1
+        return added
+
+    # --- Global Notification Channel Preferences (SQLite) ---
+
+    def get_channel_prefs(self) -> dict[str, bool]:
+        with self._connect() as conn:
+            rows = conn.execute("SELECT channel_key, enabled FROM channel_prefs").fetchall()
+        return {str(r["channel_key"]).lower(): bool(r["enabled"]) for r in rows}
+
+    def set_channel_enabled(self, channel_key: str, enabled: bool) -> dict[str, bool]:
+        key = channel_key.strip().lower()
+        if key not in ("feishu", "weixin", "macos", "console"):
+            raise ValueError(f"不支持的通知渠道 '{channel_key}'，可选: feishu | weixin | macos | console")
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO channel_prefs (channel_key, enabled, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(channel_key) DO UPDATE SET
+                    enabled = excluded.enabled,
+                    updated_at = excluded.updated_at
+                """,
+                (key, 1 if enabled else 0, now_iso),
+            )
+        return self.get_channel_prefs()
 
 
 class AsyncSlidingWindowLimiter:

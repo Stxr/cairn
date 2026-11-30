@@ -295,8 +295,10 @@ class OpsService:
                     context={"job_name": job_name, "title": title},
                 )
 
-        # 3. macOS desktop notification
-        if self.settings.cairn_notify_macos and platform.system() == "Darwin":
+        # 3. macOS desktop notification (respecting channel_prefs)
+        prefs = self.state_db.get_channel_prefs()
+        macos_enabled = prefs.get("macos", bool(self.settings.cairn_notify_macos))
+        if macos_enabled and platform.system() == "Darwin":
             try:
                 clean_title = title.replace('"', '\\"')
                 clean_sub = f"任务: {job_name} ({trigger_source})".replace('"', '\\"')
@@ -315,6 +317,37 @@ class OpsService:
                 outcomes["macos"] = True
             except Exception:
                 outcomes["macos"] = False
+
+        # 4. Native Weixin iLink Channel (when bound and enabled in channel_prefs)
+        wx_enabled = prefs.get("weixin", bool(self.settings.cairn_weixin_enabled))
+        wx_path = self.settings.cairn_data_dir / "weixin_account.json"
+        if wx_enabled:
+            from cairn.notify.channel import NotificationMessage
+            from cairn.notify.weixin_bot import WeixinNotifier, load_weixin_account
+
+            if load_weixin_account(wx_path).is_connected:
+                wx_notifier = WeixinNotifier(wx_path)
+                alert_fields = [
+                    ("任务", f"`{job_name}` ({trigger_source})"),
+                    ("失败项", f"`{failed_count}` / `{total_items}`"),
+                    ("累计重试", f"`{retries_total}` 次"),
+                ]
+                if failed_items:
+                    sample_err = "; ".join(
+                        f"{it.get('target', '?')}: {str(it.get('error', ''))[:60]}"
+                        for it in failed_items[:3]
+                    )
+                    alert_fields.append(("明细", sample_err))
+                alert_msg = NotificationMessage.alert(
+                    title=title,
+                    summary=summary,
+                    fields=alert_fields,
+                    severity=severity,
+                )
+                try:
+                    outcomes["weixin"] = await wx_notifier.send_message(alert_msg)
+                except Exception:
+                    outcomes["weixin"] = False
 
         return outcomes
 

@@ -684,6 +684,7 @@ export default function App() {
               <LiveMonitorView
                 active={activeTab === "monitor"}
                 symbolNames={symbolNameMap}
+                strategyBuiltins={strategiesData?.builtins ?? []}
                 onInspectSignal={handleOpenInWorkbench}
                 onResolveSymbolName={rememberSymbolName}
                 onDataChanged={() => void loadBootstrap()}

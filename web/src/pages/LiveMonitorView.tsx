@@ -6,6 +6,8 @@ import {
   Bot,
   Check,
   CheckSquare,
+  Clock,
+  Edit3,
   Loader2,
   Lock,
   Pause,
@@ -13,6 +15,7 @@ import {
   Plus,
   Radio,
   RefreshCw,
+  Save,
   Search,
   Send,
   ShieldCheck,
@@ -27,19 +30,41 @@ import { toast } from "../components/ui/Toast";
 import { api, formatIsoShort, marketBadgeStyle } from "../lib/api";
 import { toUnixSeconds } from "../lib/date";
 import { getInitialTabParams, readEnumParam, useTabQuerySync } from "../lib/router";
-import type { MonitorSnapshot, Period, WorkbenchPreset } from "../types/api";
+import type {
+  ConfiguredStrategy,
+  MonitorSnapshot,
+  Period,
+  StrategyMeta,
+  WorkbenchPreset,
+} from "../types/api";
 
 interface LiveMonitorViewProps {
   active?: boolean;
   symbolNames?: Record<string, string>;
+  strategyBuiltins?: StrategyMeta[];
   onInspectSignal: (preset: WorkbenchPreset) => void;
   onResolveSymbolName?: (symbol: string, name: string) => void;
   onDataChanged?: () => void;
 }
 
+const CHANNEL_LABELS: Record<string, string> = {
+  feishu: "飞书",
+  weixin: "微信",
+  macos: "macOS",
+};
+
+const STRATEGY_PERIOD_OPTIONS: { value: Period; label: string }[] = [
+  { value: "day", label: "day (D1 盘后)" },
+  { value: "1m", label: "1m (盘中)" },
+  { value: "5m", label: "5m (盘中)" },
+  { value: "15m", label: "15m (盘中)" },
+  { value: "1h", label: "1h (盘中)" },
+];
+
 export function LiveMonitorView({
   active = true,
   symbolNames,
+  strategyBuiltins = [],
   onInspectSignal,
   onResolveSymbolName,
   onDataChanged,
@@ -81,6 +106,195 @@ export function LiveMonitorView({
   const [manageMode, setManageMode] = useState<boolean>(false);
   const [selectedSymbols, setSelectedSymbols] = useState<string[]>([]);
   const [confirmBatchDelete, setConfirmBatchDelete] = useState<boolean>(false);
+
+  // Dynamic Monitor Strategy CRUD (SQLite) & Channel Toggle state
+  const [editingStrategy, setEditingStrategy] = useState<{
+    isNew: boolean;
+    name: string;
+    type: string;
+    period: Period;
+    symbolsText: string;
+    channels: string[];
+    buyOnly: boolean;
+    enabled: boolean;
+    paramsText: string;
+  } | null>(null);
+  const [strategySaving, setStrategySaving] = useState(false);
+  const [channelBusyKey, setChannelBusyKey] = useState<string | null>(null);
+  const [macroBusy, setMacroBusy] = useState(false);
+  const [macroSchedBusy, setMacroSchedBusy] = useState(false);
+
+  const openNewStrategyEditor = () => {
+    const defaultType = strategyBuiltins[0]?.type ?? "macro_all_weather";
+    const meta = strategyBuiltins.find((b) => b.type === defaultType);
+    const defaultParams: Record<string, number> = {};
+    for (const spec of meta?.params ?? []) {
+      defaultParams[spec.name] = spec.default;
+    }
+    setEditingStrategy({
+      isNew: true,
+      name: `${defaultType}_custom`,
+      type: defaultType,
+      period: defaultType.includes("macro") || defaultType === "etf_flow_regime" ? "day" : "1m",
+      symbolsText: "159915.SZ",
+      channels: [],
+      buyOnly: false,
+      enabled: true,
+      paramsText: Object.keys(defaultParams).length ? JSON.stringify(defaultParams) : "{}",
+    });
+  };
+
+  const openEditStrategyEditor = (st: ConfiguredStrategy) => {
+    setEditingStrategy({
+      isNew: false,
+      name: st.name,
+      type: st.type,
+      period: st.period,
+      symbolsText: st.symbols.join(", "),
+      channels: st.channels ?? [],
+      buyOnly: Boolean(st.buy_only),
+      enabled: st.enabled,
+      paramsText: JSON.stringify(st.params ?? {}),
+    });
+  };
+
+  const handleSaveStrategy = async () => {
+    if (!editingStrategy) return;
+    const syms = editingStrategy.symbolsText
+      .split(/[,\s;]+/)
+      .map((s) => s.trim().toUpperCase())
+      .filter(Boolean);
+    if (!editingStrategy.name.trim()) {
+      toast.warning("请输入策略实例名称");
+      return;
+    }
+    if (syms.length === 0) {
+      toast.warning("请至少输入一个监听标的（如 159915.SZ）");
+      return;
+    }
+    let parsedParams: Record<string, number> = {};
+    try {
+      const raw = editingStrategy.paramsText.trim() ? JSON.parse(editingStrategy.paramsText) : {};
+      if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+        parsedParams = raw as Record<string, number>;
+      }
+    } catch {
+      toast.error("策略参数需为合法 JSON 对象，例如 {\"fast_period\": 9}");
+      return;
+    }
+    setStrategySaving(true);
+    try {
+      await api.upsertMonitorStrategy({
+        name: editingStrategy.name.trim(),
+        type: editingStrategy.type,
+        enabled: editingStrategy.enabled,
+        period: editingStrategy.period,
+        symbols: syms,
+        params: parsedParams,
+        channels: editingStrategy.channels,
+        buy_only: editingStrategy.buyOnly,
+      });
+      toast.success(editingStrategy.isNew ? "已新增监控策略（已存入数据库）" : "监控策略已更新");
+      setEditingStrategy(null);
+      await fetchOnce();
+      onDataChanged?.();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "保存策略失败");
+    } finally {
+      setStrategySaving(false);
+    }
+  };
+
+  const handleToggleStrategyEnabled = async (st: ConfiguredStrategy) => {
+    setStrategySaving(true);
+    try {
+      await api.upsertMonitorStrategy({
+        name: st.name,
+        type: st.type,
+        enabled: !st.enabled,
+        period: st.period,
+        symbols: st.symbols,
+        params: st.params ?? {},
+        channels: st.channels ?? [],
+        buy_only: Boolean(st.buy_only),
+      });
+      toast.success(`策略 ${st.name} 已${!st.enabled ? "启用" : "停用"}`);
+      await fetchOnce();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "切换策略状态失败");
+    } finally {
+      setStrategySaving(false);
+    }
+  };
+
+  const handleDeleteStrategy = async (name: string) => {
+    setStrategySaving(true);
+    try {
+      await api.deleteMonitorStrategy(name);
+      toast.info(`已删除监控策略 ${name}`);
+      await fetchOnce();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "删除策略失败");
+    } finally {
+      setStrategySaving(false);
+    }
+  };
+
+  const handleToggleChannel = async (key: string, enabled: boolean) => {
+    setChannelBusyKey(key);
+    try {
+      await api.toggleChannel(key, enabled);
+      await fetchOnce();
+      toast.success(`已${enabled ? "启用" : "停用"}通知渠道：${CHANNEL_LABELS[key] ?? key}`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "切换推送渠道失败");
+    } finally {
+      setChannelBusyKey(null);
+    }
+  };
+
+  const handleRunMacroScan = async (forceNotify: boolean) => {
+    setMacroBusy(true);
+    try {
+      const res = await api.runMacroSignalScan({
+        sync_data: true,
+        refresh_macro: true,
+        notify: true,
+        force_notify: forceNotify,
+      });
+      await fetchOnce();
+      const first = res.results[0];
+      toast.success(
+        forceNotify
+          ? `已按已勾选渠道发送状态快照（非交易信号，共 ${res.sent_count} 条）`
+          : res.sent_count > 0
+          ? `检测到新信号并已推送（${res.sent_count} 条）`
+          : "盘后巡检完成：今日目标仓位无变动",
+        {
+          description: first?.ok
+            ? `${first.symbol} (${first.latest_date}) 目标仓位 ${first.target_weight_pct ?? 0}%`
+            : undefined,
+        }
+      );
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "盘后巡检失败");
+    } finally {
+      setMacroBusy(false);
+    }
+  };
+
+  const handleToggleMacroSchedule = async (enabled: boolean) => {
+    setMacroSchedBusy(true);
+    try {
+      await api.updateMacroSignalSchedule({ enabled, hour: 15, minute: 35 });
+      await fetchOnce();
+      toast.success(enabled ? "已开启工作日 15:35 盘后自动巡检" : "已关闭盘后自动巡检定时任务");
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "更新定时任务失败");
+    } finally {
+      setMacroSchedBusy(false);
+    }
+  };
 
   const fetchOnce = async () => {
     try {
@@ -866,57 +1080,394 @@ export function LiveMonitorView({
         })}
       </div>
 
-      {/* Configured Strategies Strip */}
-      <div className="rounded-xl border border-slate-800/80 bg-[#0d1424] p-4 space-y-3">
-        <div className="flex items-center justify-between">
+      {/* Dynamic Monitor Strategies & Post-Close Macro Signal Control (SQLite CRUD) */}
+      <div className="rounded-xl border border-slate-800/80 bg-[#0d1424] p-4 space-y-3.5">
+        <div className="flex flex-wrap items-center justify-between gap-2.5">
           <div className="flex items-center gap-2">
             <Radio className="w-4 h-4 text-cyan-400" />
-            <h3 className="text-sm font-semibold text-slate-100">已配置监控策略 (`config/strategies.yaml`)</h3>
+            <h3 className="text-sm font-semibold text-slate-100">监控策略与推送渠道（数据库动态管理）</h3>
           </div>
-          <span className="text-[11px] text-slate-500">
-            点击上方「启动实时监控」即可直接开启单长连接监听并实时落盘
-          </span>
-        </div>
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-          {(snapshot?.strategies ?? []).map((st) => (
-            <div
-              key={st.name}
-              className={`rounded-lg border p-3 space-y-2 ${
-                st.enabled
-                  ? "border-slate-700/80 bg-slate-900/60"
-                  : "border-slate-800/60 bg-slate-950/40 opacity-65"
-              }`}
+          <div className="flex flex-wrap items-center gap-2">
+            {/* Global Outbound Notification Channel Checkboxes */}
+            <div className="inline-flex items-center gap-2 rounded-lg border border-slate-800 bg-slate-900/80 px-2.5 py-1 text-[11px]">
+              <span className="text-slate-400">推送渠道:</span>
+              {(snapshot?.channels ?? []).map((ch) => (
+                <label
+                  key={ch.key}
+                  className={`inline-flex items-center gap-1 select-none ${
+                    channelBusyKey === ch.key ? "opacity-50 cursor-wait" : "cursor-pointer"
+                  } ${ch.ready ? "text-slate-200" : "text-slate-500"}`}
+                  title={`${ch.label} · ${ch.render_format} · ${ch.summary}`}
+                >
+                  <input
+                    type="checkbox"
+                    checked={ch.enabled}
+                    disabled={channelBusyKey === ch.key}
+                    onChange={(e) => void handleToggleChannel(ch.key, e.target.checked)}
+                    className="h-3.5 w-3.5 rounded border-slate-600 bg-slate-950 accent-cyan-400 cursor-pointer"
+                  />
+                  <span>{CHANNEL_LABELS[ch.key] ?? ch.label}</span>
+                  {!ch.ready && <span className="text-[10px] text-amber-400">(未就绪)</span>}
+                </label>
+              ))}
+            </div>
+            <button
+              type="button"
+              onClick={openNewStrategyEditor}
+              className="inline-flex items-center gap-1 rounded-lg bg-cyan-500/20 border border-cyan-500/40 px-2.5 py-1.5 text-xs font-medium text-cyan-200 hover:bg-cyan-500/30 transition cursor-pointer"
             >
-              <div className="flex items-center justify-between gap-2">
-                <div>
-                  <div className="text-xs font-semibold text-slate-100 font-mono-num">{st.name}</div>
-                  <div className="text-[11px] text-slate-500">
-                    {st.type} · {st.period} · {st.symbols.length} 只标的
+              <Plus className="w-3.5 h-3.5" />
+              新增策略
+            </button>
+          </div>
+        </div>
+
+        {/* Inline Create / Edit Strategy Form */}
+        {editingStrategy && (
+          <div className="rounded-lg border border-cyan-500/35 bg-slate-900/80 p-3.5 space-y-3">
+            <div className="flex items-center justify-between">
+              <div className="text-xs font-semibold text-cyan-200">
+                {editingStrategy.isNew ? "新增监控策略" : `编辑监控策略 · ${editingStrategy.name}`}
+              </div>
+              <button
+                type="button"
+                onClick={() => setEditingStrategy(null)}
+                className="text-slate-400 hover:text-slate-200 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5 text-xs">
+              <div>
+                <label className="block text-[11px] text-slate-400 mb-1">策略实例名（唯一）</label>
+                <input
+                  type="text"
+                  disabled={!editingStrategy.isNew}
+                  value={editingStrategy.name}
+                  onChange={(e) => setEditingStrategy({ ...editingStrategy, name: e.target.value })}
+                  className="w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono-num text-slate-100 disabled:opacity-60"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] text-slate-400 mb-1">策略类型</label>
+                <select
+                  value={editingStrategy.type}
+                  onChange={(e) => {
+                    const nextType = e.target.value;
+                    const meta = strategyBuiltins.find((b) => b.type === nextType);
+                    const defParams: Record<string, number> = {};
+                    for (const spec of meta?.params ?? []) {
+                      defParams[spec.name] = spec.default;
+                    }
+                    setEditingStrategy({
+                      ...editingStrategy,
+                      type: nextType,
+                      period:
+                        nextType.includes("macro") || nextType === "etf_flow_regime"
+                          ? "day"
+                          : editingStrategy.period,
+                      paramsText: JSON.stringify(defParams),
+                    });
+                  }}
+                  className="w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-100"
+                >
+                  {(strategyBuiltins.length > 0
+                    ? strategyBuiltins
+                    : [
+                        { type: "macro_all_weather", display_name: "五维宏观全天候打分卡" },
+                        { type: "ema_cross", display_name: "EMA 双均线交叉" },
+                        { type: "rsi_reversion", display_name: "RSI + 布林带均值回归" },
+                        { type: "orb_breakout", display_name: "ORB 开盘区间突破" },
+                      ]
+                  ).map((b) => (
+                    <option key={b.type} value={b.type}>
+                      {b.display_name} ({b.type})
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block text-[11px] text-slate-400 mb-1">运行周期</label>
+                <select
+                  value={editingStrategy.period}
+                  onChange={(e) =>
+                    setEditingStrategy({ ...editingStrategy, period: e.target.value as Period })
+                  }
+                  className="w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono-num text-slate-100"
+                >
+                  {STRATEGY_PERIOD_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 text-xs">
+              <div>
+                <label className="block text-[11px] text-slate-400 mb-1">监听标的（逗号/空格分隔）</label>
+                <input
+                  type="text"
+                  value={editingStrategy.symbolsText}
+                  onChange={(e) => setEditingStrategy({ ...editingStrategy, symbolsText: e.target.value })}
+                  placeholder="如 159915.SZ, 399006.SZ"
+                  className="w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono-num text-slate-100"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] text-slate-400 mb-1">策略参数 JSON（留空使用默认）</label>
+                <input
+                  type="text"
+                  value={editingStrategy.paramsText}
+                  onChange={(e) => setEditingStrategy({ ...editingStrategy, paramsText: e.target.value })}
+                  className="w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono-num text-slate-100"
+                />
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+              <div className="flex flex-wrap items-center gap-3 text-[11px] text-slate-300">
+                <span className="text-slate-400">指定推送渠道（都不勾则跟随全局）:</span>
+                {(["feishu", "weixin", "macos"] as const).map((ck) => {
+                  const checked = editingStrategy.channels.includes(ck);
+                  return (
+                    <label key={ck} className="inline-flex items-center gap-1 cursor-pointer select-none">
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={(e) => {
+                          const next = e.target.checked
+                            ? [...editingStrategy.channels, ck]
+                            : editingStrategy.channels.filter((x) => x !== ck);
+                          setEditingStrategy({ ...editingStrategy, channels: next });
+                        }}
+                        className="h-3.5 w-3.5 rounded border-slate-600 bg-slate-950 accent-cyan-400 cursor-pointer"
+                      />
+                      <span>{CHANNEL_LABELS[ck]}</span>
+                    </label>
+                  );
+                })}
+                <label className="inline-flex items-center gap-1 cursor-pointer select-none pl-2 border-l border-slate-700">
+                  <input
+                    type="checkbox"
+                    checked={editingStrategy.buyOnly}
+                    onChange={(e) => setEditingStrategy({ ...editingStrategy, buyOnly: e.target.checked })}
+                    className="h-3.5 w-3.5 rounded border-slate-600 bg-slate-950 accent-emerald-400 cursor-pointer"
+                  />
+                  <span>仅推买入/加仓</span>
+                </label>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setEditingStrategy(null)}
+                  className="rounded-md border border-slate-700 px-3 py-1.5 text-xs text-slate-300 cursor-pointer"
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  disabled={strategySaving}
+                  onClick={() => void handleSaveStrategy()}
+                  className="inline-flex items-center gap-1.5 rounded-md bg-gradient-to-r from-cyan-500 to-emerald-500 px-3.5 py-1.5 text-xs font-semibold text-slate-950 disabled:opacity-50 cursor-pointer"
+                >
+                  {strategySaving ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
+                  保存策略
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Strategy Cards Grid */}
+        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
+          {(snapshot?.strategies ?? []).map((st) => {
+            const isD1 = st.period === "day";
+            const chList = st.channels ?? [];
+            return (
+              <div
+                key={st.name}
+                className={`rounded-lg border p-3 flex flex-col justify-between gap-2.5 ${
+                  st.enabled
+                    ? isD1
+                      ? "border-cyan-500/40 bg-slate-900/70"
+                      : "border-slate-700/80 bg-slate-900/60"
+                    : "border-slate-800/60 bg-slate-950/40 opacity-65"
+                }`}
+              >
+                <div className="space-y-2">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5">
+                        <span className="text-xs font-semibold text-slate-100 font-mono-num truncate">{st.name}</span>
+                        <span
+                          className={`px-1.5 py-0.5 rounded text-[10px] font-medium border ${
+                            isD1
+                              ? "bg-cyan-500/15 text-cyan-300 border-cyan-500/30"
+                              : "bg-slate-800/90 text-slate-300 border-slate-700"
+                          }`}
+                        >
+                          {isD1 ? "D1 盘后" : `${st.period} 盘中`}
+                        </span>
+                      </div>
+                      <div className="text-[11px] text-slate-400 mt-0.5">
+                        {strategyBuiltins.find((b) => b.type === st.type)?.display_name ?? st.type}
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-1 shrink-0">
+                      <button
+                        type="button"
+                        disabled={strategySaving}
+                        onClick={() => void handleToggleStrategyEnabled(st)}
+                        className={`px-2 py-0.5 rounded-full text-[10px] font-semibold border transition cursor-pointer ${
+                          st.enabled
+                            ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/35 hover:bg-emerald-500/25"
+                            : "bg-slate-800 text-slate-400 border-slate-700 hover:text-slate-200"
+                        }`}
+                      >
+                        {st.enabled ? "已启用" : "已停用"}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => openEditStrategyEditor(st)}
+                        className="p-1 rounded text-slate-400 hover:text-cyan-300 hover:bg-slate-800 cursor-pointer"
+                        title="编辑策略"
+                      >
+                        <Edit3 className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        disabled={strategySaving}
+                        onClick={() => void handleDeleteStrategy(st.name)}
+                        className="p-1 rounded text-slate-500 hover:text-rose-400 hover:bg-slate-800 cursor-pointer"
+                        title="删除策略"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Watched Symbols */}
+                  <div className="flex flex-wrap gap-1">
+                    {st.symbols.map((sym) => (
+                      <span
+                        key={sym}
+                        className="px-1.5 py-0.5 rounded bg-slate-950/80 border border-slate-800 text-[10px] font-mono-num text-slate-200"
+                      >
+                        {sym}
+                        {symbolNames?.[sym] ? <span className="ml-1 text-slate-400 font-sans">{symbolNames[sym]}</span> : null}
+                      </span>
+                    ))}
+                  </div>
+
+                  {/* Channels & Buy-Only Badges */}
+                  <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+                    <span className="px-1.5 py-0.5 rounded bg-slate-950 border border-slate-800 text-slate-400">
+                      渠道:{" "}
+                      <span className="text-cyan-300">
+                        {chList.length > 0 ? chList.map((c) => CHANNEL_LABELS[c] ?? c).join(" · ") : "跟随全局勾选"}
+                      </span>
+                    </span>
+                    {st.buy_only && (
+                      <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/30 text-emerald-300">
+                        仅推买入/加仓
+                      </span>
+                    )}
+                    {Object.entries(st.params).map(([k, v]) => (
+                      <span
+                        key={k}
+                        className="px-1.5 py-0.5 rounded bg-slate-950/80 border border-slate-800 font-mono-num text-slate-400"
+                      >
+                        {k}:{v}
+                      </span>
+                    ))}
                   </div>
                 </div>
+              </div>
+            );
+          })}
+        </div>
+
+        {/* Post-Close D1 Macro All-Weather Execution Bar (Lives inside Live Monitor!) */}
+        {snapshot?.macro_signal && (
+          <div className="rounded-lg border border-cyan-500/25 bg-slate-950/50 p-3 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-xs">
+                <Clock className="w-3.5 h-3.5 text-cyan-400" />
+                <span className="font-semibold text-slate-100">五维宏观全天候 · D1 盘后自动巡检</span>
                 <span
                   className={`px-2 py-0.5 rounded-full text-[10px] font-semibold border ${
-                    st.enabled
+                    snapshot.macro_signal.schedule?.loaded
                       ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/35"
                       : "bg-slate-800 text-slate-400 border-slate-700"
                   }`}
                 >
-                  {st.enabled ? "已启用" : "已停用"}
+                  {snapshot.macro_signal.schedule?.loaded
+                    ? `工作日 ${String(snapshot.macro_signal.schedule.hour).padStart(2, "0")}:${String(
+                        snapshot.macro_signal.schedule.minute
+                      ).padStart(2, "0")} 自动巡检`
+                    : "未开启定时"}
                 </span>
               </div>
-              <div className="flex flex-wrap gap-1.5">
-                {Object.entries(st.params).map(([k, v]) => (
-                  <span
-                    key={k}
-                    className="px-1.5 py-0.5 rounded bg-slate-950/80 border border-slate-800 text-[10px] font-mono-num text-slate-300"
-                  >
-                    {k}:{v}
-                  </span>
-                ))}
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={macroBusy}
+                  onClick={() => void handleRunMacroScan(false)}
+                  className="inline-flex items-center gap-1 rounded-md border border-cyan-500/40 bg-cyan-500/15 px-2.5 py-1 text-[11px] font-medium text-cyan-200 hover:bg-cyan-500/25 disabled:opacity-50 cursor-pointer"
+                >
+                  {macroBusy ? <Loader2 className="w-3 h-3 animate-spin" /> : <RefreshCw className="w-3 h-3" />}
+                  立即巡检
+                </button>
+                <button
+                  type="button"
+                  disabled={macroBusy}
+                  onClick={() => void handleRunMacroScan(true)}
+                  className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1 text-[11px] text-slate-200 hover:border-emerald-500/50 disabled:opacity-50 cursor-pointer"
+                >
+                  <Send className="w-3 h-3" />
+                  发状态快照（测试）
+                </button>
+                <button
+                  type="button"
+                  disabled={macroSchedBusy}
+                  onClick={() => void handleToggleMacroSchedule(!snapshot.macro_signal?.schedule?.loaded)}
+                  className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-[11px] font-semibold cursor-pointer ${
+                    snapshot.macro_signal.schedule?.loaded
+                      ? "border border-amber-500/40 bg-amber-500/15 text-amber-200"
+                      : "bg-gradient-to-r from-cyan-500 to-emerald-500 text-slate-950"
+                  }`}
+                >
+                  {macroSchedBusy ? <Loader2 className="w-3 h-3 animate-spin" /> : <Clock className="w-3 h-3" />}
+                  {snapshot.macro_signal.schedule?.loaded ? "关闭 15:35 定时" : "开启工作日 15:35 定时"}
+                </button>
               </div>
             </div>
-          ))}
-        </div>
+            {snapshot.macro_signal.last_results.length > 0 && (
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                {snapshot.macro_signal.last_results.map((r) => (
+                  <div
+                    key={r.symbol}
+                    className="rounded border border-slate-800/80 bg-slate-900/60 px-2.5 py-1.5 text-[11px] space-y-0.5"
+                  >
+                    <div className="flex items-center justify-between font-mono-num">
+                      <span className="font-semibold text-slate-100">
+                        {r.symbol} {symbolNames?.[r.symbol] ? `· ${symbolNames[r.symbol]}` : ""}
+                      </span>
+                      <span className="text-cyan-300">
+                        目标仓位 {r.target_weight_pct ?? 0}% · {r.latest_date ?? "-"}
+                      </span>
+                    </div>
+                    {r.last_signal && (
+                      <div className="text-slate-400 truncate" title={r.last_signal.reason}>
+                        最近真实信号：{r.last_signal.date} {r.last_signal.side} @{r.last_signal.price} · {r.last_signal.reason}
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
       </div>
 
       {/* Signals & Orders Audit Feed */}

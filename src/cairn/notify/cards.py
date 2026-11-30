@@ -13,7 +13,14 @@ from dataclasses import dataclass
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from cairn.core.models import Market, Signal, SignalSide
+from cairn.core.models import Market, Period, Signal, SignalSide
+from cairn.notify.channel import (
+    NotificationKind,
+    NotificationMessage,
+    format_weight_bar,
+    indicator_display,
+    strategy_display_name,
+)
 from cairn.notify.slash_commands import CAIRN_SLASH_COMMANDS
 
 SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
@@ -179,39 +186,125 @@ def _cb_button(label: str, value: dict[str, Any], *, btn_type: str = "default") 
     }
 
 
-def build_signal_card(signal: Signal) -> dict[str, Any]:
+def build_notification_card(message: NotificationMessage) -> dict[str, Any]:
+    """Render any `NotificationMessage` into a semantic Feishu Card 2.0 payload."""
+    sig = message.signal
+    if message.kind == NotificationKind.SIGNAL and sig is not None:
+        return build_signal_card(sig, symbol_name=message.symbol_name)
+
+    local_time = message.timestamp.astimezone(SHANGHAI_TZ).strftime("%Y-%m-%d %H:%M:%S CST")
+
+    if message.kind == NotificationKind.TEST:
+        template, accent, tag_label = "indigo", "blue", "联调测试 · 非真实信号"
+        card_title = f"🧪 {message.title}"
+    elif message.kind == NotificationKind.SNAPSHOT:
+        template, accent, tag_label = "blue", "blue", "状态快照 · 今日无新信号"
+        card_title = f"📋 {message.title}"
+    else:
+        is_err = message.severity == "error"
+        template = "red" if is_err else "orange"
+        accent = "red" if is_err else "orange"
+        tag_label = "系统告警" if is_err else "运维提醒"
+        card_title = f"⚠️ {message.title}"
+
+    elements: list[dict[str, Any]] = []
+    if sig is not None:
+        kpis: list[tuple[str, str, str | None]] = [
+            ("参考价格", f"{sig.price:.4f}", accent),
+            ("消息类型", "测试联调" if message.kind == NotificationKind.TEST else "盘后快照", accent),
+        ]
+        if sig.target_weight is not None:
+            w_pct = sig.target_weight * 100.0
+            kpis.append(("当前目标仓位", f"{w_pct:.0f}%", "green" if w_pct > 0 else None))
+        else:
+            kpis.append(("策略", strategy_display_name(sig.strategy), None))
+        elements.append(_kpi_row(kpis))
+
+    fields: list[tuple[str, str]] = []
+    if sig is not None:
+        sym_str = f"`{sig.symbol}` {message.symbol_name}".strip()
+        fields.append(("标的", sym_str))
+        fields.append(("策略", strategy_display_name(sig.strategy)))
+        if sig.target_weight is not None:
+            w_pct = sig.target_weight * 100.0
+            fields.append(("仓位状态", f"{format_weight_bar(w_pct)} **`{w_pct:.0f}%`**"))
+    fields.append(("说明", message.summary))
+    fields.extend(message.fields)
+
+    ind_parts = [
+        f"{indicator_display(k, v)[0]}=`{indicator_display(k, v)[1]}`"
+        for k, v in message.indicators.items()
+        if k not in ("target_weight", "TARGET_WEIGHT_PCT")
+    ]
+    if ind_parts:
+        fields.append(("指标快照", " · ".join(ind_parts[:6])))
+    elements.append(_fields_div(fields))
+
+    tags: list[tuple[str, str]] = [(tag_label, accent)]
+    if sig is not None:
+        tags.append((f"{sig.market.value} · {sig.period.value}", "neutral"))
+    return _card_shell(
+        title=card_title,
+        subtitle=local_time,
+        template=template,
+        tags=tags,
+        elements=elements,
+        summary=f"[Cairn] {card_title}",
+    )
+
+
+def build_signal_card(signal: Signal, *, symbol_name: str = "") -> dict[str, Any]:
     """Card 2.0 trading signal alert with KPI strip, indicators, and ack/mute callbacks."""
     local_time = signal.timestamp.astimezone(SHANGHAI_TZ).strftime("%Y-%m-%d %H:%M:%S CST")
     is_buy = signal.side == SignalSide.BUY
     template = "green" if is_buy else "red"
     accent = "green" if is_buy else "red"
-    side_text = "买入 BUY" if is_buy else "卖出 SELL"
+    side_text = "买入 / 加仓" if is_buy else "卖出 / 减仓"
     mode_tag = ("A股只读信号", "neutral") if signal.market == Market.CN else ("策略信号", accent)
+    strat_cn = strategy_display_name(signal.strategy)
+    sym_title = f"{signal.symbol} {symbol_name}".strip()
 
-    ind_items = list(signal.indicators.items())
-    first_ind_label, first_ind_val = (
-        (ind_items[0][0], str(ind_items[0][1])) if ind_items else ("信号强度", f"{signal.strength:.2f}")
+    ind_items = [
+        (k, v)
+        for k, v in signal.indicators.items()
+        if k not in ("target_weight", "TARGET_WEIGHT_PCT")
+    ]
+    if signal.target_weight is not None:
+        third_kpi = ("目标仓位", f"{signal.target_weight * 100.0:.0f}%", accent)
+    elif ind_items:
+        lbl, val_str = indicator_display(ind_items[0][0], ind_items[0][1])
+        third_kpi = (lbl, val_str, None)
+    else:
+        third_kpi = ("信号强度", f"{signal.strength:.2f}", None)
+
+    timing_text = (
+        "日线 (D1) 收盘触发 → 建议下个交易日开盘操作"
+        if signal.period == Period.DAY
+        else f"{signal.market.value} · `{signal.period.value}`"
     )
+    ind_str = (
+        " · ".join(f"{indicator_display(k, v)[0]}=`{indicator_display(k, v)[1]}`" for k, v in ind_items[:6])
+        if ind_items
+        else "无"
+    )
+    field_rows: list[tuple[str, str]] = [
+        ("策略名称", strat_cn),
+        ("触发时机", timing_text),
+    ]
+    if signal.target_weight is not None:
+        w_pct = signal.target_weight * 100.0
+        field_rows.append(("仓位灯条", f"{format_weight_bar(w_pct)} **`{w_pct:.0f}%`**"))
+    field_rows.extend([("触发原因", signal.reason), ("指标快照", ind_str)])
 
     elements: list[dict[str, Any]] = [
         _kpi_row(
             [
-                ("触发价格", f"{signal.price:.4f}", accent),
+                ("参考价格", f"{signal.price:.4f}", accent),
                 ("信号方向", side_text, accent),
-                (first_ind_label, first_ind_val, None),
+                third_kpi,
             ]
         ),
-        _fields_div(
-            [
-                ("策略名称", f"`{signal.strategy}`"),
-                ("K 线周期", f"{signal.market.value} · `{signal.period.value}`"),
-                ("触发原因", signal.reason),
-                (
-                    "指标快照",
-                    " · ".join(f"`{k}={v}`" for k, v in ind_items) if ind_items else "无",
-                ),
-            ]
-        ),
+        _fields_div(field_rows),
         _button_row(
             [
                 _cb_button(
@@ -228,12 +321,12 @@ def build_signal_card(signal: Signal) -> dict[str, Any]:
         ),
     ]
     return _card_shell(
-        title=f"Cairn 交易信号 · {signal.symbol}",
-        subtitle=f"{local_time} · {signal.strategy}",
+        title=f"Cairn 交易信号 · {sym_title}",
+        subtitle=f"{local_time} · {strat_cn}",
         template=template,
         tags=[(f"{signal.market.value} · {signal.period.value}", accent), mode_tag],
         elements=elements,
-        summary=f"[Cairn] {side_text} {signal.symbol} @ {signal.price:.4f}",
+        summary=f"[Cairn] {side_text} {sym_title} @ {signal.price:.4f}",
     )
 
 
