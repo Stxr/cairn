@@ -724,19 +724,19 @@ export function KlineChart({
   return (
     <div className="relative flex flex-col rounded-xl border border-slate-800/80 bg-[#0b1120] overflow-hidden">
       {/* Top Legend & Controls HUD — strictly single-line flex-nowrap so hover digit width never shifts chart height */}
-      <div className="flex items-center justify-between gap-3 px-4 h-11 border-b border-slate-800/70 bg-slate-900/50">
-        <div className="flex items-center gap-x-3.5 min-w-0 flex-1 overflow-x-auto whitespace-nowrap text-xs">
-          <div className="flex items-center gap-2 shrink-0">
+      <div className="flex items-center justify-between gap-2 px-3 h-11 border-b border-slate-800/70 bg-slate-900/50">
+        <div className="flex items-center gap-x-2.5 min-w-0 flex-1 overflow-x-auto whitespace-nowrap text-xs">
+          <div className="flex items-center gap-1.5 shrink-0">
             <span className="font-semibold text-slate-100 tracking-wide font-mono-num">{symbol}</span>
             {symbolName && <span className="text-slate-300 font-medium">{symbolName}</span>}
             <span className="px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 font-mono-num text-[11px]">
               {period}
             </span>
-            {timezone && <span className="text-slate-500 text-[11px] hidden xl:inline">{timezone}</span>}
+            {timezone && <span className="text-slate-500 text-[11px] hidden 2xl:inline">{timezone}</span>}
           </div>
 
           {activeBar && (
-            <div className="flex items-center gap-x-3 font-mono-num text-[11px] shrink-0">
+            <div className="flex items-center gap-x-2 font-mono-num text-[11px] shrink-0 pr-1">
               <span className="text-slate-400">{formatBarTime(activeBar.time, timezone)}</span>
               <span className="text-slate-400">
                 O <strong className="text-slate-200 font-medium">{activeBar.open.toFixed(3)}</strong>

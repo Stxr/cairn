@@ -656,7 +656,10 @@ class OpsService:
                     message=w,
                     context={"job_name": job_name, "run_id": run_id},
                 )
-            summary = f"目录同步完成，共 {res.total_catalog_size:,} 条 ({res.by_market})"
+            mkt_parts = " / ".join(
+                f"{k} {int(v):,}" for k, v in (res.by_market or {}).items()
+            )
+            summary = f"目录同步完成，共 {res.total_catalog_size:,} 条" + (f"（{mkt_parts}）" if mkt_parts else "")
             self.ops_db.finish_job_run(
                 run_id,
                 status="ok",
@@ -1196,7 +1199,9 @@ class OpsService:
                     cal = pdata.get("StartCalendarInterval")
                     if isinstance(cal, dict) and "Hour" in cal and "Minute" in cal:
                         if "Weekday" in cal:
-                            schedule_desc = f"每周 Weekday={cal['Weekday']} {int(cal['Hour']):02d}:{int(cal['Minute']):02d}"
+                            wd_names = {0: "日", 1: "一", 2: "二", 3: "三", 4: "四", 5: "五", 6: "六", 7: "日"}
+                            wd_label = wd_names.get(int(cal["Weekday"]), str(cal["Weekday"]))
+                            schedule_desc = f"每周{wd_label} {int(cal['Hour']):02d}:{int(cal['Minute']):02d}"
                         else:
                             schedule_desc = f"每天 {int(cal['Hour']):02d}:{int(cal['Minute']):02d}"
                 except Exception:

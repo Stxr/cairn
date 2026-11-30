@@ -1588,7 +1588,7 @@ export function GlobalMarketsView({
 
                 {/* Row 2: Global Sentiment Gauges (CNN / Crypto F&G) + Derived Macro Ratios (4 balanced columns) */}
                 {(sentimentGauges.length > 0 || macroRatios.length > 0) && (
-                  <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4 gap-3">
                     {sentimentGauges.map((g) => {
                       const isExpanded = expandedMacroId === g.id;
                       return (
@@ -1722,7 +1722,7 @@ export function GlobalMarketsView({
             </div>
 
             {(showMacroEconomy || activeGroup === "macro_economy") && (
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-4 gap-3">
                 {expIdx >= 0 && expandedMacroId && rowEndIdx >= 0 ? (
                   <>
                     {macroEconomy.slice(0, rowEndIdx + 1).map(renderMacroRatioCard)}

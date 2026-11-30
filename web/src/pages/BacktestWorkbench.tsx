@@ -473,16 +473,21 @@ export function BacktestWorkbench({
     if (cacheItems.length > 0) {
       hasAutoRunRef.current = true;
       const targetPeriod = period;
-      const first = cacheItems.find((c) => c.period === targetPeriod) ?? cacheItems[0];
+      const matched = cacheItems.find((c) => c.period === targetPeriod);
+      const first = matched ?? cacheItems[0];
+      const runPeriod = (matched ? targetPeriod : (first.period as Period)) || targetPeriod;
       const strat = strategies[0];
       const defParams = buildDefaultStrategyParams(strategies, strat.type);
       setSymbol(first.symbol);
+      if (runPeriod !== targetPeriod) {
+        setPref("period", runPeriod);
+      }
       setStrategyType(strat.type);
       setParams(defParams);
       if (daysPreset === "custom" && !startDate) return;
       void executeBacktest({
         symbol: first.symbol,
-        period: targetPeriod,
+        period: runPeriod,
         strategyType: strat.type,
         params: defParams,
       });
@@ -501,12 +506,12 @@ export function BacktestWorkbench({
     <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
       {/* Left Control Rail */}
       <aside className="xl:col-span-3 rounded-xl border border-slate-800/80 bg-[#0d1424]/95 p-4 space-y-4 xl:sticky xl:top-20">
-        <div className="flex items-center justify-between border-b border-slate-800/80 pb-3">
-          <div className="flex items-center gap-2">
+        <div className="flex items-center justify-between gap-2 border-b border-slate-800/80 pb-3">
+          <div className="flex items-center gap-1.5 min-w-0">
             <SlidersIcon />
-            <h2 className="text-sm font-semibold text-slate-100">回测参数配置</h2>
+            <h2 className="text-xs font-semibold text-slate-100 whitespace-nowrap">回测参数配置</h2>
           </div>
-          <span className="text-[11px] text-slate-500">本地 DuckDB 零请求</span>
+          <span className="text-[10px] text-slate-500 whitespace-nowrap shrink-0">本地 DuckDB</span>
         </div>
 
         {/* Symbol & Period */}
@@ -916,7 +921,7 @@ export function BacktestWorkbench({
 
         {/* KPI Row (Each card includes `?` beginner explanation!) */}
         {summary && (
-          <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3">
+          <div className="grid grid-cols-2 md:grid-cols-3 2xl:grid-cols-6 gap-3">
             <KpiCard
               label="策略总收益"
               value={formatSignedPct(summary.total_return_pct)}

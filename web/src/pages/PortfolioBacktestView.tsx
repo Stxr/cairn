@@ -107,8 +107,8 @@ interface PortfolioPreset {
 const PORTFOLIO_PRESETS: PortfolioPreset[] = [
   {
     id: "macro_aw_300_cyb",
-    label: "四维宏观全天候（50% 300 + 50% 创业板）",
-    hint: "ERP+M1+社融+资金 · 14.5年穿越牛熊",
+    label: "五维宏观全天候（50% 300 + 50% 创业板）",
+    hint: "ERP+M1+社融+资金+剪刀差 · 14.5年穿越牛熊",
     allocations: [
       { symbol: "510300.SH", weight: 50 },
       { symbol: "159915.SZ", weight: 50 },
@@ -166,7 +166,7 @@ const PORTFOLIO_PRESETS: PortfolioPreset[] = [
   {
     id: "trio_300_500_cyb",
     label: "均衡三剑客（300 + 500 + 创业板）",
-    hint: "大中小盘全覆盖 · 四维宏观全天候",
+    hint: "大中小盘全覆盖 · 五维宏观全天候",
     allocations: [
       { symbol: "510300.SH", weight: 34 },
       { symbol: "510500.SH", weight: 33 },
@@ -875,8 +875,8 @@ export function PortfolioBacktestView({
               <div className="text-sm font-medium text-slate-200">
                 点击上方一键模板，或自定义左侧资产权重后运行组合回测
               </div>
-              <p className="text-xs text-slate-500 max-w-md mx-auto">
-                支持共享资金池、A 股 100 股整手与 T+1 约束、0%/50%/100% 分档仓位以及季度再平衡。
+              <p className="text-xs text-slate-400 max-w-md mx-auto">
+                支持共享资金池、A 股 100 股整手与 T+1 约束、多档动态仓位（按策略支持 0%~100% 等权或双引擎分档）以及周期再平衡。
               </p>
             </div>
           )}

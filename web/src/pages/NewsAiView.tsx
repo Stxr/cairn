@@ -622,8 +622,8 @@ export function NewsAiView({
             </span>
           </div>
 
-          <div className="grid grid-cols-3 gap-2">
-            <div>
+          <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
+            <div className="sm:col-span-6">
               <label className="block text-[11px] text-slate-400 mb-1">分析模型</label>
               <Select
                 value={aiModel}
@@ -633,7 +633,7 @@ export function NewsAiView({
                 ariaLabel="分析模型"
               />
             </div>
-            <div>
+            <div className="sm:col-span-3">
               <label className="block text-[11px] text-slate-400 mb-1">思考档位</label>
               <Select
                 value={aiThinking}
@@ -646,7 +646,7 @@ export function NewsAiView({
                 ariaLabel="思考档位"
               />
             </div>
-            <div>
+            <div className="sm:col-span-3">
               <label className="block text-[11px] text-slate-400 mb-1">量价周期</label>
               <Select
                 value={aiPeriod}
@@ -962,7 +962,7 @@ export function NewsAiView({
               <p className="text-xs font-medium text-slate-300">
                 点击上方按钮，自动结合 {symbol} 的本地/实时 K 线量价特征、内置策略自动回测与长桥资讯生成深度研判
               </p>
-              <p className="text-[11px] text-slate-500">
+              <p className="text-[11px] text-slate-300/90">
                 也可在「回测工作台」中选择{" "}
                 <code className="inline-flex items-center gap-1 text-indigo-300">
                   <Sparkles className="w-3 h-3 shrink-0" />

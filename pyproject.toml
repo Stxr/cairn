@@ -24,6 +24,7 @@ dependencies = [
 dev = [
     "pytest>=8.3.0",
     "pytest-asyncio>=0.24.0",
+    "schemathesis>=4.34.4",
 ]
 
 [project.scripts]

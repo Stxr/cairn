@@ -121,26 +121,54 @@ export const STRATEGY_GLOSSARY: Record<string, HelpEntry> = {
     tip: "新手提示：该策略需要配置 AI API Key，且受冷却期和最大调用次数保护，不支持 200 组参数网格暴力扫描。",
   },
   macro_all_weather: {
-    title: "四维宏观全天候打分卡",
+    title: "五维宏观全天候打分卡",
     subtitle: "macro_all_weather",
     badge: "宏观经济 · 全天候多因子",
     summary:
-      "四维正交中国宏观经济多因子择时模型：股债性价比 ERP（估值赔率）+ M1 同比 3 个月拐头（货币活性）+ 社融信用脉冲（信用周期）+ 300ETF 国家队资金流/MA60 趋势（场内资金），四张选票各占 25% 仓位。",
+      "五维正交中国宏观经济全天候择时模型：股债性价比 ERP（估值赔率）+ M1 同比 3 个月拐头（货币活性）+ 社融信用脉冲（信用周期）+ 300ETF 国家队资金流/MA60 趋势（场内资金）+ CPI-PPI 盈利剪刀差（中下游盈利周期），五张选票等权投票决定 0%~100% 仓位（每项 +20%）。",
     sections: [
       {
-        label: "四个支柱怎么打分",
-        text: "1) ERP ≥ 5.0%（1/PE − 10Y国债）+25%；2) M1 同比近 3 个月拐头向上 +25%；3) 社融滚动 12M 信用脉冲向上 +25%；4) 国家队脉冲护航或标的站上 MA60 +25%。遇 300ETF 猛卖（Δ20d ≤ -0.15%）强制清仓至 0%。",
+        label: "五个支柱怎么打分",
+        text: "1) ERP ≥ 5.0%（1/PE − 10Y国债）；2) M1 同比近 3 个月拐头向上；3) 社融滚动 12M 信用脉冲向上；4) 国家队脉冲护航或标的站上 MA60；5) CPI − PPI 剪刀差 ≥ 0%（中下游利润扩张/宽松窗口）。遇 300ETF 猛卖（Δ20d ≤ -0.15%）强制清仓至 0%。",
       },
       {
         label: "严格零未来函数滞后",
-        text: "月频宏观数据（M1、社融）统一顺延至次月 18 日公布后才生效，彻底杜绝用未公布宏观数据偷看未来的伪回归。",
+        text: "月频宏观数据（M1、社融次月 18 日；CPI/PPI 次月 15 日）均按真实公布节奏顺延生效，彻底杜绝用未公布数据偷看未来的伪回归。",
       },
       {
-        label: "如何切换纯宏观三因子模式",
-        text: "将「启用资金/趋势支柱」设为 0，即关闭 K 线与 ETF 资金流，纯靠 ERP + M1 + 社融三大宏观经济因子做 0%/33%/67%/100% 仓位决策。",
+        label: "灵活降维与兼容模式",
+        text: "缺少 CPI/PPI 数据或将「启用CPI-PPI盈利支柱」设为 0 时自动退化为四维模型（每项 +25%）；再关闭「启用资金/趋势支柱」则切为纯宏观因子决策。",
       },
     ],
     tip: "在有无国家队托市的两个时代均表现稳健，最推荐搭配「多标的组合回测」做 50% 沪深300 + 50% 创业板/科创50 日线配置。",
+  },
+  us_macro_all_weather: {
+    title: "美股五维利率全天候打分卡",
+    subtitle: "us_macro_all_weather",
+    badge: "美股宏观 · 利率全天候",
+    summary:
+      "面向美股宽基与成长龙头（SPY / QQQ / 科技股）的五维零未来函数宏观全天候择时模型：52W-4W 国库券斜率 + 2Y 利率冲击 + TIPS 实际利率 + 10Y-2Y 收益率曲线 + 右侧均线趋势，等权投票决定 0%~100% 仓位。",
+    sections: [
+      {
+        label: "五个支柱怎么看",
+        text: "结合美债短端降息预期、2Y 利率上行压力、10Y TIPS 实际利率松紧度、10Y-2Y 曲线形态与标的 MA 趋势综合打分；右侧均线设为 0 时退化为纯美债宏观四维模型。",
+      },
+    ],
+    tip: "建议用于美股宽基 ETF（SPY.US / QQQ.US）日线回测，避免在高波动小盘股上过度解读宏观利率信号。",
+  },
+  cross_asset_rotation: {
+    title: "跨资产 ETF 抗溢价动量轮动",
+    subtitle: "cross_asset_rotation",
+    badge: "跨资产 · 抗溢价动量",
+    summary:
+      "横跨 A 股宽基、美股/港股/黄金/债券等跨市场 ETF 的趋势动量轮动模型，引入盘中/日频折溢价过滤机制，避免在高溢价位置追买跨境 ETF。",
+    sections: [
+      {
+        label: "核心风控逻辑",
+        text: "仅在动量趋势向上且场内溢价率处于安全阈值内时持有，遇到极端高溢价或趋势跌破均线时主动降仓回避。",
+      },
+    ],
+    tip: "最适合搭配「多标的组合回测」同时配置 A 股、美股、黄金与国债 ETF，分散单一市场回撤。",
   },
   etf_flow_regime: {
     title: "300ETF 宏观资金流双引擎",
@@ -231,7 +259,10 @@ export const STRATEGY_GLOSSARY: Record<string, HelpEntry> = {
 
 export function getStrategyHelp(strategyType: string, fallbackName?: string, fallbackDesc?: string): HelpEntry {
   const hit = STRATEGY_GLOSSARY[strategyType.toLowerCase()];
-  if (hit) return hit;
+  if (hit) {
+    // Single Source of Truth: prefer backend strategy display_name when supplied
+    return fallbackName ? { ...hit, title: fallbackName } : hit;
+  }
   return {
     title: fallbackName || strategyType,
     subtitle: strategyType,
@@ -884,7 +915,10 @@ export const GLOBAL_ASSET_GLOSSARY: Record<string, HelpEntry> = {
     badge: "情绪温度",
     summary: "把整个市场的「估值贵不贵」和「交易情绪热不热」合成一个 0~100 的温度打分，一眼判断市场冷暖。",
     sections: [
-      { label: "温度区间参考", text: "< 35 偏冷/低估（适合定投或逐步布局）；35~65 适中震荡；> 75 过热（注意追高风险、逐步兑现利润）。" },
+      {
+        label: "温度区间参考",
+        text: "< 35 偏冷/低估（适合定投或逐步布局）；35~65 适中震荡；65~75 偏热上行（顺势持有但控制追高）；> 75 过热（注意回撤风险、逐步兑现利润）。",
+      },
       { label: "估值 vs 情绪", text: "「估值低 + 情绪升温」往往是最好的右侧起步阶段；「估值高 + 情绪过热」则容易出现剧烈回调。" },
     ],
   },

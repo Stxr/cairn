@@ -646,6 +646,30 @@ class StateDatabase:
                 )
         return len(actions)
 
+    def delete_corp_actions_by_source(
+        self,
+        symbol: str,
+        source: str,
+        *,
+        start_date: str | None = None,
+        end_date: str | None = None,
+    ) -> int:
+        """Delete `corp_actions` rows for `symbol` matching `source` (optionally bounded by ISO ex_date)."""
+        clauses = ["symbol = ?", "source = ?"]
+        params: list[Any] = [symbol.upper(), source]
+        if start_date is not None:
+            clauses.append("ex_date >= ?")
+            params.append(start_date)
+        if end_date is not None:
+            clauses.append("ex_date <= ?")
+            params.append(end_date)
+        with self._connect() as conn:
+            cur = conn.execute(
+                f"DELETE FROM corp_actions WHERE {' AND '.join(clauses)}",
+                tuple(params),
+            )
+            return int(cur.rowcount or 0)
+
     def get_corp_actions(self, symbol: str) -> list[CorpAction]:
         with self._connect() as conn:
             rows = conn.execute(

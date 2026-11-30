@@ -199,14 +199,18 @@ export default function App() {
   // Keep browser tab title informative with active route & primary symbol/asset context
   useEffect(() => {
     const params = new URLSearchParams(route.search);
+    const stratParam = params.get("strategy")?.trim();
+    const resolvedStrategyLabel = stratParam
+      ? (strategiesData?.builtins ?? []).find((s) => s.type.toLowerCase() === stratParam.toLowerCase())?.display_name ?? stratParam
+      : null;
     const ctx =
       params.get("symbol") ||
       params.get("asset") ||
       params.get("macro") ||
-      params.get("strategy") ||
+      resolvedStrategyLabel ||
       (params.get("view") === "macro_csi300" ? "沪深300 ETF" : null);
     setRouteDocumentTitle(route.tab, ctx);
-  }, [route.tab, route.search]);
+  }, [route.tab, route.search, strategiesData]);
 
   const rememberSymbolName = useCallback((symbol: string, name: string) => {
     const sym = symbol.trim().toUpperCase();
@@ -691,6 +695,7 @@ export default function App() {
             <div className={activeTab === "cache" ? "" : "hidden"}>
               <CacheQuotaView
                 active={activeTab === "cache"}
+                authStatus={authStatus}
                 cacheData={cacheData}
                 quotaData={quotaData}
                 symbolNames={symbolNameMap}

@@ -163,7 +163,7 @@ export function HelpPopover({
             </div>
 
             {/* Body */}
-            <div className="px-3.5 py-3 space-y-2.5 max-h-[360px] overflow-y-auto">
+            <div className="px-3.5 py-3 space-y-2.5 max-h-[min(460px,calc(100vh-140px))] overflow-y-auto">
               <p className="text-[12px] leading-relaxed text-slate-200">{entry.summary}</p>
 
               {entry.sections.length > 0 && (

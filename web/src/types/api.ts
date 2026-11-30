@@ -33,6 +33,8 @@ export interface AuthStatus {
   enable_overnight: boolean;
   execution_mode: string;
   cn_hard_locked: boolean;
+  tushare_enabled?: boolean;
+  tushare_token_configured?: boolean;
   oauth_flow: OAuthFlowStatus;
 }
 

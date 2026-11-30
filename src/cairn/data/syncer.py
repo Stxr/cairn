@@ -6,16 +6,132 @@ import asyncio
 import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from statistics import median
 from typing import Any
 
 from longbridge.openapi import AdjustType, AsyncQuoteContext, HttpClient, OpenApiException
 
 from cairn.broker.auth import from_lb_candlestick, to_lb_period, to_lb_session
-from cairn.core.models import Bar, CorpAction, Market, Period, SecurityStatic, TradeSessionFilter
+from cairn.core.models import AdjustMode, Bar, CorpAction, Market, Period, SecurityStatic, TradeSessionFilter
 from cairn.data.quota import AsyncSlidingWindowLimiter, QuotaBudgetExceededError, StateDatabase, make_history_kline_limiter
 from cairn.data.storage import MARKET_TIMEZONES, MarketDataStore
 
 FLOOR_DATE_RE = re.compile(r"begin date:(\d{4}-\d{2}-\d{2})")
+
+_AUTHORITATIVE_CORP_SOURCES = frozenset({"tushare_adj", "tushare_fund_adj", "tushare_split_reconcile"})
+
+
+def _snap_split_ratio(raw_ratio: float) -> float:
+    """Snap noisy slope estimates to exact common stock/ETF split ratios when within 1.5%."""
+    if raw_ratio <= 0:
+        return 1.0
+    candidates = [float(n) for n in range(2, 51)] + [1.0 / n for n in range(2, 51)] + [1.2, 1.25, 1.5, 2.5, 3.5]
+    for cand in candidates:
+        if abs(raw_ratio - cand) / cand <= 0.015:
+            return round(cand, 6)
+    return round(raw_ratio, 6)
+
+
+def derive_corp_actions_from_raw_and_fwd(
+    symbol: str,
+    raw_bars: list[Bar],
+    fwd_bars: list[Bar],
+    *,
+    source: str = "longbridge_fwd_diff",
+) -> list[CorpAction]:
+    """Derive dividend/split `CorpAction` events by comparing NoAdjust vs ForwardAdjust daily bars.
+
+    Models Longbridge's forward adjustment uniformly across CN (additive dividend + multiplicative split),
+    HK (affine mixed), and US (pure multiplicative) via the local affine relation:
+        fwd_price = a * raw_price + b
+    where `a` is estimated robustly from intraday bar ranges `(fwd_high - fwd_low) / (raw_high - raw_low)`.
+    """
+    sym = symbol.upper().strip()
+    tz = MARKET_TIMEZONES[Market.from_symbol(sym)]
+    raw_map = {b.timestamp.astimezone(tz).strftime("%Y-%m-%d"): b for b in raw_bars if b.close > 0}
+    fwd_map = {b.timestamp.astimezone(tz).strftime("%Y-%m-%d"): b for b in fwd_bars if b.close > 0}
+    dates = sorted(set(raw_map) & set(fwd_map))
+    if len(dates) < 2:
+        return []
+
+    bar_slopes: list[float | None] = []
+    for d in dates:
+        rc, fc = raw_map[d], fwd_map[d]
+        rr = float(rc.high) - float(rc.low)
+        fr = float(fc.high) - float(fc.low)
+        bar_slopes.append((fr / rr) if (rr > 1e-6 and fr > 0) else None)
+
+    def _local_slope(idx: int, direction: int) -> float:
+        vals: list[float] = []
+        rng = range(idx, max(-1, idx - 15), -1) if direction < 0 else range(idx, min(len(dates), idx + 15))
+        for k in rng:
+            s = bar_slopes[k]
+            if s is not None:
+                vals.append(s)
+                if len(vals) >= 7:
+                    break
+        if vals:
+            return float(median(vals))
+        # Fallback to close ratio when all nearby bars are flat limit-up/down bars
+        rc, fc = raw_map[dates[idx]], fwd_map[dates[idx]]
+        return (fc.close / rc.close) if (rc.close > 0 and fc.close > 0) else 1.0
+
+    actions: list[CorpAction] = []
+    a_cur = _local_slope(0, +1)
+    r0 = float(raw_map[dates[0]].close)
+    f0 = float(fwd_map[dates[0]].close)
+    b_cur = f0 - a_cur * r0
+
+    for i in range(1, len(dates)):
+        d_prev, d_cur = dates[i - 1], dates[i]
+        r_prev, f_prev = float(raw_map[d_prev].close), float(fwd_map[d_prev].close)
+        r_cur, f_cur = float(raw_map[d_cur].close), float(fwd_map[d_cur].close)
+        if r_prev <= 0 or r_cur <= 0:
+            continue
+
+        pred_f = a_cur * r_cur + b_cur
+        rel_err = abs(f_cur - pred_f) / max(abs(f_cur), r_cur * a_cur, 1e-6)
+        if rel_err <= 1.5e-3:
+            # Gently track intercept on ordinary trading days to avoid floating-point drift
+            b_cur = f_cur - a_cur * r_cur
+            continue
+
+        a_prev = _local_slope(i - 1, -1)
+        a_new = _local_slope(i, +1)
+        b_new = f_cur - a_new * r_cur
+
+        # Post-ex equivalent price for pre-ex close: f_prev = a_new * r_equiv + b_new
+        r_equiv = (f_prev - b_new) / a_new if a_new > 0 else r_prev
+        total_factor = (r_equiv / r_prev) if r_prev > 0 else 1.0
+
+        if total_factor > 0 and abs(total_factor - 1.0) > 1e-3:
+            slope_ratio = (a_new / a_prev) if a_prev > 0 else 1.0
+            if abs(slope_ratio - 1.0) > 0.12:
+                split_ratio = _snap_split_ratio(slope_ratio)
+                cash_div = max(0.0, round(r_prev - r_equiv * split_ratio, 6))
+                if cash_div / r_prev < 1e-3:
+                    cash_div = 0.0
+            elif total_factor < 1.0:
+                split_ratio = 1.0
+                cash_div = round(r_prev * (1.0 - total_factor), 6)
+            else:
+                split_ratio = _snap_split_ratio(1.0 / total_factor)
+                cash_div = 0.0
+
+            if cash_div > 0 or (split_ratio > 0 and abs(split_ratio - 1.0) > 1e-4):
+                actions.append(
+                    CorpAction(
+                        symbol=sym,
+                        ex_date=d_cur,
+                        cash_dividend=cash_div,
+                        split_ratio=split_ratio,
+                        source=source,
+                    )
+                )
+
+        a_cur, b_cur = a_new, b_new
+
+    return actions
 
 
 @dataclass
@@ -84,37 +200,85 @@ class HistorySyncer:
                 saved.append(st)
         return saved
 
-    async def sync_corp_actions(self, symbol: str) -> int:
-        """Best-effort sync of dividend/split corporate actions via Longbridge REST API."""
-        if self.http_client is None:
+    async def sync_corp_actions(
+        self,
+        symbol: str,
+        *,
+        session: TradeSessionFilter = TradeSessionFilter.INTRADAY,
+        max_batches: int = 5,
+    ) -> int:
+        """Derive dividend/split corporate actions from Longbridge ForwardAdjust vs local NoAdjust day bars.
+
+        Strictly quota-safe: only runs when the symbol already has cached daily bars and is already
+        recorded in the current month's quota ledger (never consumes a fresh monthly symbol slot).
+        """
+        sym = symbol.upper().strip()
+        raw_bars = self.store.load_bars(sym, Period.DAY, None, None, session, AdjustMode.NONE)
+        if len(raw_bars) < 2:
             return 0
-        sym = symbol.upper()
-        actions: list[CorpAction] = []
+        if not self.state_db.has_queried_symbol_this_month(sym):
+            return 0
+
+        earliest_raw = raw_bars[0].timestamp
+        cursor: datetime | None = raw_bars[-1].timestamp + timedelta(days=1)
+        fwd_bars: list[Bar] = []
+        seen_ts: set[datetime] = set()
+
         try:
-            resp = await self.http_client.request_async(
-                "get",
-                "/v1/quote/dividends",
-                params={"symbol": sym},
-            )
-            items = resp if isinstance(resp, list) else (resp.get("list") or resp.get("dividends") or [])
-            for row in items:
-                ex_date = str(row.get("ex_date") or row.get("ex_dividend_date") or "")[:10]
-                if len(ex_date) != 10:
-                    continue
-                cash_div = float(row.get("cash_dividend") or row.get("dividend") or 0.0)
-                split_ratio = float(row.get("split_ratio") or 1.0)
-                if cash_div > 0 or (split_ratio > 0 and split_ratio != 1.0):
-                    actions.append(
-                        CorpAction(
-                            symbol=sym,
-                            ex_date=ex_date,
-                            cash_dividend=cash_div,
-                            split_ratio=split_ratio,
-                        )
-                    )
+            for _ in range(max(max_batches, 1)):
+                batch, _floor = await self._fetch_offset_batch(
+                    sym,
+                    Period.DAY,
+                    session,
+                    cursor,
+                    count=1000,
+                    adjust_type=AdjustType.ForwardAdjust,
+                )
+                if not batch:
+                    break
+                new_items = [b for b in batch if b.timestamp not in seen_ts]
+                if not new_items:
+                    break
+                for b in new_items:
+                    seen_ts.add(b.timestamp)
+                fwd_bars.extend(new_items)
+                batch_earliest = batch[0].timestamp
+                if batch_earliest <= earliest_raw or len(batch) < 1000:
+                    break
+                cursor = batch_earliest - timedelta(seconds=1)
         except Exception:
             return 0
-        return self.state_db.upsert_corp_actions(actions)
+
+        if len(fwd_bars) < 2:
+            return 0
+
+        derived = derive_corp_actions_from_raw_and_fwd(sym, raw_bars, fwd_bars)
+        tz = MARKET_TIMEZONES[Market.from_symbol(sym)]
+        cov_start = raw_bars[0].timestamp.astimezone(tz).strftime("%Y-%m-%d")
+        cov_end = raw_bars[-1].timestamp.astimezone(tz).strftime("%Y-%m-%d")
+
+        # Cleanly replace prior `longbridge_fwd_diff` rows within this span without touching authoritative sources
+        self.state_db.delete_corp_actions_by_source(
+            sym,
+            "longbridge_fwd_diff",
+            start_date=cov_start,
+            end_date=cov_end,
+        )
+        existing_auth = [
+            a for a in self.state_db.get_corp_actions(sym) if a.source in _AUTHORITATIVE_CORP_SOURCES
+        ]
+        auth_dates = [datetime.strptime(a.ex_date, "%Y-%m-%d").date() for a in existing_auth]
+
+        to_save: list[CorpAction] = []
+        for act in derived:
+            act_d = datetime.strptime(act.ex_date, "%Y-%m-%d").date()
+            if any(abs((act_d - ad).days) <= 3 for ad in auth_dates):
+                continue
+            to_save.append(act)
+
+        if not to_save:
+            return 0
+        return self.state_db.upsert_corp_actions(to_save)
 
     async def _fetch_offset_batch(
         self,
@@ -123,8 +287,9 @@ class HistorySyncer:
         session: TradeSessionFilter,
         end_cursor: datetime | None,
         count: int = 1000,
+        adjust_type: AdjustType = AdjustType.NoAdjust,
     ) -> tuple[list[Bar], str | None]:
-        """Fetch up to `count` unadjusted bars backward from `end_cursor` with retry on 301606."""
+        """Fetch up to `count` bars backward from `end_cursor` with retry on 301606."""
         lb_period = to_lb_period(period)
         lb_session = to_lb_session(session)
         # Live-verified: Longbridge history_candlesticks_by_offset interprets `time` in EXCHANGE local timezone
@@ -142,7 +307,7 @@ class HistorySyncer:
                 raw = await self.quote_ctx.history_candlesticks_by_offset(
                     symbol,
                     lb_period,
-                    AdjustType.NoAdjust,
+                    adjust_type,
                     False,  # backward in time
                     count,
                     cursor_arg,

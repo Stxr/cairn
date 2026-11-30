@@ -531,7 +531,7 @@ export function OpsCenterView({ active, onDataChanged }: OpsCenterViewProps) {
           }
           sublabel={
             report?.backup.schedule.enabled
-              ? `每 ${report.backup.schedule.interval_hours}h 自动 · 上次 ${formatIsoShort(report.backup.last_finished_at)}`
+              ? `每 ${report.backup.schedule.interval_hours}h · ${formatIsoShort(report.backup.last_finished_at).replace(/^\d{4}\//, "")}`
               : "定时未开启"
           }
           tone={
@@ -641,8 +641,10 @@ export function OpsCenterView({ active, onDataChanged }: OpsCenterViewProps) {
                         ? `${lastRun.duration_seconds ?? 0}s · 重试 ${lastRun.retries_total}`
                         : "—"}
                     </td>
-                    <td className="px-3 py-2.5 text-slate-400 max-w-md truncate" title={lastRun?.summary || sch.log_path}>
-                      {lastRun?.summary || `日志: ${sch.log_path}`}
+                    <td className="px-3 py-2.5 text-slate-400">
+                      <div className="max-w-[300px] xl:max-w-[380px] truncate" title={lastRun?.summary || sch.log_path}>
+                        {lastRun?.summary || `日志: ${sch.log_path}`}
+                      </div>
                     </td>
                   </tr>
                 );
@@ -692,10 +694,17 @@ export function OpsCenterView({ active, onDataChanged }: OpsCenterViewProps) {
                       ? `${report.backup.last_duration_seconds}s`
                       : "—"}
                   </td>
-                  <td className="px-3 py-2.5 text-slate-400 max-w-md truncate">
-                    {report.backup.last_error
-                      ? `错误: ${report.backup.last_error}`
-                      : `目标 ${report.backup.remote} · 本地 ${report.backup.local_data_mb.toFixed(1)} MB`}
+                  <td className="px-3 py-2.5 text-slate-400">
+                    {(() => {
+                      const backupSummary = report.backup.last_error
+                        ? `错误: ${report.backup.last_error}`
+                        : `目标 ${report.backup.remote} · 本地 ${report.backup.local_data_mb.toFixed(1)} MB`;
+                      return (
+                        <div className="max-w-[300px] xl:max-w-[380px] truncate" title={backupSummary}>
+                          {backupSummary}
+                        </div>
+                      );
+                    })()}
                   </td>
                 </tr>
               )}

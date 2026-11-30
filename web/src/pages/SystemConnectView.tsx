@@ -120,6 +120,29 @@ export function SystemConnectView({
   const [seedBusy, setSeedBusy] = useState(false);
 
   const [regionBusy, setRegionBusy] = useState(false);
+  const [tushareBusy, setTushareBusy] = useState(false);
+  const tushareEnabled = authStatus?.tushare_enabled ?? true;
+  const tushareTokenConfigured = authStatus?.tushare_token_configured ?? false;
+
+  const handleToggleTushare = async (nextEnabled: boolean) => {
+    setTushareBusy(true);
+    try {
+      await api.updateTushareConfig(nextEnabled);
+      toast.success(
+        nextEnabled ? "已启用 Tushare 数据源" : "已关闭 Tushare，全局切换至 Longbridge 备用模式",
+        {
+          description: nextEnabled
+            ? "日线与深度历史将优先走 Tushare · ~/.cairn/.env 已热更新"
+            : "不再请求 Tushare，自动走 Longbridge HTTP + 动态前复权反推",
+        }
+      );
+      onDataChanged();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "切换 Tushare 开关失败");
+    } finally {
+      setTushareBusy(false);
+    }
+  };
 
   const [aiModel, setAiModel] = useState(aiStatus?.model ?? "gemini-4-neon");
   const [aiThinking, setAiThinking] = useState(aiStatus?.thinking_level ?? "medium");
@@ -270,6 +293,29 @@ export function SystemConnectView({
                 buttonClassName="px-2.5 py-1 font-mono-num"
                 ariaLabel="接入区域节点"
               />
+            </div>
+
+            <div className="flex items-center justify-between gap-2 pt-1 border-t border-slate-800/70">
+              <div>
+                <div className="text-[11px] text-slate-300">启用 Tushare 数据源</div>
+                <div className="text-[10px] text-slate-500">
+                  {tushareEnabled
+                    ? tushareTokenConfigured
+                      ? "日线优先 Tushare（关闭则全走 Longbridge + 备用动态前复权）"
+                      : "未检测到 TUSHARE_TOKEN，当前自动走 Longbridge"
+                    : "已停用 · 全面走 Longbridge HTTP + 备用动态前复权"}
+                </div>
+              </div>
+              <label className="inline-flex items-center gap-1.5 text-[11px] text-slate-200 cursor-pointer select-none shrink-0">
+                <input
+                  type="checkbox"
+                  checked={tushareEnabled}
+                  disabled={tushareBusy}
+                  onChange={(e) => void handleToggleTushare(e.target.checked)}
+                  className="h-4 w-4 rounded border-slate-600 bg-slate-900 accent-cyan-400 cursor-pointer"
+                />
+                <span>{tushareEnabled ? "启用" : "停用"}</span>
+              </label>
             </div>
           </div>
 

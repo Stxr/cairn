@@ -255,6 +255,112 @@ def test_web_api_unified_sync_status_and_source_routing(tmp_path: Path) -> None:
     assert "fake_ts_token_never_leak" not in r_st.text
     st = r_st.json()
     assert st["tushare"]["configured"] is True
+    assert st["tushare"]["enabled"] is True
+    assert st["tushare"]["token_configured"] is True
     assert "longbridge" in st
     assert "catalog" in st
     assert "backup" in st
+
+    # Toggle Tushare OFF via Web API -> persisted to .env and hot-reloaded immediately
+    r_off = client.post("/api/sync/tushare-config", json={"enabled": False})
+    assert r_off.status_code == 200, r_off.text
+    off_body = r_off.json()
+    assert off_body["tushare"]["enabled"] is False
+    assert off_body["tushare"]["configured"] is False
+    assert off_body["tushare"]["token_configured"] is True
+    assert off_body["auth"]["tushare_enabled"] is False
+    assert "TUSHARE_ENABLED=false" in cfg.env_file_path.read_text(encoding="utf-8")
+
+    # Toggle Tushare back ON
+    r_on = client.post("/api/sync/tushare-config", json={"enabled": True})
+    assert r_on.status_code == 200, r_on.text
+    assert r_on.json()["tushare"]["configured"] is True
+    assert r_on.json()["auth"]["tushare_enabled"] is True
+
+
+async def test_tushare_disabled_routes_auto_sync_to_longbridge(tmp_path: Path) -> None:
+    """When TUSHARE_ENABLED=false even with a token present, AUTO sync skips Tushare and uses Longbridge."""
+    cfg = CairnSettings(
+        CAIRN_HOME=tmp_path,
+        CAIRN_DATA_DIR=tmp_path / "data",
+        CAIRN_LOGS_DIR=tmp_path / "logs",
+        CAIRN_REPORTS_DIR=tmp_path / "reports",
+        TUSHARE_TOKEN="expiring_token",
+        TUSHARE_ENABLED=False,
+    )
+    cfg.ensure_dirs()
+    db = StateDatabase(cfg.cairn_data_dir / "cairn_state.sqlite")
+    store = MarketDataStore(cfg.cairn_data_dir, db)
+    auth_svc = AuthService(settings=cfg, state_db=db, store=store, env_path=cfg.env_file_path)
+
+    fake_ts = _FakeTushareClient()
+
+    class _StubLongbridgeSyncer:
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+            self.corp_calls: list[str] = []
+
+        async def sync_static_info(self, symbols: list[str]) -> list[Any]:
+            return []
+
+        async def sync_symbol(
+            self,
+            *,
+            symbol: str,
+            period: Period,
+            start_dt: datetime,
+            end_dt: datetime | None = None,
+            session: TradeSessionFilter = TradeSessionFilter.INTRADAY,
+            force_refresh: bool = False,
+        ) -> SyncReport:
+            self.calls.append(symbol)
+            return SyncReport(
+                symbol=symbol,
+                period=period,
+                session=session,
+                fetched_bars=2,
+                total_cached_bars=2,
+                api_calls=1,
+                cache_hit_only=False,
+                new_quota_consumed=True,
+                source="longbridge",
+            )
+
+        async def sync_corp_actions(
+            self,
+            symbol: str,
+            *,
+            session: TradeSessionFilter = TradeSessionFilter.INTRADAY,
+        ) -> int:
+            self.corp_calls.append(symbol)
+            return 1
+
+    lb_syncer = _StubLongbridgeSyncer()
+
+    async def _lb_factory() -> _StubLongbridgeSyncer:
+        return lb_syncer
+
+    svc = DataSyncService(
+        auth_service=auth_svc,
+        state_db=db,
+        store=store,
+        universe_path=tmp_path / "universe.yaml",
+        syncer_factory=_lb_factory,  # type: ignore[arg-type]
+        tushare_client_factory=lambda: fake_ts,
+    )
+    assert svc.has_tushare_token is True
+    assert svc.is_tushare_enabled is False
+    assert svc.is_tushare_configured is False
+
+    rep = await svc.sync_symbol(
+        symbol="600519.SH",
+        period=Period.DAY,
+        start_dt=datetime(2026, 11, 26, tzinfo=timezone.utc),
+        end_dt=datetime(2026, 11, 27, 16, 0, tzinfo=timezone.utc),
+        source=DataSource.AUTO,
+    )
+    assert rep.source == "longbridge"
+    assert lb_syncer.calls == ["600519.SH"]
+    assert lb_syncer.corp_calls == ["600519.SH"]
+    assert len(fake_ts.calls) == 0
+

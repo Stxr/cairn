@@ -166,6 +166,14 @@ export const api = {
       method: "POST",
       body: JSON.stringify(body),
     }),
+  updateTushareConfig: (enabled: boolean) =>
+    requestJson<{
+      tushare: { configured: boolean; enabled: boolean; token_configured: boolean };
+      auth: AuthStatus;
+    }>("/api/sync/tushare-config", {
+      method: "POST",
+      body: JSON.stringify({ enabled }),
+    }),
   runDoctor: () =>
     requestJson<DoctorReport>("/api/auth/doctor", {
       method: "POST",

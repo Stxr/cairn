@@ -211,3 +211,98 @@ def test_tushare_phase6_cache_window_skip_logic() -> None:
     # No local coverage -> must NOT skip
     assert mod._is_window_covered_locally(date(2026, 10, 30), date(2026, 11, 28), None, None) is False
 
+
+def test_tushare_sync_symbol_cn_etf_fund_adj_and_incremental_split(tmp_path: Path) -> None:
+    """Syncing a CN ETF via Tushare must pull `fund_adj` into `corp_actions` and eliminate split cliffs."""
+    from datetime import datetime, timezone
+
+    from cairn.core.models import AdjustMode
+    from cairn.data.tushare import TushareSyncer
+
+    db = StateDatabase(tmp_path / "cairn_state.sqlite")
+    store = MarketDataStore(tmp_path, db)
+    macro = MacroDataStore(tmp_path)
+
+    all_daily = [
+        {"ts_code": "159558.SZ", "trade_date": "20260707", "open": 3.99, "high": 4.225, "low": 3.975, "close": 4.148, "vol": 4238782.41, "amount": 1744000.0},
+        {"ts_code": "159558.SZ", "trade_date": "20260708", "open": 4.138, "high": 4.35, "low": 3.975, "close": 4.215, "vol": 5711734.19, "amount": 2380400.0},
+        {"ts_code": "159558.SZ", "trade_date": "20260709", "open": 1.44, "high": 1.546, "low": 1.415, "close": 1.546, "vol": 15837801.82, "amount": 2327800.0},
+    ]
+    all_adj = [
+        {"ts_code": "159558.SZ", "trade_date": "20260707", "adj_factor": 1.0},
+        {"ts_code": "159558.SZ", "trade_date": "20260708", "adj_factor": 1.0},
+        {"ts_code": "159558.SZ", "trade_date": "20260709", "adj_factor": 3.0},
+    ]
+
+    class _FakeTushareClient:
+        def __init__(self) -> None:
+            self.total_requests = 0
+            self.calls: list[tuple[str, str, str]] = []
+
+        def query_date_paginated(
+            self,
+            api_name: str,
+            params: dict[str, object],
+            *,
+            date_field: str = "trade_date",
+            start_date: str,
+            end_date: str,
+            page_size_hint: int = 1900,
+        ) -> list[dict[str, object]]:
+            self.total_requests += 1
+            self.calls.append((api_name, start_date, end_date))
+            pool = all_daily if api_name == "fund_daily" else all_adj
+            return [r for r in pool if start_date <= str(r[date_field]) <= end_date]
+
+    client = _FakeTushareClient()
+    syncer = TushareSyncer(client=client, store=store, state_db=db, macro=macro)  # type: ignore[arg-type]
+
+    # 1) Initial sync strictly BEFORE split date (2026-07-07 ~ 2026-07-08)
+    syncer.sync_symbol(
+        symbol="159558.SZ",
+        period=Period.DAY,
+        start_dt=datetime(2026, 7, 7, tzinfo=timezone.utc),
+        end_dt=datetime(2026, 7, 8, 12, 0, tzinfo=timezone.utc),
+    )
+    assert db.get_corp_actions("159558.SZ") == []
+    assert any(api == "fund_adj" for api, _, _ in client.calls)
+
+    # 2) Seed a stale 1-day-early `tushare_fund_nav` split (conversion date 2026-07-08 vs exchange ex-date 2026-07-09)
+    #    and verify `fund_adj` replaces it cleanly instead of double-adjusting.
+    from cairn.core.models import CorpAction
+
+    db.upsert_corp_actions(
+        [
+            CorpAction(
+                symbol="159558.SZ",
+                ex_date="2026-07-08",
+                cash_dividend=0.0,
+                split_ratio=3.0,
+                source="tushare_fund_nav",
+            )
+        ]
+    )
+
+    # 3) Narrow incremental sync covering ONLY from the ex-split day onward (2026-07-09+)
+    syncer.sync_symbol(
+        symbol="159558.SZ",
+        period=Period.DAY,
+        start_dt=datetime(2026, 7, 9, tzinfo=timezone.utc),
+        end_dt=datetime(2026, 7, 13, 12, 0, tzinfo=timezone.utc),
+    )
+
+    actions = db.get_corp_actions("159558.SZ")
+    assert len(actions) == 1
+    assert actions[0].ex_date == "2026-07-09"
+    assert actions[0].split_ratio == 3.0
+    assert actions[0].cash_dividend == 0.0
+    assert actions[0].source == "tushare_fund_adj"
+
+    # Raw NoAdjust invariant preserved; Forward adjust scales pre-split bar cleanly by 1/3
+    raw_bars = store.load_bars("159558.SZ", Period.DAY, adjust=AdjustMode.NONE)
+    fwd_bars = store.load_bars("159558.SZ", Period.DAY, adjust=AdjustMode.FORWARD)
+    assert [round(b.close, 3) for b in raw_bars] == [4.148, 4.215, 1.546]
+    assert [round(b.close, 3) for b in fwd_bars] == [round(4.148 / 3.0, 3), round(4.215 / 3.0, 3), 1.546]
+    assert fwd_bars[1].volume == raw_bars[1].volume * 3
+
+

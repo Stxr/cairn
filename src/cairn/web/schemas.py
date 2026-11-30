@@ -193,6 +193,10 @@ class CatalogSyncRequest(BaseModel):
     markets: list[str] = Field(default_factory=lambda: ["CN", "HK", "US"])
 
 
+class TushareConfigUpdateRequest(BaseModel):
+    enabled: bool = Field(..., description="是否启用 Tushare 数据源（关闭后自动回退 Longbridge + 动态前复权）")
+
+
 class WatchlistAddRequest(BaseModel):
     symbol: str = Field(..., min_length=3, description="如 700.HK / AAPL.US / 600519.SH")
     name: str = Field(default="", description="可选显示名称；留空自动从本地目录/元数据补全")

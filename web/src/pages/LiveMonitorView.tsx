@@ -797,17 +797,21 @@ export function LiveMonitorView({
                               {isChecked && <Check className="w-3 h-3" />}
                             </span>
                           )}
-                          <div className="min-w-0">
-                            <div className="flex items-center gap-2">
-                              <span className="font-mono-num text-xs font-semibold text-slate-100">{w.symbol}</span>
-                              {w.name && <span className="text-[11px] text-slate-400 truncate">{w.name}</span>}
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <span className="font-mono-num text-xs font-semibold text-slate-100 shrink-0">{w.symbol}</span>
                               {w.cn_hard_locked && (
-                                <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/10 text-amber-300 border border-amber-500/25 shrink-0">
+                                <span className="text-[10px] px-1 py-0.2 rounded bg-amber-500/10 text-amber-300 border border-amber-500/25 shrink-0">
                                   只读
                                 </span>
                               )}
                             </div>
-                            <div className="text-[11px] text-slate-500 font-mono-num mt-0.5">
+                            {w.name && (
+                              <div className="text-[11px] text-slate-300 truncate mt-0.5" title={w.name}>
+                                {w.name}
+                              </div>
+                            )}
+                            <div className="text-[11px] text-slate-500 font-mono-num mt-0.5 truncate">
                               {w.cached_period
                                 ? `${w.cached_period} · ${w.bar_count.toLocaleString()} bars · ${formatIsoShort(w.latest_bar_ts)}`
                                 : "尚未同步本地缓存"}

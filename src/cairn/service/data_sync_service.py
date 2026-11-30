@@ -129,8 +129,16 @@ class DataSyncService:
         )
 
     @property
-    def is_tushare_configured(self) -> bool:
+    def has_tushare_token(self) -> bool:
         return self._tushare_client_factory is not None or bool(self._effective_tushare_token())
+
+    @property
+    def is_tushare_enabled(self) -> bool:
+        return bool(self.auth_service.settings.tushare_enabled)
+
+    @property
+    def is_tushare_configured(self) -> bool:
+        return self.has_tushare_token and self.is_tushare_enabled
 
     async def get_longbridge_syncer(self, *, allow_interactive_oauth: bool = False) -> HistorySyncer:
         """Lazily build HTTP-only Longbridge `HistorySyncer` (never steals `monitor`'s single WS)."""
@@ -250,9 +258,9 @@ class DataSyncService:
             session=session,
             force_refresh=force_refresh,
         )
-        if sync_metadata:
+        if sync_metadata and (not rep.cache_hit_only or not self.state_db.get_corp_actions(symbol)):
             try:
-                await syncer.sync_corp_actions(symbol)
+                await syncer.sync_corp_actions(symbol, session=session)
             except Exception:
                 pass
         return rep
@@ -486,6 +494,8 @@ class DataSyncService:
             },
             "tushare": {
                 "configured": self.is_tushare_configured,
+                "enabled": self.is_tushare_enabled,
+                "token_configured": self.has_tushare_token,
                 "http_url": self._effective_tushare_url(),
                 "current_phase": raw_ts.get("current_phase"),
                 "updated_at": raw_ts.get("updated_at"),

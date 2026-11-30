@@ -29,6 +29,7 @@ import { isValidIsoDate } from "../lib/date";
 import { getInitialTabParams, readEnumParam, useTabQuerySync } from "../lib/router";
 import type {
   AdjustMode,
+  AuthStatus,
   BackupStatusResponse,
   BarPoint,
   BarsResponse,
@@ -87,6 +88,7 @@ const SYNC_RANGE_OPTIONS: SelectOption<SyncRangePreset>[] = [
 
 interface CacheQuotaViewProps {
   active?: boolean;
+  authStatus?: AuthStatus | null;
   cacheData: CacheResponse | null;
   quotaData: QuotaResponse | null;
   symbolNames?: Record<string, string>;
@@ -141,6 +143,7 @@ function sanitizeCachePrefs(raw: unknown): Partial<CacheViewPrefs> {
 
 export function CacheQuotaView({
   active = true,
+  authStatus,
   cacheData,
   quotaData,
   symbolNames,
@@ -187,6 +190,29 @@ export function CacheQuotaView({
   const [syncSymbols, setSyncSymbols] = useState<string[]>([]);
   const [syncing, setSyncing] = useState(false);
   const [catalogSyncing, setCatalogSyncing] = useState(false);
+  const [tushareBusy, setTushareBusy] = useState(false);
+  const tushareEnabled = authStatus?.tushare_enabled ?? true;
+  const tushareTokenConfigured = authStatus?.tushare_token_configured ?? false;
+
+  const handleToggleTushare = async (nextEnabled: boolean) => {
+    setTushareBusy(true);
+    try {
+      await api.updateTushareConfig(nextEnabled);
+      toast.success(
+        nextEnabled ? "已启用 Tushare 数据源" : "已停用 Tushare，自动切换 Longbridge 备用模式",
+        {
+          description: nextEnabled
+            ? "日线与深度历史将优先走 Tushare（已持久化至 ~/.cairn/.env）"
+            : "后续同步全部走 Longbridge HTTP，并自动通过前复权对比反推除权因子",
+        }
+      );
+      onDataChanged?.();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "切换 Tushare 开关失败");
+    } finally {
+      setTushareBusy(false);
+    }
+  };
 
   // Google Drive incremental backup state (pure rclone + launchd, 0 AI)
   const [backupStatus, setBackupStatus] = useState<BackupStatusResponse | null>(null);
@@ -523,6 +549,30 @@ export function CacheQuotaView({
             <h3 className="text-sm font-semibold text-slate-100">在线增量同步（HTTP 缓存优先）</h3>
           </div>
           <div className="flex flex-wrap items-center gap-3">
+            <label
+              className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-[11px] transition select-none ${
+                tushareEnabled && tushareTokenConfigured
+                  ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-200"
+                  : "border-slate-700/80 bg-slate-900/80 text-slate-300"
+              } ${tushareBusy ? "opacity-60 cursor-wait" : "cursor-pointer hover:border-cyan-500/50"}`}
+              title="勾选：优先用 Tushare 同步日线（省长桥配额）；取消勾选：停用 Tushare，完全走 Longbridge 并自动通过 ForwardAdjust/NoAdjust 反推复权因子"
+            >
+              <input
+                type="checkbox"
+                checked={tushareEnabled}
+                disabled={tushareBusy}
+                onChange={(e) => void handleToggleTushare(e.target.checked)}
+                className="h-3.5 w-3.5 rounded border-slate-600 bg-slate-900 accent-cyan-400 cursor-pointer"
+              />
+              <span>
+                使用 Tushare
+                {!tushareEnabled
+                  ? "（已关闭 · 纯 Longbridge）"
+                  : !tushareTokenConfigured
+                  ? "（未配 Token）"
+                  : ""}
+              </span>
+            </label>
             <button
               type="button"
               disabled={catalogSyncing}
@@ -754,7 +804,7 @@ export function CacheQuotaView({
               type="button"
               disabled={backupTriggering || !backupStatus?.remote_configured}
               onClick={() => void handleRunBackup()}
-              className="md:col-span-2 inline-flex items-center justify-center gap-1.5 rounded-lg bg-gradient-to-r from-emerald-500 to-teal-500 px-3.5 py-2 text-xs font-semibold text-slate-950 hover:brightness-110 disabled:opacity-60 transition cursor-pointer"
+              className="md:col-span-2 inline-flex items-center justify-center gap-1.5 whitespace-nowrap rounded-lg bg-gradient-to-r from-emerald-500 to-teal-500 px-3.5 py-2 text-xs font-semibold text-slate-950 hover:brightness-110 disabled:opacity-60 transition cursor-pointer"
             >
               {backupTriggering ? (
                 <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -848,11 +898,11 @@ export function CacheQuotaView({
 
         {/* Per-Scope Backup Status Breakdown (Clearly shows what is backed up vs pending!) */}
         {!backupStatus?.running && backupStatus?.stage_diffs && backupStatus.stage_diffs.length > 0 && (
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-5 gap-2">
             {backupStatus.stage_diffs.map((d) => (
               <div
                 key={d.name}
-                className={`rounded-lg border px-2.5 py-2 text-[11px] flex flex-col gap-1 ${
+                className={`rounded-lg border px-2.5 py-2 text-[11px] flex flex-col gap-1 min-w-0 ${
                   d.synced
                     ? "border-emerald-500/25 bg-emerald-500/6"
                     : "border-amber-500/35 bg-amber-500/8"
@@ -861,22 +911,22 @@ export function CacheQuotaView({
                 <div className="flex items-center justify-between gap-1.5">
                   <span className="font-medium text-slate-200 truncate">{d.label}</span>
                   {d.synced ? (
-                    <span className="inline-flex items-center gap-0.5 text-[10px] text-emerald-400 shrink-0">
+                    <span className="inline-flex items-center gap-0.5 text-[10px] text-emerald-400 shrink-0 whitespace-nowrap">
                       <CheckCircle2 className="w-3 h-3" />
                       已备份
                     </span>
                   ) : (
-                    <span className="inline-flex items-center gap-0.5 text-[10px] text-amber-300 shrink-0 font-mono-num">
+                    <span className="inline-flex items-center gap-0.5 text-[10px] text-amber-300 shrink-0 font-mono-num whitespace-nowrap">
                       <CircleAlert className="w-3 h-3 text-amber-400" />
                       待备 +{d.pending_files}
                     </span>
                   )}
                 </div>
-                <div className="flex items-center justify-between text-[10px] font-mono-num text-slate-400">
-                  <span>
+                <div className="flex items-center justify-between gap-2 text-[10px] font-mono-num text-slate-400">
+                  <span className="whitespace-nowrap">
                     {d.backed_up_files.toLocaleString()}/{d.total_files.toLocaleString()} 文件
                   </span>
-                  <span>
+                  <span className="whitespace-nowrap">
                     {d.synced ? formatBytesHuman(d.total_bytes) : `待传 ${formatBytesHuman(d.pending_bytes)}`}
                   </span>
                 </div>

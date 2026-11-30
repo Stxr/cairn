@@ -457,8 +457,10 @@ def adj_factors_to_corp_actions(
     symbol: str,
     adj_rows: list[dict[str, Any]],
     daily_close_by_date: dict[str, float],
+    *,
+    source: str = "tushare_adj",
 ) -> list[CorpAction]:
-    """Synthesize Cairn `CorpAction` events from Tushare `adj_factor` jumps for dynamic forward adjust."""
+    """Synthesize Cairn `CorpAction` events from Tushare `adj_factor` / `fund_adj` jumps for dynamic forward adjust."""
     ordered = sorted(
         [r for r in adj_rows if r.get("trade_date") and r.get("adj_factor") is not None],
         key=lambda r: str(r["trade_date"]),
@@ -487,7 +489,7 @@ def adj_factors_to_corp_actions(
                             ex_date=ex_date_iso,
                             cash_dividend=max(0.0, cash_div),
                             split_ratio=1.0,
-                            source="tushare_adj",
+                            source=source,
                         )
                     )
                 elif ratio > 0:
@@ -497,7 +499,7 @@ def adj_factors_to_corp_actions(
                             ex_date=ex_date_iso,
                             cash_dividend=0.0,
                             split_ratio=round(ratio, 6),
-                            source="tushare_adj",
+                            source=source,
                         )
                     )
         prev_factor = cur_factor
@@ -929,6 +931,10 @@ class MacroDataStore:
         tz = MARKET_TIMEZONES[Market.CN]
         counts: dict[str, int] = {}
         for sym in target_syms:
+            # Prefer authoritative exchange-aligned `tushare_fund_adj` over NAV-inferred records
+            if any(a.source == "tushare_fund_adj" for a in state_db.get_corp_actions(sym)):
+                counts[sym] = 0
+                continue
             nav_df = self.read_table("fund_nav", sym)
             if nav_df is None or nav_df.is_empty():
                 continue
@@ -1790,6 +1796,82 @@ class TushareSyncer:
         except ValueError:
             return None, None, int(cov.get("bar_count", 0))
 
+    def sync_cn_adj_factors(
+        self,
+        *,
+        symbol: str,
+        start_date: str,
+        end_date: str,
+        close_by_date: dict[str, float] | None = None,
+    ) -> int:
+        """Sync CN stock (`adj_factor`) or ETF (`fund_adj`) adjustment factors into `corp_actions`.
+
+        Merges newly fetched rows with cached `macro/adj_factor` history before detecting jumps so
+        narrow incremental sync windows never miss an ex-date transition across window boundaries.
+        """
+        sym = symbol.upper().strip()
+        ts_code, market = cairn_to_tushare_code(sym)
+        if ts_code is None or market != Market.CN:
+            return 0
+        kind = classify_cn_symbol(sym)
+        if kind == "stock":
+            api_name = "adj_factor"
+            source = "tushare_adj"
+            page_hint = 3900
+        elif kind == "etf":
+            api_name = "fund_adj"
+            source = "tushare_fund_adj"
+            page_hint = 1900
+        else:
+            return 0
+
+        adj_rows = self.client.query_date_paginated(
+            api_name,
+            {"ts_code": ts_code},
+            start_date=start_date,
+            end_date=end_date,
+            page_size_hint=page_hint,
+        )
+        if adj_rows:
+            self.macro.upsert_rows("adj_factor", sym, adj_rows, unique_cols=["ts_code", "trade_date"])
+
+        merged_df = self.macro.read_table("adj_factor", sym)
+        all_adj_rows = merged_df.to_dicts() if merged_df is not None and not merged_df.is_empty() else adj_rows
+        if len(all_adj_rows) < 2:
+            return 0
+
+        closes: dict[str, float] = {}
+        cn_tz = MARKET_TIMEZONES[Market.CN]
+        for b in self.store.load_bars(sym, Period.DAY, adjust=AdjustMode.NONE):
+            closes[b.timestamp.astimezone(cn_tz).strftime("%Y%m%d")] = b.close
+        if close_by_date:
+            closes.update(close_by_date)
+
+        if kind == "etf":
+            # Replace lower-accuracy `tushare_fund_nav` inferences within the covered `fund_adj` span
+            # (with a 5-day leading buffer because fund_nav shifts on the conversion date, 1 trading day
+            # before the exchange ex-date, which would otherwise cause double adjustment).
+            dates8 = sorted(str(r["trade_date"])[:8] for r in all_adj_rows if r.get("trade_date"))
+            if dates8:
+                min_d = datetime.strptime(dates8[0], "%Y%m%d").date() - timedelta(days=5)
+                max_d = datetime.strptime(dates8[-1], "%Y%m%d").date()
+                self.state_db.delete_corp_actions_by_source(
+                    sym,
+                    "tushare_fund_nav",
+                    start_date=min_d.isoformat(),
+                    end_date=max_d.isoformat(),
+                )
+
+        existing_ex = {a.ex_date for a in self.state_db.get_corp_actions(sym)}
+        synth = [
+            a
+            for a in adj_factors_to_corp_actions(sym, all_adj_rows, closes, source=source)
+            if a.ex_date not in existing_ex
+        ]
+        if not synth:
+            return 0
+        return self.state_db.upsert_corp_actions(synth)
+
     def sync_symbol(
         self,
         *,
@@ -1846,29 +1928,19 @@ class TushareSyncer:
                 )
                 bars = tushare_daily_to_bars(sym, Market.CN, rows, is_cn_lot_vol=True)
                 total_cached = self.store.save_bars(bars, session=session) if bars else cached_count
-                if kind == "stock":
+                if kind in ("stock", "etf"):
                     try:
-                        adj_rows = self.client.query_date_paginated(
-                            "adj_factor",
-                            {"ts_code": ts_code},
-                            start_date=start_str,
-                            end_date=end_str,
-                            page_size_hint=3900,
-                        )
-                        self.macro.upsert_rows("adj_factor", sym, adj_rows, unique_cols=["ts_code", "trade_date"])
                         close_by_date = {
                             str(r["trade_date"]): float(r["close"])
                             for r in rows
                             if r.get("trade_date") and r.get("close") is not None
                         }
-                        existing_ex = {a.ex_date for a in self.state_db.get_corp_actions(sym)}
-                        synth = [
-                            a
-                            for a in adj_factors_to_corp_actions(sym, adj_rows, close_by_date)
-                            if a.ex_date not in existing_ex
-                        ]
-                        if synth:
-                            self.state_db.upsert_corp_actions(synth)
+                        self.sync_cn_adj_factors(
+                            symbol=sym,
+                            start_date=start_str,
+                            end_date=end_str,
+                            close_by_date=close_by_date,
+                        )
                     except Exception:
                         pass
             else:
@@ -2078,10 +2150,12 @@ class TushareSyncer:
                             unique_cols=["ts_code", "nav_date"],
                             sort_col="nav_date",
                         )
-                        close_by_d = self.macro._read_daily_close_map(etf_code, market=Market.CN)
-                        nav_actions = fund_nav_to_corp_actions(etf_code, rows, close_by_d)
-                        if nav_actions:
-                            self.state_db.upsert_corp_actions(nav_actions)
+                        nav_actions: list[CorpAction] = []
+                        if not any(a.source == "tushare_fund_adj" for a in self.state_db.get_corp_actions(etf_code)):
+                            close_by_d = self.macro._read_daily_close_map(etf_code, market=Market.CN)
+                            nav_actions = fund_nav_to_corp_actions(etf_code, rows, close_by_d)
+                            if nav_actions:
+                                self.state_db.upsert_corp_actions(nav_actions)
                         log(f"  fund_nav {etf_code}: {cnt} rows cached (+{len(nav_actions)} corp_actions)")
                         state.mark_done(k_nav, self.client)
                     except Exception as exc:
@@ -2202,27 +2276,19 @@ class TushareSyncer:
                         log(f"  WARN CN day {sym}: {exc}")
                         state.mark_failed(k_day, str(exc), self.client)
 
-                if kind == "stock":
+                if kind in ("stock", "etf"):
                     k_adj = f"p3:cn_adj:{sym}"
                     if not state.is_done(k_adj):
                         try:
-                            adj_rows = self.client.query_date_paginated(
-                                "adj_factor", {"ts_code": sym}, start_date=start_ny, end_date=today_str, page_size_hint=3900
+                            self.sync_cn_adj_factors(
+                                symbol=sym,
+                                start_date=start_ny,
+                                end_date=today_str,
+                                close_by_date=close_by_date,
                             )
-                            self.macro.upsert_rows("adj_factor", sym, adj_rows, unique_cols=["ts_code", "trade_date"])
-                            if not close_by_date:
-                                for b in self.store.load_bars(sym, Period.DAY):
-                                    close_by_date[b.timestamp.astimezone().strftime("%Y%m%d")] = b.close
-                            existing_ex = {a.ex_date for a in self.state_db.get_corp_actions(sym)}
-                            synth = [
-                                a for a in adj_factors_to_corp_actions(sym, adj_rows, close_by_date)
-                                if a.ex_date not in existing_ex
-                            ]
-                            if synth:
-                                self.state_db.upsert_corp_actions(synth)
                             state.mark_done(k_adj, self.client)
                         except Exception as exc:
-                            log(f"  WARN CN adj_factor {sym}: {exc}")
+                            log(f"  WARN CN {('fund_adj' if kind == 'etf' else 'adj_factor')} {sym}: {exc}")
                             state.mark_failed(k_adj, str(exc), self.client)
 
         # Phase 4: HK & US Universe Daily Bars

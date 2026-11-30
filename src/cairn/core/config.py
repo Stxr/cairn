@@ -120,6 +120,7 @@ GEMINI_API_KEY=
 GEMINI_MODEL=gemini-4-neon
 CAIRN_AI_THINKING_LEVEL=medium
 
+TUSHARE_ENABLED=true
 TUSHARE_TOKEN=
 TUSHARE_HTTP_URL=https://api.tushare.pro
 
@@ -263,6 +264,7 @@ class CairnSettings(BaseSettings):
     cairn_ai_thinking_level: str = Field(default="medium", alias="CAIRN_AI_THINKING_LEVEL")
 
     # Optional Tushare / compatible HTTP proxy (for A-share macro, ETF shares, long-horizon daily/min archives)
+    tushare_enabled: bool = Field(default=True, alias="TUSHARE_ENABLED")
     tushare_token: str = Field(default="", alias="TUSHARE_TOKEN")
     tushare_http_url: str = Field(default="https://api.tushare.pro", alias="TUSHARE_HTTP_URL")
 

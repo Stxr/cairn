@@ -2434,6 +2434,139 @@ def ops_repair_splits_cmd(
         console.print(f"  [red]✗ {sym}: {err}[/red]")
 
 
+@ops_app.command("audit")
+def ops_audit_cmd(
+    market: Optional[str] = typer.Option(None, "--market", "-m", help="可选市场过滤: CN | HK | US"),
+    period: str = typer.Option("day", "--period", "-p", help="扫描周期: day | 1m | 1h | all（默认 day）"),
+    symbols: Optional[str] = typer.Option(None, "--symbols", help="可选逗号分隔标的列表"),
+    cliff_drop: float = typer.Option(0.35, "--cliff-drop", help="未复权/断层跌幅告警阈值（默认 0.35 即 -35%）"),
+    stale_days: int = typer.Option(14, "--stale-days", help="日线停更提示天数阈值，0 表示关闭（默认 14）"),
+    probe_feeds: bool = typer.Option(False, "--probe-feeds", help="附加联网探测全球行情上游通道与降级/WAF 健康状态"),
+    json_output: bool = typer.Option(False, "--json", help="以 JSON 格式输出完整审计报告"),
+    fail_on_error: bool = typer.Option(False, "--fail-on-error", help="存在 error 级数据异常时返回退出码 1（适合 CI/定时任务）"),
+) -> None:
+    """扫描本地 Parquet 缓存与 SQLite 状态，自动发现复权悬崖、OHLCV 异常、单真理源违规与元数据漂移。"""
+    import json as _json
+    from cairn.data.quality_audit import audit_market_data_store
+
+    settings, state_db, store, _, _ = _load_runtime()
+    eff_market: Market | None = None
+    if market and market.strip():
+        try:
+            eff_market = Market(market.strip().upper())
+        except ValueError:
+            console.print(f"[bold red]✗ 无效市场: {market}（可选 CN / HK / US）[/bold red]")
+            raise typer.Exit(code=1)
+
+    eff_period: Period | None = None
+    if period and period.strip().lower() != "all":
+        try:
+            eff_period = Period(period.strip().lower())
+        except ValueError:
+            console.print(f"[bold red]✗ 无效周期: {period}（可选 day / 1m / 1h / all）[/bold red]")
+            raise typer.Exit(code=1)
+
+    sym_list = [s.strip().upper() for s in symbols.split(",") if s.strip()] if symbols else None
+    report = audit_market_data_store(
+        store,
+        state_db,
+        market=eff_market,
+        period=eff_period,
+        symbols=sym_list,
+        cliff_drop_pct=cliff_drop,
+        stale_days=stale_days,
+    )
+
+    if probe_feeds:
+        from cairn.service.global_market_service import GlobalMarketService
+
+        async def _probe() -> dict[str, Any]:
+            svc = GlobalMarketService()
+            t0 = time.monotonic()
+            try:
+                snap = await svc.get_snapshot(force_refresh=True)
+                elapsed_ms = round((time.monotonic() - t0) * 1000.0, 1)
+                groups = snap.get("groups") or []
+                total_assets = sum(len(g.get("items") or []) for g in groups)
+                live_assets = sum(
+                    1
+                    for g in groups
+                    for item in (g.get("items") or [])
+                    if item.get("price") is not None
+                )
+                return {
+                    "ok": live_assets > 0,
+                    "elapsed_ms": elapsed_ms,
+                    "live_assets": live_assets,
+                    "total_assets": total_assets,
+                    "degraded": bool(snap.get("degraded")),
+                    "source_health": snap.get("source_health") or {},
+                    "warnings": snap.get("warnings") or [],
+                }
+            except Exception as exc:
+                return {
+                    "ok": False,
+                    "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 1),
+                    "error": str(exc),
+                }
+            finally:
+                await svc.aclose()
+
+        report.feed_probe = asyncio.run(_probe())
+
+    if json_output:
+        typer.echo(_json.dumps(report.to_dict(), ensure_ascii=False, indent=2))
+        if fail_on_error and not report.ok:
+            raise typer.Exit(code=1)
+        return
+
+    status_badge = "[bold green]PASS[/bold green]" if report.ok else "[bold red]FAIL[/bold red]"
+    console.print(
+        f"数据质量哨兵巡检 {status_badge} · 扫描序列 {report.scanned_series} 个 / "
+        f"K 线 {report.scanned_bars:,} 根 · "
+        f"[red]error={report.error_count}[/red] "
+        f"[yellow]warning={report.warning_count}[/yellow] "
+        f"[cyan]info={report.info_count}[/cyan]"
+    )
+    if report.by_category:
+        summary_parts = [f"{k}={v}" for k, v in sorted(report.by_category.items())]
+        console.print(f"  分类汇总：{', '.join(summary_parts)}")
+
+    if report.issues:
+        tbl = Table(title=f"数据质量异常明细（显示前 {min(len(report.issues), 40)} / 共 {len(report.issues)} 条）")
+        tbl.add_column("级别", style="bold")
+        tbl.add_column("分类")
+        tbl.add_column("标的")
+        tbl.add_column("周期")
+        tbl.add_column("日期")
+        tbl.add_column("说明")
+        sev_style = {"error": "[red]ERROR[/red]", "warning": "[yellow]WARN[/yellow]", "info": "[cyan]INFO[/cyan]"}
+        for item in report.issues[:40]:
+            tbl.add_row(
+                sev_style.get(item.severity, item.severity),
+                item.category,
+                item.symbol,
+                item.period,
+                item.trade_date or "-",
+                item.message,
+            )
+        console.print(tbl)
+
+    if report.feed_probe is not None:
+        fp = report.feed_probe
+        fp_ok = "[green]OK[/green]" if fp.get("ok") else "[red]FAIL[/red]"
+        console.print(
+            f"  外源行情探针 {fp_ok} · 耗时 {fp.get('elapsed_ms')}ms · "
+            f"可用标的 {fp.get('live_assets', 0)}/{fp.get('total_assets', 0)} · "
+            f"degraded={fp.get('degraded', False)}"
+        )
+        if fp.get("error"):
+            console.print(f"  [red]探针异常: {fp['error']}[/red]")
+
+    if fail_on_error and not report.ok:
+        raise typer.Exit(code=1)
+
+
 @ops_app.command("alert-test")
 def ops_alert_test_cmd() -> None:
     """发送一条测试运维告警卡片到飞书与 macOS 通知，验证失败告警通道。"""

@@ -137,7 +137,7 @@ flowchart TB
 | :--- | :--- | :--- | :--- | :--- |
 | **Longbridge 注册与授权** | `AuthService` | `cairn auth register` + 终端拉起浏览器授权 | 弹窗**一键自动注册 + 跳转浏览器授权 + 热生效**（亦支持 Token 模式） | `/status` 查看状态 |
 | **系统全链路体检** | `AuthService.run_doctor()` | `cairn doctor` (Rich 表格) | 「连接与体检」页一键运行，可视化呈现权限包与三地探针 | `/doctor` 全链路体检卡片 + `/status` 摘要 |
-| **行情同步与配额管理** | `DataSyncService` (`HistorySyncer` + `TushareSyncer` + `StateDatabase`) | `cairn sync --source auto\|longbridge\|tushare` / `cache` / `quota --seed` | 回测缺失自动同步 + 在线同步（支持 `auto`/`longbridge`/`tushare`）+ `/api/sync/status` | `/sync` / `/cache` / `/quota [seed]` |
+| **行情同步与配额管理** | `DataSyncService` (`HistorySyncer` + `TushareSyncer` + `StateDatabase`) | `cairn sync --source auto\|longbridge\|tushare` / `cache` / `quota --seed` | 回测缺失自动同步 + 在线同步（支持 `auto`/`longbridge`/`tushare`）+ `/api/sync/status` + `/api/sync/tushare-config`（`TUSHARE_ENABLED` 热开关） | `/sync` / `/cache` / `/quota [seed]` |
 | **三地观察池与证券目录** | `WatchlistService` + `catalog.py` | `cairn watchlist` / `cairn catalog` | 页面管理三地观察池 + 在线证券代码检索 | `/watchlist`（兼容 `/watch`）+ `/catalog` |
 | **历史回测与参数寻优** | `BacktestEngine` + `run_parameter_grid` | `cairn backtest` + HTML 报告 | 回测工作台（K 线/指标/买卖点联动）+ 2D 参数热力图 | `/backtest <标的> [策略] [周期] [天数]` |
 | **实时监控与飞书 WS** | `RuntimeManager` | `cairn monitor` / `cairn bot [sync-commands]` / `cairn daemon` | 实时监控看板**一键启停监控与飞书 WS**、查看实时事件流 | `/` 原生斜杠补全 + `/pause` `/resume` `/status` `/quote` |
@@ -182,7 +182,7 @@ flowchart TB
 ### 5.2 单一 K 线真理源 + 动态前复权
 
 - 所有入库 K 线严格拉取 `AdjustType.NoAdjust`（原始不复权价格）并按 `(timestamp)` 主键去重排序，**全系统仅保留 `cache/bars/` 一份 K 线底表**。
-- 分红拆股事件（含长桥 `corp_actions`、Tushare `adj_factor` 及由 `fund_nav` 推导的 A 股 ETF 分红/折算因子）统一存入 `cairn_state.sqlite` 的 `corp_actions` 表，查询 `load_bars(..., adjust=AdjustMode.FORWARD)` 时按除权日动态乘性折算。
+- 分红拆股事件（含 Tushare 股票 `adj_factor` / ETF `fund_adj`、以及无 Tushare 时的 Longbridge `ForwardAdjust` vs `NoAdjust` 仿射反推 `longbridge_fwd_diff`）统一存入 `cairn_state.sqlite` 的 `corp_actions` 表，查询 `load_bars(..., adjust=AdjustMode.FORWARD)` 时按除权日动态乘性折算。
 - 优势：历史已确定的 K 线永远无需因未来除权除息重拉，也不会因多套 K 线更新周期不一致而出现“定时任务已同步最新交易日、研究/回测页却仍停留在旧日期”的数据分裂。
 
 ---

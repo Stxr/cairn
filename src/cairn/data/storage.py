@@ -119,27 +119,43 @@ class MarketDataStore:
         if not bars:
             return 0
 
-        # Group by (symbol, market, period)
+        # Group by (symbol, market, period), dropping corrupt zero/non-finite price placeholder bars
         grouped: dict[tuple[str, Market, Period], list[Bar]] = {}
         for b in bars:
+            o, h, l, c = float(b.open), float(b.high), float(b.low), float(b.close)
+            if not (o > 0 and h > 0 and l > 0 and c > 0 and o == o and h == h and l == l and c == c):
+                continue
             key = (b.symbol.upper(), b.market, b.period)
             grouped.setdefault(key, []).append(b)
 
         total_rows_written = 0
         for (symbol, market, period), group_bars in grouped.items():
+            opens = [float(b.open) for b in group_bars]
+            closes = [float(b.close) for b in group_bars]
+            # Enforce OHLCV structural invariants at ingestion:
+            # 1) high >= max(open, close) and low <= min(open, close) (prevents opening-auction OHLC inversions)
+            # 2) volume >= 0 and turnover >= 0 (prevents upstream negative delta turnover glitches)
+            highs = [max(float(b.high), o, c) for b, o, c in zip(group_bars, opens, closes)]
+            lows = [min(float(b.low), o, c) for b, o, c in zip(group_bars, opens, closes)]
+            vols = [max(0, int(b.volume)) for b in group_bars]
+            raw_vols = [max(0, int(b.raw_volume)) for b in group_bars]
+            turnovers = [
+                max(0.0, float(b.turnover)) if float(b.turnover) == float(b.turnover) else 0.0
+                for b in group_bars
+            ]
             new_df = pl.DataFrame(
                 {
                     "symbol": [symbol] * len(group_bars),
                     "market": [market.value] * len(group_bars),
                     "period": [period.value] * len(group_bars),
                     "timestamp": [b.timestamp.astimezone(timezone.utc) for b in group_bars],
-                    "open": [float(b.open) for b in group_bars],
-                    "high": [float(b.high) for b in group_bars],
-                    "low": [float(b.low) for b in group_bars],
-                    "close": [float(b.close) for b in group_bars],
-                    "volume": [int(b.volume) for b in group_bars],
-                    "raw_volume": [int(b.raw_volume) for b in group_bars],
-                    "turnover": [float(b.turnover) for b in group_bars],
+                    "open": opens,
+                    "high": highs,
+                    "low": lows,
+                    "close": closes,
+                    "volume": vols,
+                    "raw_volume": raw_vols,
+                    "turnover": turnovers,
                     "session": [b.session for b in group_bars],
                 },
                 schema=BAR_SCHEMA,

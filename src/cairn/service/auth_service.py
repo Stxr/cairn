@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -148,6 +149,8 @@ class AuthService:
             "enable_overnight": bool(s.longbridge_enable_overnight),
             "execution_mode": s.cairn_execution_mode.value,
             "cn_hard_locked": True,
+            "tushare_enabled": bool(s.tushare_enabled),
+            "tushare_token_configured": bool(s.tushare_token.strip() or os.environ.get("TUSHARE_TOKEN", "").strip()),
             "oauth_flow": flow_dict,
         }
 
@@ -337,6 +340,15 @@ class AuthService:
         if updates:
             persist_env_vars(self.env_path, updates)
             self.reload_settings()
+        return self.get_status()
+
+    def update_tushare_config(self, *, enabled: bool) -> dict[str, Any]:
+        """Persist `TUSHARE_ENABLED` toggle to `.env` and hot-reload settings without restarting."""
+        val = "true" if enabled else "false"
+        persist_env_vars(self.env_path, {"TUSHARE_ENABLED": val})
+        if "TUSHARE_ENABLED" in os.environ:
+            os.environ["TUSHARE_ENABLED"] = val
+        self.reload_settings()
         return self.get_status()
 
     def update_ai_config(

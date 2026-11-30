@@ -778,8 +778,13 @@ export function MarketResearchView({
 
           <div className="rounded-xl border border-slate-800/80 bg-[#0d1424]/90 px-3.5 py-2.5">
             <div className="text-[11px] text-slate-400">已加载 K 线 ({barsResp.count.toLocaleString()} 根)</div>
-            <div className="mt-1 font-mono-num text-[11px] text-slate-300 truncate">
-              {formatIsoShort(stats.earliest, barsResp.timezone)} → {formatIsoShort(stats.latest, barsResp.timezone)}
+            <div
+              className="mt-1 font-mono-num text-[11px] text-slate-300 truncate"
+              title={`${formatIsoShort(stats.earliest, barsResp.timezone)} → ${formatIsoShort(stats.latest, barsResp.timezone)}`}
+            >
+              {period === "day" || period === "week" || period === "month"
+                ? `${formatIsoShort(stats.earliest, barsResp.timezone).slice(0, 10)} → ${formatIsoShort(stats.latest, barsResp.timezone).slice(0, 10)}`
+                : `${formatIsoShort(stats.earliest, barsResp.timezone)} → ${formatIsoShort(stats.latest, barsResp.timezone)}`}
             </div>
           </div>
         </div>

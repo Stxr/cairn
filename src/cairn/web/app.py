@@ -35,6 +35,7 @@ from cairn.core.errors import CairnDomainError
 from cairn.core.models import AdjustMode, Bar, ExecutionMode, Market, Period, TradeSessionFilter
 from cairn.data.catalog import suggest_symbols_online, sync_symbol_catalog
 from cairn.data.ops_log import OpsLogDatabase
+from cairn.data.quality_audit import audit_market_data_store
 from cairn.data.quota import QuotaBudgetExceededError, StateDatabase, make_history_kline_limiter
 from cairn.data.storage import MARKET_TIMEZONES, MarketDataStore
 from cairn.data.syncer import HistorySyncer, SyncReport
@@ -73,6 +74,7 @@ from cairn.web.schemas import (
     QuotaSeedRequest,
     SyncRequest,
     TokenConfigRequest,
+    TushareConfigUpdateRequest,
     WatchlistAddRequest,
     WatchlistBatchAddRequest,
     WatchlistBatchRemoveRequest,
@@ -115,6 +117,14 @@ def _default_dist_dir() -> Path:
     return Path(__file__).resolve().parents[3] / "web" / "dist"
 
 
+def _safe_validate_params(strat_cls: type[Any], params: dict[str, Any]) -> bool:
+    """Safely validate strategy params, treating malformed types/values as invalid (400) rather than 500."""
+    try:
+        return bool(strat_cls.validate_params(params))
+    except (TypeError, ValueError):
+        return False
+
+
 def _parse_date_bounds(
     start: str | None,
     end: str | None,
@@ -125,9 +135,15 @@ def _parse_date_bounds(
     start_dt: datetime | None = None
 
     if end:
-        end_dt = datetime.fromisoformat(f"{end[:10]}T23:59:59+00:00")
+        try:
+            end_dt = datetime.fromisoformat(f"{end[:10]}T23:59:59+00:00")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=f"无效结束日期格式（需要 YYYY-MM-DD）: {end}") from exc
     if start:
-        start_dt = datetime.fromisoformat(f"{start[:10]}T00:00:00+00:00")
+        try:
+            start_dt = datetime.fromisoformat(f"{start[:10]}T00:00:00+00:00")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=f"无效开始日期格式（需要 YYYY-MM-DD）: {start}") from exc
     elif days is not None:
         anchor = end_dt
         if anchor is None and latest_cached_iso:
@@ -1085,6 +1101,15 @@ def create_app(
             "backup": backup_svc.get_status(include_remote=False),
         }
 
+    @app.post("/api/sync/tushare-config")
+    async def update_tushare_config(req: TushareConfigUpdateRequest) -> dict[str, Any]:
+        """Toggle Tushare data-source routing on/off (persisted to ~/.cairn/.env and hot-reloaded)."""
+        auth_status = auth_svc.update_tushare_config(enabled=req.enabled)
+        return {
+            "tushare": data_sync_svc.get_status()["tushare"],
+            "auth": auth_status,
+        }
+
     @app.post("/api/sync")
     async def sync_data(req: SyncRequest) -> dict[str, Any]:
         """Unified cache-first incremental sync across Longbridge & Tushare (never disrupts monitor WS)."""
@@ -1454,6 +1479,45 @@ def create_app(
             ],
         }
 
+    @app.get("/api/ops/audit")
+    async def get_ops_audit(
+        market: str | None = Query(default=None, description="可选市场过滤: CN | HK | US"),
+        period: str | None = Query(default=None, description="可选周期过滤: day | 1m | 1h"),
+        symbols: str | None = Query(default=None, description="可选逗号分隔标的列表"),
+        cliff_drop_pct: float = Query(default=0.35, ge=0.05, le=0.95),
+        stale_days: int = Query(default=14, ge=0, le=3650),
+        limit: int = Query(default=200, ge=1, le=1000),
+    ) -> dict[str, Any]:
+        eff_market: Market | None = None
+        if market and market.strip():
+            try:
+                eff_market = Market(market.strip().upper())
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=f"无效市场 '{market}'") from exc
+
+        eff_period: Period | None = None
+        if period and period.strip() and period.strip().lower() != "all":
+            try:
+                eff_period = Period(period.strip().lower())
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=f"无效周期 '{period}'") from exc
+
+        sym_list = [s.strip().upper() for s in symbols.split(",") if s.strip()] if symbols else None
+        report = await asyncio.to_thread(
+            audit_market_data_store,
+            data_store,
+            db,
+            market=eff_market,
+            period=eff_period,
+            symbols=sym_list,
+            cliff_drop_pct=cliff_drop_pct,
+            stale_days=stale_days,
+        )
+        payload = report.to_dict()
+        payload["total_issues"] = len(report.issues)
+        payload["issues"] = payload["issues"][:limit]
+        return payload
+
     @app.post("/api/ops/repair-gaps")
     async def post_ops_repair_gaps(req: OpsRepairGapsRequest | None = None) -> dict[str, Any]:
         eff = req or OpsRepairGapsRequest()
@@ -1809,7 +1873,7 @@ def create_app(
 
         strat_cls = STRATEGY_REGISTRY[strat_key]
         merged_params = {**strat_cls.default_params(), **req.params}
-        if not strat_cls.validate_params(merged_params):
+        if not _safe_validate_params(strat_cls, merged_params):
             raise HTTPException(status_code=400, detail=f"策略参数不合法: {merged_params}")
 
         initial_state: dict[str, Any] | None = None
@@ -1927,7 +1991,7 @@ def create_app(
                 detail=f"策略 '{strat_cls.DISPLAY_NAME or strat_key}' 不支持多标的批量扫描，请运行单标的回测。",
             )
         merged_params = {**strat_cls.default_params(), **req.params}
-        if not strat_cls.validate_params(merged_params):
+        if not _safe_validate_params(strat_cls, merged_params):
             raise HTTPException(status_code=400, detail=f"策略参数不合法: {merged_params}")
 
         batch_initial_state: dict[str, Any] | None = None
@@ -2114,7 +2178,7 @@ def create_app(
 
                 overrides = req.params_by_strategy.get(strat_key) or {}
                 merged_params = {**strat_cls.default_params(), **overrides}
-                if not strat_cls.validate_params(merged_params):
+                if not _safe_validate_params(strat_cls, merged_params):
                     skipped.append({"strategy_type": strat_key, "reason": f"策略参数不合法: {merged_params}"})
                     continue
 
@@ -2216,7 +2280,7 @@ def create_app(
                     lot_size=st.lot_size if st else None,
                     initial_state=grid_initial_state,
                 )
-            except ValueError as exc:
+            except (ValueError, TypeError) as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
 
             payload = {
@@ -2258,7 +2322,7 @@ def create_app(
                 detail="多标的组合回测暂不支持 AI 融合策略，请选择确定性策略（如 300ETF 宏观资金流双引擎）。",
             )
         merged_params = {**strat_cls.default_params(), **req.params}
-        if not strat_cls.validate_params(merged_params):
+        if not _safe_validate_params(strat_cls, merged_params):
             raise HTTPException(status_code=400, detail=f"策略参数不合法: {merged_params}")
 
         port_initial_state: dict[str, Any] | None = None
@@ -2276,7 +2340,7 @@ def create_app(
             sym = item.symbol.strip().upper()
             try:
                 Market.from_symbol(sym)
-            except ValueError as exc:
+            except (ValueError, TypeError) as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
             weight_by_sym[sym] = weight_by_sym.get(sym, 0.0) + float(item.weight)
 

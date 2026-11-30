@@ -112,10 +112,10 @@ pnpm --dir web dev
 ### 🧪 量化实验室
 4. **单标的回测（Backtest Workbench）**
    - **缓存优先 + 缺失自动拉取**：本地有缓存时直接走 DuckDB 零 API 消耗；本地无缓存且开启「缓存缺失时自动拉取」（默认开启）时，后端自动通过统一 `DataSyncService`（支持 Longbridge HTTP 与 Tushare 自动路由）拉取落盘并无缝完成回测。
-   - **分组策略库**：涵盖**宏观资金流与经济周期策略**（`四维宏观全天候打分卡`，融合股债性价比 ERP + M1 3M 拐头 + 社融信用脉冲 + 300ETF 国家队资金/MA60，严格次月 18 日滞后防未来函数；以及 `300ETF 宏观资金流双引擎`，基于四大头部沪深300 ETF 占流通市值比 + 标的 MA60，支持 `0%/50%/100%` 分档仓位与纯脉冲模式）、**量价结合策略**（`VWAP 量价通道回归`、`VPA 量价动能突破`、`MFI 资金流量共振`）、**AI 融合策略**（`AI 量价资讯融合`，基于可插拔 `LLMProvider` 抽象，严格过滤 `published_at <= bar.timestamp` 防未来函数）以及**经典技术策略**（`EMA 双均线`、`ORB 开盘区间突破`、`RSI + 布林带`）。
+   - **分组策略库**：涵盖**宏观资金流与经济周期策略**（`五维宏观全天候打分卡`，融合股债性价比 ERP + M1 3M 拐头 + 社融信用脉冲 + 300ETF 国家队资金/MA60 + CPI-PPI 剪刀差，严格次月公布日滞后防未来函数；以及 `300ETF 宏观资金流双引擎`，基于四大头部沪深300 ETF 占流通市值比 + 标的 MA60，支持 `0%/50%/100%` 分档仓位与纯脉冲模式）、**量价结合策略**（`VWAP 量价通道回归`、`VPA 量价动能突破`、`MFI 资金流量共振`）、**AI 融合策略**（`AI 量价资讯融合`，基于可插拔 `LLMProvider` 抽象，严格过滤 `published_at <= bar.timestamp` 防未来函数）以及**经典技术策略**（`EMA 双均线`、`ORB 开盘区间突破`、`RSI + 布林带`）。
    - **专注单标的深度复盘**：默认 1 小时线 + 最近 1 年并支持暗色自定义起止日期；K 线主图自动叠加策略指标线（多副图独立分屏）与买卖点箭头；底部聚焦「完整回合」「成交流水」「长桥资讯」三视图联动，点击任意成交/回合行平滑定位 K 线。
 5. **多标的组合回测（Portfolio Backtest）**
-   - 基于 `PortfolioBacktestEngine` 共享资金池引擎，支持自定义多只标的配比篮子（内置 `四维宏观全天候 50% 300 + 50% 创业板`、`50% 沪深300 + 50% 创业板双引擎`、`50% 沪深300 + 50% 科创50` 与 `均衡三剑客` 一键模板）、周期再平衡（如每 60 交易日）与空仓货基计息。
+   - 基于 `PortfolioBacktestEngine` 共享资金池引擎，支持自定义多只标的配比篮子（内置 `五维宏观全天候 50% 300 + 50% 创业板`、`50% 沪深300 + 50% 创业板双引擎`、`50% 沪深300 + 50% 科创50` 与 `均衡三剑客` 一键模板）、周期再平衡（如每 60 交易日）与空仓货基计息。
    - 复用统一 `BaseStrategy.on_bar()` 与三地交易规则（先卖后买、A 股 ETF 免印花税、T+1 与整手约束），输出组合净值/水下回撤曲线、**分标的 K 线买卖点与宏观指标复盘图（点击任意成交行平滑定位对应标的 K 线）**、**最新一期建议目标仓位卡片**、分标的收益归因与调仓流水。
 5. **策略与标的横评（Strategy & Symbol Compare）**
    - 独立全宽择优大屏，支持双模式切换：**同股比策略（选最优策略，单次读盘零重复 IO）** 与 **同策略比股票（选最优标的）**。
@@ -165,6 +165,7 @@ pnpm --dir web dev
 | `GET /api/ops/errors` | 查询独立运维错误日志库 (`cairn_ops.sqlite`) 中的近期接口与上游拉取失败记录 |
 | `GET /api/ops/report` | 运维中心全量健康报告：常驻守护 `launchd KeepAlive`、4 路定时同步任务、Google Drive 备份、错误热点 Top 与近期任务执行记录 |
 | `GET /api/ops/gaps` / `POST /api/ops/repair-gaps` | 扫描本地 1m 分钟线缺口（盘中少根/断电空洞/整日缺失）并后台触发 Longbridge 精确区间补洞（15 次重试 + 飞书告警） |
+| `GET /api/ops/audit` | 量化数据质量哨兵：零联网扫描本地 Parquet 缓存与 SQLite 状态，发现未复权悬崖、OHLCV 逻辑倒挂/负值、单真理源违规、假成交额单位偏差与元数据漂移 |
 | `POST /api/ops/sync-daily` / `POST /api/ops/schedule` / `POST /api/ops/alert-test` | 后台触发 Longbridge 每日增量同步、一键安装/卸载 macOS `launchd` 定时任务与联调测试飞书运维告警卡片 |
 | `GET /api/news` | 拉取长桥个股资讯、社区热议与港/美/A 三地市场温度（180s TTL 缓存） |
 | `GET /api/ai/status` | 查询当前可插拔 AI Provider 就绪状态、默认模型（默认 `gemini-4-neon`）与推理档位（默认 `medium`）（绝不回传 API Key） |
@@ -206,4 +207,63 @@ toast.success("已添加 AAPL.US 至 US 观察池", { description: "三端同步
 toast.info("DIA.US 道琼斯ETF-SPDR 已在 US 观察池中");
 toast.warning("自定义区间请先选择起始日期");
 toast.error("同步失败", { description: err.message });
+```
+
+---
+
+## 6. 自动化 E2E 巡检、API 契约模糊测试与量化数据质量哨兵
+
+为避免人工回归遗漏，仓库内置三层自动化质量哨兵：
+
+1. **Playwright 浏览器全站 E2E 巡检（`web/e2e/app-sentinel.spec.ts` & `web/e2e/workflows.spec.ts`）**：
+   - 自动遍历全站 11 个工作区路由，强断言 **0 `pageerror`、0 `console.error`、0 HTTP 5xx、0 非预期 4xx**；
+   - 校验 SPA `index.html` 禁用强缓存、A 股只读锁定、路由别名规范化、深链接与 `localStorage` 持久化、Keep-Alive 跨 Tab 保活与浏览器前进/后退；
+   - 校验 TradingView Lightweight Charts 与 ECharts `<canvas>` 实际像素渲染（捕获空白图/塌陷图）、图表周期切换 + 滚轮缩放 + 刷新稳定、时间轴 `as_of` 回溯、收藏持久化、指标芯片叠加，以及单标的回测 / 组合回测 / 策略横评 / 网格寻优四大实验室闭环。
+   - 默认通过 `scripts/e2e_fixture_server.py` 启动零联网隔离夹具服务（不触碰 `~/.cairn`，零 Longbridge 配额消耗）；也可通过 `CAIRN_E2E_BASE_URL` 直连本机实盘/常驻服务巡检：
+
+```bash
+# 离线隔离模式（自动起夹具后端 + 跑全套 E2E，适合提交前与 CI）
+pnpm --dir web build
+pnpm --dir web test:e2e
+
+# 实机巡检模式（直接巡检本机正在运行的 cairn web / daemon）
+pnpm --dir web test:e2e:live
+# 或自定义地址
+CAIRN_E2E_BASE_URL=http://127.0.0.1:8787 pnpm --dir web test:e2e
+
+# Midscene.js 全站自主探索式 AI QA（模拟真人点击 11 个页面并输出 web/midscene_run/explore/report.md）
+pnpm --dir web test:e2e:explore:live
+# 或仅探索指定页面（逗号分隔）
+CAIRN_EXPLORE_PAGES=/markets,/portfolio pnpm --dir web test:e2e:explore:live
+```
+
+2. **Schemathesis + Hypothesis FastAPI 契约与深层模糊测试（`tests/test_api_contract_fuzz.py`）**：
+   - 自动读取 FastAPI `/openapi.json`，对所有只读查询与纯计算回测接口生成边界、畸形及对抗参数，断言 **0 未捕获 5xx、响应符合 OpenAPI Schema、绝不泄露密钥**；
+   - 叠加定向深层逻辑模糊测试，注入真实缓存标的/策略/全球资产 ID，专门轰炸日期边界、周期组合、非法策略参数类型与指标叠加逻辑：
+
+```bash
+# 默认快速契约模糊测试（包含在 uv run pytest -v 中）
+uv run pytest tests/test_api_contract_fuzz.py -v
+
+# 深度挖坑模式（提高每个接口的随机样本数）
+CAIRN_FUZZ_EXAMPLES=80 uv run pytest tests/test_api_contract_fuzz.py -v
+```
+
+3. **量化数据质量与单真理源哨兵（`src/cairn/data/quality_audit.py` / `cairn ops audit` / `GET /api/ops/audit`）**：
+   - 零联网全量扫描本地 Parquet K 线、`corp_actions`、`sync_coverage` 与 `macro/` 目录，自动捕获：
+     - 前复权日线未解释跳变 / 缺失拆合股悬崖（`unexplained_cliff`）
+     - OHLCV 逻辑倒挂、NaN/Inf、非正价格、负成交量/成交额、重复时间戳（`ohlcv_invalid`）
+     - 非指数标的成交额/量价单位严重偏离（`suspicious_turnover`）
+     - `macro/` 目录下违规平行 K 线表（`ssot_violation`）与 `sync_coverage` 磁盘漂移（`coverage_drift`）
+   - 支持 `--probe-feeds` 附加探测全球行情上游通道与降级/WAF 健康状态，以及 `--fail-on-error` 接入 CI/定时任务：
+
+```bash
+# 扫描日线数据质量（重点抓复权断层、单真理源与 OHLCV 异常）
+cairn ops audit
+
+# 扫描全部周期（day / 1h / 1m）并附加外源行情通道健康探针
+cairn ops audit --period all --probe-feeds
+
+# 输出 JSON 并在发现 error 级异常时返回非零退出码
+cairn ops audit --json --fail-on-error
 ```
