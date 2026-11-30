@@ -301,7 +301,7 @@ class QuoteHub:
         self.store.save_bars([bar], session=sess)
         self.ctx.push_bar(bar)
 
-        src_tag = f" [dim][{source}][/dim]" if source != "ws" else ""
+        src_tag = f" [dim]\\[{source}][/dim]" if source != "ws" else ""
         self.console.print(
             f"[dim]{bar.timestamp.strftime('%H:%M:%S UTC')}[/dim] "
             f"[cyan]{sym}[/cyan] ({period.value}){src_tag} "

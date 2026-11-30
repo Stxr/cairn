@@ -128,6 +128,16 @@ def test_eastmoney_and_tencent_alignment_matches_longbridge_bar_open_convention(
     )
     assert em_5m[0].timestamp == _sh_utc(2026, 11, 30, 10, 40)
 
+    # Index symbol on Tencent must NOT multiply index points by shares into fake turnover
+    tx_idx = parse_tencent_intraday_rows(
+        [["202611301052", "2437.34", "2439.34", "2439.53", "2437.34", "925906.00", {}, "1.61"]],
+        "399006.SZ",
+        Period.MIN_1,
+    )
+    assert tx_idx[0].timestamp == _sh_utc(2026, 11, 30, 10, 51)
+    assert tx_idx[0].volume == 92590600
+    assert tx_idx[0].turnover == 0.0
+
 
 def test_poll_windows_and_delay_detection() -> None:
     # Monday 2026-11-30

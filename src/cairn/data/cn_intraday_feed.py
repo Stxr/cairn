@@ -129,6 +129,15 @@ def parse_eastmoney_intraday_rows(
     return bars
 
 
+def _is_cn_index_symbol(symbol: str) -> bool:
+    """Return True for Shanghai (`000xxx.SH`) and Shenzhen (`399xxx.SZ`) index codes."""
+    sym = symbol.upper().strip()
+    if "." not in sym:
+        return False
+    code, exch = sym.split(".", 1)
+    return (exch == "SH" and code.startswith("000")) or (exch == "SZ" and code.startswith("399"))
+
+
 def parse_tencent_intraday_rows(
     rows: list[list[Any]],
     symbol: str,
@@ -140,6 +149,7 @@ def parse_tencent_intraday_rows(
         raise ValueError(f"Tencent intraday feed only supports intraday periods, got {period}")
 
     sym = symbol.upper().strip()
+    is_index = _is_cn_index_symbol(sym)
     shift = timedelta(minutes=minutes)
     bars: list[Bar] = []
     for row in rows:
@@ -157,8 +167,10 @@ def parse_tencent_intraday_rows(
             continue
 
         vol_shares = normalize_volume(Market.CN, raw_vol)
-        # Tencent mkline does not expose RMB turnover directly; approximate cleanly
-        est_turnover = round(c * vol_shares, 2) if vol_shares > 0 else 0.0
+        # Tencent mkline does not expose RMB turnover directly:
+        # for stocks/ETFs close * vol_shares is accurate within ~0.3%;
+        # for indices `close` is index points (not RMB/share), so leave turnover as 0.0.
+        est_turnover = 0.0 if (is_index or vol_shares <= 0) else round(c * vol_shares, 2)
         bars.append(
             Bar(
                 symbol=sym,
