@@ -352,6 +352,7 @@ export function GlobalMarketsView({
   );
   const [klineData, setKlineData] = useState<GlobalMarketKlineResponse | null>(null);
   const [klineLoading, setKlineLoading] = useState(false);
+  const [klineUpdatedAt, setKlineUpdatedAt] = useState<string | null>(null);
   const [klineError, setKlineError] = useState<string | null>(null);
 
   const expandedPanelRef = useRef<HTMLDivElement | null>(null);
@@ -488,11 +489,13 @@ export function GlobalMarketsView({
 
   // Load K-line only when a card is expanded
   const loadAssetKline = useCallback(
-    async (forceRefresh = false) => {
+    async (forceRefresh = false, silent = false) => {
       if (!expandedAssetId) return;
       const seq = ++klineSeqRef.current;
-      setKlineLoading(true);
-      setKlineError(null);
+      if (!silent) {
+        setKlineLoading(true);
+        setKlineError(null);
+      }
       try {
         const tabMeta = GLOBAL_PERIOD_TABS.find((t) => t.id === klinePeriod);
         const res = await api.getGlobalMarketKline({
@@ -505,11 +508,16 @@ export function GlobalMarketsView({
         });
         if (klineSeqRef.current !== seq) return;
         setKlineData(res);
+        setKlineUpdatedAt(
+          new Date().toLocaleTimeString("zh-CN", { hour12: false, hour: "2-digit", minute: "2-digit", second: "2-digit" })
+        );
       } catch (err) {
         if (klineSeqRef.current !== seq) return;
-        setKlineError(err instanceof Error ? err.message : String(err));
+        if (!silent) {
+          setKlineError(err instanceof Error ? err.message : String(err));
+        }
       } finally {
-        if (klineSeqRef.current === seq) setKlineLoading(false);
+        if (klineSeqRef.current === seq && !silent) setKlineLoading(false);
       }
     },
     [expandedAssetId, klinePeriod, asOfDate, selectedIndicators]
@@ -517,9 +525,23 @@ export function GlobalMarketsView({
 
   useEffect(() => {
     if (expandedAssetId) {
-      void loadAssetKline(false);
+      void loadAssetKline(false, false);
+    } else {
+      setKlineUpdatedAt(null);
     }
   }, [expandedAssetId, loadAssetKline]);
+
+  // Silently auto-refresh expanded K-line in live mode (30s for 1m/5m, 62s for 1h/day; respects backend TTL dedup)
+  const klineAutoRefreshMs =
+    active && autoRefresh && asOfDate === null && expandedAssetId !== null
+      ? klinePeriod === "1m" || klinePeriod === "5m"
+        ? 30_000
+        : 62_000
+      : undefined;
+
+  useInterval(() => {
+    void loadAssetKline(false, true);
+  }, klineAutoRefreshMs);
 
   const availableDates = snapshot?.available_dates ?? [];
   const totalDates = availableDates.length;
@@ -792,10 +814,25 @@ export function GlobalMarketsView({
                   )}
                 </span>
               )}
-              {asOfDate && (
+              {asOfDate ? (
                 <span className="px-2 py-0.5 rounded-full bg-amber-500/15 border border-amber-400/35 text-[10px] font-mono-num text-amber-200">
                   截至 {asOfDate}
                 </span>
+              ) : (
+                autoRefresh &&
+                klineUpdatedAt && (
+                  <span
+                    title={
+                      klinePeriod === "1m" || klinePeriod === "5m"
+                        ? "已开启每 30 秒静默自动刷新"
+                        : "已开启每 60 秒静默自动刷新"
+                    }
+                    className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-emerald-500/10 border border-emerald-500/25 text-[10px] font-mono-num text-emerald-300"
+                  >
+                    <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 animate-pulse" />
+                    {klinePeriod === "1m" || klinePeriod === "5m" ? "30s" : "60s"} 自动刷新 · {klineUpdatedAt}
+                  </span>
+                )
               )}
               {klineLoading && <Loader2 className="w-3.5 h-3.5 animate-spin text-cyan-400" />}
             </div>

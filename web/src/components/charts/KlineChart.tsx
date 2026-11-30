@@ -128,7 +128,8 @@ export function KlineChart({
 }: KlineChartProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const chartRef = useRef<IChartApi | null>(null);
-  const lastSeriesKeyRef = useRef<string | null>(null);
+  const lastContextKeyRef = useRef<string | null>(null);
+  const lastBarCountRef = useRef<number>(0);
   const savedRangeRef = useRef<LogicalRange | null>(null);
   const [showMarkers, setShowMarkers] = useState(true);
   const [showIndicators, setShowIndicators] = useState(true);
@@ -136,8 +137,7 @@ export function KlineChart({
   const [hoverState, setHoverState] = useState<HoverState | null>(null);
 
   const firstBarTime = bars.length > 0 ? bars[0].time : "";
-  const lastBarTime = bars.length > 0 ? bars[bars.length - 1].time : "";
-  const seriesKey = `${symbol}|${period}|${bars.length}|${firstBarTime}|${lastBarTime}`;
+  const contextKey = `${symbol}|${period}|${firstBarTime}`;
 
   const toggleSeries = (name: string) => {
     setHiddenSeries((prev) => {
@@ -554,10 +554,21 @@ export function KlineChart({
       panes[i].setHeight(106);
     }
 
-    const isSameSeries = lastSeriesKeyRef.current === seriesKey;
-    lastSeriesKeyRef.current = seriesKey;
-    if (isSameSeries && savedRangeRef.current) {
-      chart.timeScale().setVisibleLogicalRange(savedRangeRef.current);
+    const isSameContext = lastContextKeyRef.current === contextKey;
+    const prevBarCount = lastBarCountRef.current;
+    lastContextKeyRef.current = contextKey;
+    lastBarCountRef.current = bars.length;
+    if (isSameContext && savedRangeRef.current) {
+      const delta = bars.length - prevBarCount;
+      const wasAtRightEdge = prevBarCount > 0 && savedRangeRef.current.to >= prevBarCount - 2;
+      if (delta > 0 && wasAtRightEdge) {
+        chart.timeScale().setVisibleLogicalRange({
+          from: savedRangeRef.current.from + delta,
+          to: savedRangeRef.current.to + delta,
+        });
+      } else {
+        chart.timeScale().setVisibleLogicalRange(savedRangeRef.current);
+      }
     } else {
       savedRangeRef.current = null;
       if (bars.length > 265) {
@@ -614,7 +625,7 @@ export function KlineChart({
       chartRef.current = null;
     };
   }, [
-    seriesKey,
+    contextKey,
     bars,
     fills,
     visibleMainIndicators,
