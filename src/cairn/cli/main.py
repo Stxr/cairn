@@ -95,6 +95,9 @@ app.add_typer(watchlist_app, name="watchlist")
 bot_app = typer.Typer(help="飞书自建应用 WebSocket 机器人与斜杠命令（/）补全同步")
 app.add_typer(bot_app, name="bot")
 
+weixin_app = typer.Typer(help="原生微信通道管理（腾讯 iLink 协议扫码绑定 / 状态 / 测试，无需 OpenClaw）", no_args_is_help=True)
+app.add_typer(weixin_app, name="weixin")
+
 backup_app = typer.Typer(help="Google Drive 云端增量备份与定时同步（rclone + launchd · 0 AI）", no_args_is_help=True)
 app.add_typer(backup_app, name="backup")
 
@@ -2596,6 +2599,143 @@ def ops_alert_test_cmd() -> None:
         )
     )
     console.print(f"[bold]运维告警通道回执：[/bold]{outcomes}")
+
+
+@ops_app.command("macro-signal")
+def ops_macro_signal_cmd(
+    symbols: str | None = typer.Option(None, "--symbols", "-s", help="覆盖监听标的（逗号分隔，如 159915.SZ,399006.SZ）"),
+    no_sync: bool = typer.Option(False, "--no-sync", help="跳过日线增量同步，仅用本地缓存"),
+    no_refresh_macro: bool = typer.Option(False, "--no-macro-refresh", help="跳过免费公开源刷新中国宏观指标"),
+    no_notify: bool = typer.Option(False, "--no-notify", help="仅打印巡检结果，不发飞书/微信通知"),
+    force_notify: bool = typer.Option(False, "--force-notify", help="即使今日无仓位变动也发送状态快照到飞书+微信"),
+    install_schedule: bool = typer.Option(False, "--install-schedule", help="安装工作日 15:35 自动盘后巡检 launchd 定时任务"),
+    uninstall_schedule: bool = typer.Option(False, "--uninstall-schedule", help="卸载盘后宏观信号 launchd 定时任务"),
+    hour: int = typer.Option(15, "--hour", min=0, max=23, help="定时任务小时（默认 15）"),
+    minute: int = typer.Option(35, "--minute", min=0, max=59, help="定时任务分钟（默认 35）"),
+) -> None:
+    """运行盘后 D1 五维宏观全天候信号扫描，触发买入/加仓/减仓时双推送飞书 + 微信。"""
+    from cairn.service.data_sync_service import DataSyncService
+    from cairn.service.macro_signal_service import MacroSignalService
+
+    settings, state_db, store, auth_svc, runtime_mgr = _load_runtime()
+    sync_svc = DataSyncService(
+        auth_service=auth_svc,
+        state_db=state_db,
+        store=store,
+        universe_path=settings.universe_file,
+    )
+    svc = MacroSignalService(
+        runtime_manager=runtime_mgr,
+        data_sync_service=sync_svc,
+        state_db=state_db,
+        store=store,
+    )
+
+    if install_schedule:
+        sched = svc.install_schedule(hour=hour, minute=minute)
+        console.print(
+            f"[bold green]✓ 已安装工作日盘后五维宏观信号定时任务[/bold green] "
+            f"({sched['label']} · 周一至周五 {sched['hour']:02d}:{sched['minute']:02d})"
+        )
+        return
+    if uninstall_schedule:
+        svc.uninstall_schedule()
+        console.print("[yellow]已卸载盘后五维宏观信号定时任务。[/yellow]")
+        return
+
+    sym_list = [x.strip().upper() for x in symbols.split(",") if x.strip()] if symbols else None
+    rep = asyncio.run(
+        svc.run_scan(
+            symbols=sym_list,
+            sync_data=not no_sync,
+            refresh_macro=not no_refresh_macro,
+            notify=not no_notify,
+            force_notify=force_notify,
+        )
+    )
+    console.print(f"[bold cyan]五维宏观全天候 D1 盘后巡检完成[/bold cyan] · 监听标的: {', '.join(rep['watch_symbols'])}")
+    if rep.get("macro_refresh", {}).get("updated"):
+        console.print(f"  免费宏观刷新: {rep['macro_refresh']['updated']}")
+    for r in rep["results"]:
+        if not r.get("ok"):
+            console.print(f"  [red]✗ {r['symbol']}[/red]: {r.get('error')}")
+            continue
+        ls = r.get("last_signal") or {}
+        tag = "[bold green]★ 今日触发新信号[/bold green]" if r.get("triggered_today") else "[dim]今日仓位无变动[/dim]"
+        console.print(
+            f"  [bold]{r['symbol']}[/bold] ({r['latest_date']} 收 {r['latest_close']:.4f}) | "
+            f"目标仓位 [bold]{r['target_weight_pct']:.0f}%[/bold] | {tag}"
+        )
+        if ls:
+            console.print(f"    最近信号: {ls.get('date')} {ls.get('side')} @{ls.get('price')} · {ls.get('reason')}")
+        if r.get("notify_outcomes"):
+            console.print(f"    推送回执: {r['notify_outcomes']}")
+
+
+@weixin_app.command("status")
+def weixin_status_cmd() -> None:
+    """查看原生微信 iLink 通道绑定与轮询状态。"""
+    _, _, _, _, runtime_mgr = _load_runtime()
+    st = runtime_mgr.weixin_bot.get_status()
+    console.print(
+        f"[bold]微信通道状态[/bold]: {'[green]已绑定[/green]' if st['connected'] else '[yellow]未绑定[/yellow]'}\n"
+        f"  Bot ID: {st['bot_id_hint'] or '-'} | User ID: {st['user_id_hint'] or '-'}\n"
+        f"  会话上下文 (context_token): {'已就绪' if st['has_context_token'] else '待微信发消息激活'}\n"
+        f"  接入网关: {st['base_url']}"
+    )
+
+
+@weixin_app.command("login")
+def weixin_login_cmd(
+    timeout: int = typer.Option(300, "--timeout", min=30, max=600, help="扫码等待超时时间（秒）"),
+) -> None:
+    """扫码绑定原生微信通道（无需 OpenClaw；凭据加密权限 0600 存于 ~/.cairn/data/weixin_account.json）。"""
+    _, _, _, _, runtime_mgr = _load_runtime()
+    bot = runtime_mgr.weixin_bot
+
+    async def _run_login() -> None:
+        st = await bot.start_qr_login(force=True, timeout_seconds=float(timeout))
+        qr_url = (st.get("qr_login") or {}).get("qrcode_url") or ""
+        console.print("[bold cyan]请使用手机微信扫描/打开以下二维码链接完成绑定：[/bold cyan]")
+        console.print(f"  {qr_url}")
+        last_status = ""
+        while True:
+            cur = bot.get_status().get("qr_login") or {}
+            qst = cur.get("status", "")
+            if qst != last_status:
+                console.print(f"  状态: [bold]{qst}[/bold] — {cur.get('message') or cur.get('error') or ''}")
+                last_status = qst
+            if qst == "need_verifycode":
+                code = typer.prompt("请输入手机微信上显示的数字配对码")
+                bot.submit_verify_code(code)
+            elif qst in ("confirmed", "expired", "failed", "idle"):
+                break
+            await asyncio.sleep(1.0)
+        await bot.stop_polling()
+
+    asyncio.run(_run_login())
+
+
+@weixin_app.command("test")
+def weixin_test_cmd(
+    symbol: str = typer.Option("159915.SZ", "--symbol", "-s", help="测试标的"),
+) -> None:
+    """发送一条联调测试消息到飞书 + 微信 + macOS 通知。"""
+    _, _, _, _, runtime_mgr = _load_runtime()
+    res = asyncio.run(runtime_mgr.send_test_signal(symbol=symbol))
+    console.print(f"[bold]多通道测试回执：[/bold]{res['outcomes']}")
+    if res.get("feishu_error"):
+        console.print(f"  [yellow]飞书错误:[/yellow] {res['feishu_error']}")
+    if res.get("weixin_error"):
+        console.print(f"  [yellow]微信错误:[/yellow] {res['weixin_error']}")
+
+
+@weixin_app.command("logout")
+def weixin_logout_cmd() -> None:
+    """清除本地保存的微信通道凭证。"""
+    _, _, _, _, runtime_mgr = _load_runtime()
+    asyncio.run(runtime_mgr.weixin_bot.logout())
+    console.print("[yellow]已解绑并清除本地微信通道凭证。[/yellow]")
 
 
 @factor_app.command("sectors")

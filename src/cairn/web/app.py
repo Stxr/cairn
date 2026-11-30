@@ -46,6 +46,7 @@ from cairn.service.auth_service import AuthService
 from cairn.service.backup_service import BackupService
 from cairn.service.data_sync_service import DataSource, DataSyncService
 from cairn.service.global_market_service import GlobalMarketService
+from cairn.service.macro_signal_service import MacroSignalService
 from cairn.service.news_service import NewsService
 from cairn.service.ops_service import OpsService
 from cairn.service.runtime_manager import RuntimeManager
@@ -64,6 +65,9 @@ from cairn.web.schemas import (
     ConnectionPrefsRequest,
     GlobalFavoritesUpdateRequest,
     GridSearchRequest,
+    MacroSignalConfigRequest,
+    MacroSignalRunRequest,
+    MacroSignalScheduleRequest,
     MonitorStartRequest,
     NotifyTestRequest,
     OAuthStartRequest,
@@ -78,6 +82,8 @@ from cairn.web.schemas import (
     WatchlistAddRequest,
     WatchlistBatchAddRequest,
     WatchlistBatchRemoveRequest,
+    WeixinQrStartRequest,
+    WeixinVerifyCodeRequest,
 )
 
 
@@ -421,6 +427,14 @@ def create_app(
         runtime_mgr.watchlist_service = watchlist_svc
         runtime_mgr.backup_service = backup_svc
 
+    macro_signal_svc = MacroSignalService(
+        runtime_manager=runtime_mgr,
+        data_sync_service=data_sync_svc,
+        state_db=db,
+        store=data_store,
+        macro_store=macro_store,
+    )
+
     async def _get_syncer() -> HistorySyncer:
         return await data_sync_svc.get_longbridge_syncer(allow_interactive_oauth=False)
 
@@ -533,6 +547,11 @@ def create_app(
             ops_db.prune_old_errors()
         except Exception:
             pass
+        if cfg.cairn_weixin_enabled and runtime_mgr.weixin_bot.get_account().is_connected:
+            try:
+                await runtime_mgr.start_weixin_bot()
+            except Exception as exc:
+                runtime_mgr._emit_status_event("warning", f"微信后台长轮询自启跳过: {exc}")
         if auto_start_monitor:
             try:
                 await runtime_mgr.start_monitor(
@@ -2552,6 +2571,74 @@ def create_app(
         try:
             return await runtime_mgr.send_test_signal(symbol=req.symbol)
         except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    # --- Native Tencent Weixin iLink Channel (Zero OpenClaw dependency) ---
+
+    @app.get("/api/weixin/status")
+    async def weixin_status() -> dict[str, Any]:
+        return runtime_mgr.weixin_bot.get_status()
+
+    @app.post("/api/weixin/login/start")
+    async def weixin_login_start(req: WeixinQrStartRequest) -> dict[str, Any]:
+        try:
+            return await runtime_mgr.weixin_bot.start_qr_login(force=req.force)
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"获取微信登录二维码失败：{exc}") from exc
+
+    @app.post("/api/weixin/login/verify")
+    async def weixin_login_verify(req: WeixinVerifyCodeRequest) -> dict[str, Any]:
+        try:
+            return runtime_mgr.weixin_bot.submit_verify_code(req.code)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/weixin/login/cancel")
+    async def weixin_login_cancel() -> dict[str, Any]:
+        return await runtime_mgr.weixin_bot.cancel_qr_login()
+
+    @app.post("/api/weixin/logout")
+    async def weixin_logout() -> dict[str, Any]:
+        return await runtime_mgr.weixin_bot.logout()
+
+    # --- Post-close D1 Macro All-Weather Signal Scanner & Scheduler ---
+
+    @app.get("/api/ops/macro-signal")
+    async def ops_macro_signal_status() -> dict[str, Any]:
+        return await asyncio.to_thread(macro_signal_svc.get_status)
+
+    @app.post("/api/ops/macro-signal/run")
+    async def ops_macro_signal_run(req: MacroSignalRunRequest) -> dict[str, Any]:
+        try:
+            return await macro_signal_svc.run_scan(
+                symbols=req.symbols,
+                sync_data=req.sync_data,
+                refresh_macro=req.refresh_macro,
+                notify=req.notify,
+                force_notify=req.force_notify,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"五维宏观信号巡检失败：{exc}") from exc
+
+    @app.post("/api/ops/macro-signal/config")
+    async def ops_macro_signal_config(req: MacroSignalConfigRequest) -> dict[str, Any]:
+        try:
+            auth_svc.update_macro_watch_config(symbols=req.symbols, buy_only=req.buy_only)
+            return await asyncio.to_thread(macro_signal_svc.get_status)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/ops/macro-signal/schedule")
+    async def ops_macro_signal_schedule(req: MacroSignalScheduleRequest) -> dict[str, Any]:
+        try:
+            if req.enabled:
+                sched = await asyncio.to_thread(
+                    macro_signal_svc.install_schedule, hour=req.hour, minute=req.minute
+                )
+            else:
+                sched = await asyncio.to_thread(macro_signal_svc.uninstall_schedule)
+            return {"schedule": sched, "status": await asyncio.to_thread(macro_signal_svc.get_status)}
+        except RuntimeError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     # --- Google Drive Cloud Incremental Backup (rclone + macOS launchd, 0 AI) ---

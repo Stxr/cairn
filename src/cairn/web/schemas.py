@@ -197,6 +197,33 @@ class TushareConfigUpdateRequest(BaseModel):
     enabled: bool = Field(..., description="是否启用 Tushare 数据源（关闭后自动回退 Longbridge + 动态前复权）")
 
 
+class WeixinQrStartRequest(BaseModel):
+    force: bool = Field(default=False, description="是否强制刷新二维码")
+
+
+class WeixinVerifyCodeRequest(BaseModel):
+    code: str = Field(..., min_length=1, max_length=32, description="手机微信显示的数字配对码")
+
+
+class MacroSignalRunRequest(BaseModel):
+    symbols: list[str] | None = Field(default=None, description="可选覆盖监听标的列表，留空沿用配置")
+    sync_data: bool = Field(default=True, description="扫描前先增量同步目标标的日线")
+    refresh_macro: bool = Field(default=True, description="扫描前从免费公开源增量刷新中国宏观指标")
+    notify: bool = Field(default=True, description="触发新信号时推送到飞书/微信/macOS")
+    force_notify: bool = Field(default=False, description="今日无新变动时也强制推送当前状态快照用于联调")
+
+
+class MacroSignalConfigRequest(BaseModel):
+    symbols: list[str] | None = Field(default=None, description="监听标的列表，例如 ['159915.SZ']")
+    buy_only: bool | None = Field(default=None, description="是否仅推送买入/加仓信号")
+
+
+class MacroSignalScheduleRequest(BaseModel):
+    enabled: bool = Field(..., description="是否开启工作日盘后自动扫描（macOS launchd）")
+    hour: int = Field(default=15, ge=0, le=23)
+    minute: int = Field(default=35, ge=0, le=59)
+
+
 class WatchlistAddRequest(BaseModel):
     symbol: str = Field(..., min_length=3, description="如 700.HK / AAPL.US / 600519.SH")
     name: str = Field(default="", description="可选显示名称；留空自动从本地目录/元数据补全")

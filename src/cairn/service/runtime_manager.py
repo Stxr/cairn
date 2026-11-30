@@ -41,6 +41,7 @@ from cairn.notify.dispatcher import (
     SignalDispatcher,
 )
 from cairn.notify.lark_bot import LarkAppNotifier, LarkCommandRouter, LarkWsBot
+from cairn.notify.weixin_bot import WeixinBotManager, WeixinNotifier, load_weixin_account
 from cairn.notify.slash_commands import (
     CAIRN_SLASH_COMMANDS,
     LarkSlashCommandManager,
@@ -107,6 +108,13 @@ class RuntimeManager:
         self._hub: QuoteHub | None = None
         self._hub_task: asyncio.Task[None] | None = None
         self._ws_bot: LarkWsBot | None = None
+        self.weixin_account_path = self.auth_service.settings.cairn_data_dir / "weixin_account.json"
+        self.weixin_bot = WeixinBotManager(
+            self.weixin_account_path,
+            base_url=self.auth_service.settings.cairn_weixin_base_url,
+            bot_type=self.auth_service.settings.cairn_weixin_bot_type,
+            on_event=self._emit_status_event,
+        )
         self._monitor_mode: ExecutionMode = ExecutionMode.SIGNAL_ONLY
         self._monitor_source: str | None = None
         self._monitor_started_at: datetime | None = None
@@ -196,6 +204,15 @@ class RuntimeManager:
             )
         return None
 
+    def build_weixin_notifier(self) -> WeixinNotifier | None:
+        s = self.auth_service.settings
+        if not s.cairn_weixin_enabled:
+            return None
+        acct = load_weixin_account(self.weixin_account_path)
+        if acct.is_connected:
+            return WeixinNotifier(self.weixin_account_path)
+        return None
+
     def build_lark_slash_command_manager(self) -> LarkSlashCommandManager | None:
         s = self.auth_service.settings
         if s.cairn_feishu_app_id.strip() and s.cairn_feishu_app_secret.strip():
@@ -248,6 +265,9 @@ class RuntimeManager:
                     secret=s.cairn_feishu_secret,
                 )
             )
+        wx_notifier = self.build_weixin_notifier()
+        if wx_notifier is not None:
+            notifiers.append(wx_notifier)
         return SignalDispatcher(
             notifiers=notifiers,
             state_db=self.state_db,
@@ -307,15 +327,19 @@ class RuntimeManager:
         )
         outcomes = await dispatcher.dispatch(sig, force=True)
         feishu_error: str | None = None
+        weixin_error: str | None = None
         for n in dispatcher.notifiers:
             if isinstance(n, LarkAppNotifier) and n.last_error:
                 feishu_error = n.last_error
+            if isinstance(n, WeixinNotifier) and n.last_error:
+                weixin_error = n.last_error
         self._emit_status_event("system", f"已发送测试通知 ({sym})，回执: {outcomes}")
         return {
             "signal_id": sig.signal_id,
             "symbol": sym,
             "outcomes": outcomes,
             "feishu_error": feishu_error,
+            "weixin_error": weixin_error,
         }
 
     # --- Feishu Bot CLI-Aligned Runners ---
@@ -747,9 +771,74 @@ class RuntimeManager:
                 await self.stop_feishu_bot()
         return self.get_status()
 
+    async def start_weixin_bot(self) -> dict[str, Any]:
+        """Start native Weixin iLink long-poll listener if account is bound."""
+        s = self.auth_service.settings
+        if not s.cairn_weixin_enabled:
+            return self.weixin_bot.get_status()
+
+        async def _handle_wx_text(_user_id: str, text: str) -> str | None:
+            cmd = text.strip()
+            low = cmd.lower()
+            if low in ("/help", "help", "帮助"):
+                return (
+                    "Cairn 叠石量化 · 微信助手\n"
+                    "- /status : 查看系统与监控状态\n"
+                    "- /macro  : 查看五维宏观全天候最新监听状态\n"
+                    "- /ping   : 连通性测试\n"
+                    "提示：每次给机器人发消息都会自动刷新微信推送会话上下文。"
+                )
+            if low in ("/ping", "ping", "hi", "hello", "测试", "绑定"):
+                return "Cairn 微信通道已连通！盘后五维宏观信号与实盘提醒将同步推送到此微信。"
+            if low in ("/status", "status", "状态"):
+                st = self.get_status()
+                return (
+                    f"Cairn 运行状态\n"
+                    f"- 实时监控：{'运行中' if st['monitor_running'] else '未启动'}\n"
+                    f"- 飞书 WS：{'在线' if st['feishu_ws_running'] else '离线'}\n"
+                    f"- 微信长轮询：在线\n"
+                    f"- 宏观监听标的：{self.auth_service.settings.cairn_macro_watch_symbols}"
+                )
+            if low.startswith("/macro") or low in ("宏观", "创业板", "信号"):
+                from cairn.data.tushare import MacroDataStore
+                from cairn.service.macro_signal_service import (
+                    evaluate_macro_all_weather_symbol,
+                    parse_watch_symbols,
+                )
+
+                syms = parse_watch_symbols(self.auth_service.settings.cairn_macro_watch_symbols)
+                macro_store = MacroDataStore(self.store.data_dir)
+                bundle = await asyncio.to_thread(macro_store.get_macro_all_weather_bundle)
+                lines = ["【Cairn 五维宏观全天候 · 最新状态】"]
+                for sym in syms[:5]:
+                    ev = await asyncio.to_thread(
+                        evaluate_macro_all_weather_symbol,
+                        symbol=sym,
+                        store=self.store,
+                        macro_bundle=bundle,
+                    )
+                    if not ev.get("ok"):
+                        lines.append(f"- {sym}: {ev.get('error')}")
+                        continue
+                    ls = ev.get("last_signal") or {}
+                    lines.append(
+                        f"- {sym} ({ev['latest_date']} 收 {ev['latest_close']})\n"
+                        f"  目标仓位: {ev['target_weight_pct']:.0f}% | "
+                        f"今日新信号: {'是' if ev['triggered_today'] else '无'}\n"
+                        f"  最近信号: {ls.get('date', '-')} {ls.get('side', '-')} {ls.get('reason', '')}"
+                    )
+                return "\n".join(lines)
+            return None
+
+        return await self.weixin_bot.start_polling(text_handler=_handle_wx_text)
+
+    async def stop_weixin_bot(self) -> None:
+        await self.weixin_bot.stop_polling()
+
     async def shutdown(self) -> None:
         """Gracefully stop all background services on process exit."""
         await self.stop_monitor(stop_feishu_ws=True)
+        await self.stop_weixin_bot()
 
     def get_status(self) -> dict[str, Any]:
         running = self._hub_task is not None and not self._hub_task.done()
@@ -759,6 +848,7 @@ class RuntimeManager:
             if running and self._monitor_started_at
             else 0.0
         )
+        wx_st = self.weixin_bot.get_status()
         return {
             "monitor_running": running,
             "source": self._monitor_source if running else None,
@@ -769,6 +859,8 @@ class RuntimeManager:
             "subscribed_count": len(self._hub._collect_subscriptions()) if running and self._hub else 0,
             "bars_received": self._hub.bars_received if self._hub else 0,
             "feishu_ws_running": self._ws_bot is not None,
+            "weixin_connected": wx_st["connected"],
+            "weixin_polling": wx_st["polling"],
             "external_monitor": ext,
             "last_error": self._last_error,
             "recent_events": list(self._events)[:80],

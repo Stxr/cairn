@@ -21,6 +21,8 @@ import type {
   GlobalMarketSnapshotResponse,
   GridSearchResponse,
   MacroHistoryResponse,
+  MacroSignalRunResponse,
+  MacroSignalStatus,
   MonitorSnapshot,
   NotifyTestResponse,
   OverviewResponse,
@@ -43,6 +45,7 @@ import type {
   WatchlistBatchAddResponse,
   WatchlistBatchRemoveResponse,
   WatchlistMutationResponse,
+  WeixinStatus,
 } from "../types/api";
 
 export class ApiError extends Error {
@@ -201,6 +204,50 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ symbol }),
     }),
+  getWeixinStatus: () => requestJson<WeixinStatus>("/api/weixin/status"),
+  startWeixinLogin: (force = false) =>
+    requestJson<WeixinStatus>("/api/weixin/login/start", {
+      method: "POST",
+      body: JSON.stringify({ force }),
+    }),
+  submitWeixinVerifyCode: (code: string) =>
+    requestJson<WeixinStatus>("/api/weixin/login/verify", {
+      method: "POST",
+      body: JSON.stringify({ code }),
+    }),
+  cancelWeixinLogin: () =>
+    requestJson<WeixinStatus>("/api/weixin/login/cancel", {
+      method: "POST",
+    }),
+  logoutWeixin: () =>
+    requestJson<WeixinStatus>("/api/weixin/logout", {
+      method: "POST",
+    }),
+  getMacroSignalStatus: () => requestJson<MacroSignalStatus>("/api/ops/macro-signal"),
+  runMacroSignalScan: (body: {
+    symbols?: string[];
+    sync_data?: boolean;
+    refresh_macro?: boolean;
+    notify?: boolean;
+    force_notify?: boolean;
+  } = {}) =>
+    requestJson<MacroSignalRunResponse>("/api/ops/macro-signal/run", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  updateMacroSignalConfig: (body: { symbols?: string[]; buy_only?: boolean }) =>
+    requestJson<MacroSignalStatus>("/api/ops/macro-signal/config", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  updateMacroSignalSchedule: (body: { enabled: boolean; hour?: number; minute?: number }) =>
+    requestJson<{ schedule: MacroSignalStatus["schedule"]; status: MacroSignalStatus }>(
+      "/api/ops/macro-signal/schedule",
+      {
+        method: "POST",
+        body: JSON.stringify(body),
+      }
+    ),
   addWatchlistSymbol: (body: { symbol: string; name?: string; session?: TradeSessionFilter | null }) =>
     requestJson<WatchlistMutationResponse>("/api/watchlist", {
       method: "POST",

@@ -1,0 +1,398 @@
+"""Post-close D1 Five-Pillar Macro All-Weather signal scanner and macOS launchd scheduler.
+
+Reuses the exact same `MacroAllWeatherStrategy.on_bar(bar, ctx)` and `MarketDataStore`
+forward-adjusted daily bars as backtest/compare, refreshes free CN macro datasets when
+needed, deduplicates emitted daily alerts, and fans out via `SignalDispatcher` (Feishu + Weixin).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import platform
+import plistlib
+import shutil
+import subprocess
+import sys
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+from cairn.core.models import AdjustMode, Market, Period, Signal, SignalSide, TradeSessionFilter
+from cairn.data.cn_macro_free import refresh_cn_macro_free
+from cairn.data.quota import StateDatabase
+from cairn.data.storage import MARKET_TIMEZONES, MarketDataStore
+from cairn.data.tushare import MacroDataStore
+from cairn.service.data_sync_service import DataSource, DataSyncService
+from cairn.service.runtime_manager import RuntimeManager
+from cairn.strategy.base import StrategyContext
+from cairn.strategy.builtins.macro_all_weather import MacroAllWeatherStrategy
+
+MACRO_SIGNAL_LAUNCHD_LABEL = "com.cairn.macro-signal"
+
+
+def parse_watch_symbols(raw: str, *, default: tuple[str, ...] = ("159915.SZ",)) -> list[str]:
+    items = [s.strip().upper() for s in raw.replace(";", ",").split(",") if s.strip()]
+    return list(dict.fromkeys(items)) if items else list(default)
+
+
+def evaluate_macro_all_weather_symbol(
+    *,
+    symbol: str,
+    store: MarketDataStore,
+    macro_bundle: dict[str, Any],
+    params: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Run `MacroAllWeatherStrategy` across full local forward-adjusted D1 history for `symbol`."""
+    sym = symbol.upper().strip()
+    bars = store.load_bars(sym, Period.DAY, None, None, TradeSessionFilter.INTRADAY, AdjustMode.FORWARD)
+    if not bars:
+        return {
+            "symbol": sym,
+            "ok": False,
+            "error": f"本地暂无 {sym} 日线缓存",
+            "signal": None,
+        }
+
+    ctx = StrategyContext(max_history=500, record_indicators=True)
+    ctx.state["macro_all_weather"] = macro_bundle
+    strat = MacroAllWeatherStrategy(name="macro_all_weather", params=params or {})
+    strat.on_init(ctx)
+
+    tz = MARKET_TIMEZONES[Market.from_symbol(sym)]
+    all_signals: list[Signal] = []
+    latest_bar_signals: list[Signal] = []
+
+    for idx, bar in enumerate(bars):
+        ctx.push_bar(bar)
+        emitted = strat.on_bar(bar, ctx)
+        if emitted:
+            all_signals.extend(emitted)
+            if idx == len(bars) - 1:
+                latest_bar_signals = emitted
+
+    latest_bar = bars[-1]
+    latest_date = latest_bar.timestamp.astimezone(tz).strftime("%Y-%m-%d")
+    st_key = f"_macro_aw_state:macro_all_weather:{sym}"
+    st = ctx.state.get(st_key) or {}
+    cur_weight_pct = round(float(st.get("last_weight", 0.0)) * 100.0, 1)
+    latest_ind = {
+        k: round(points[-1][1], 4)
+        for k, points in ctx.get_indicator_series().items()
+        if points
+    }
+
+    last_sig = all_signals[-1] if all_signals else None
+    emitted_today = latest_bar_signals[-1] if latest_bar_signals else None
+
+    return {
+        "symbol": sym,
+        "ok": True,
+        "bars_count": len(bars),
+        "latest_date": latest_date,
+        "latest_close": round(latest_bar.close, 4),
+        "target_weight_pct": cur_weight_pct,
+        "indicators": latest_ind,
+        "triggered_today": emitted_today is not None,
+        "signal": emitted_today,
+        "last_signal": (
+            {
+                "date": last_sig.timestamp.astimezone(tz).strftime("%Y-%m-%d"),
+                "side": last_sig.side.value,
+                "price": round(last_sig.price, 4),
+                "target_weight_pct": round((last_sig.target_weight or 0.0) * 100.0, 1),
+                "reason": last_sig.reason,
+            }
+            if last_sig is not None
+            else None
+        ),
+    }
+
+
+class MacroSignalService:
+    """Orchestrates post-close D1 Macro All-Weather signal scanning, dedup, notifications, and launchd."""
+
+    def __init__(
+        self,
+        *,
+        runtime_manager: RuntimeManager,
+        data_sync_service: DataSyncService,
+        state_db: StateDatabase,
+        store: MarketDataStore,
+        macro_store: MacroDataStore | None = None,
+    ) -> None:
+        self.runtime_manager = runtime_manager
+        self.data_sync_service = data_sync_service
+        self.state_db = state_db
+        self.store = store
+        self.macro_store = macro_store or MacroDataStore(store.data_dir)
+        self.state_path = store.data_dir / "macro_signal_state.json"
+
+    def _load_state(self) -> dict[str, Any]:
+        if not self.state_path.exists():
+            return {"dispatched": {}, "last_run_at": None, "last_results": []}
+        try:
+            raw = json.loads(self.state_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                raw.setdefault("dispatched", {})
+                raw.setdefault("last_results", [])
+                return raw
+        except Exception:
+            pass
+        return {"dispatched": {}, "last_run_at": None, "last_results": []}
+
+    def _save_state(self, state: dict[str, Any]) -> None:
+        self.state_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.state_path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, self.state_path)
+
+    def watch_symbols(self) -> list[str]:
+        s = self.runtime_manager.auth_service.settings
+        return parse_watch_symbols(s.cairn_macro_watch_symbols)
+
+    def get_status(self) -> dict[str, Any]:
+        st = self._load_state()
+        s = self.runtime_manager.auth_service.settings
+        return {
+            "watch_symbols": self.watch_symbols(),
+            "buy_only": bool(s.cairn_macro_buy_only),
+            "last_run_at": st.get("last_run_at"),
+            "last_macro_refresh": st.get("last_macro_refresh"),
+            "last_results": st.get("last_results") or [],
+            "schedule": self.get_schedule_status(),
+        }
+
+    async def run_scan(
+        self,
+        *,
+        symbols: list[str] | None = None,
+        sync_data: bool = True,
+        refresh_macro: bool = True,
+        notify: bool = True,
+        force_notify: bool = False,
+        buy_only: bool | None = None,
+    ) -> dict[str, Any]:
+        """Refresh latest D1 bars + free CN macro data, evaluate MacroAllWeather, and dispatch alerts."""
+        s = self.runtime_manager.auth_service.settings
+        eff_symbols = [x.strip().upper() for x in symbols if x.strip()] if symbols else self.watch_symbols()
+        eff_buy_only = bool(s.cairn_macro_buy_only) if buy_only is None else bool(buy_only)
+
+        macro_refresh: dict[str, Any] = {"skipped": not refresh_macro}
+        if refresh_macro:
+            try:
+                macro_refresh = await asyncio.to_thread(refresh_cn_macro_free, self.macro_store)
+            except Exception as exc:
+                macro_refresh = {"errors": {"refresh": str(exc)}}
+
+        sync_reports: dict[str, str] = {}
+        if sync_data:
+            now_utc = datetime.now(timezone.utc)
+            start_dt = now_utc - timedelta(days=30)
+            for sym in eff_symbols:
+                try:
+                    rep = await self.data_sync_service.sync_symbol(
+                        symbol=sym,
+                        period=Period.DAY,
+                        start_dt=start_dt,
+                        end_dt=now_utc,
+                        source=DataSource.AUTO,
+                        allow_interactive_oauth=False,
+                        sync_metadata=True,
+                    )
+                    sync_reports[sym] = f"{rep.source}:+{rep.fetched_bars}"
+                except Exception as exc:
+                    sync_reports[sym] = f"error:{exc}"
+
+        bundle = await asyncio.to_thread(self.macro_store.get_macro_all_weather_bundle)
+        state = self._load_state()
+        dispatched_map: dict[str, str] = state.setdefault("dispatched", {})
+        dispatcher = self.runtime_manager.build_dispatcher() if notify else None
+
+        results_summary: list[dict[str, Any]] = []
+        sent_count = 0
+
+        for sym in eff_symbols:
+            eval_res = await asyncio.to_thread(
+                evaluate_macro_all_weather_symbol,
+                symbol=sym,
+                store=self.store,
+                macro_bundle=bundle,
+            )
+            sig: Signal | None = eval_res.pop("signal", None)
+            dispatched_outcomes: dict[str, bool] = {}
+            skipped_reason: str | None = None
+
+            if eval_res.get("ok") and notify and dispatcher is not None:
+                signal_to_send = sig
+                is_force_snapshot = False
+                if signal_to_send is None and force_notify:
+                    # Send an immediate status preview signal for channel verification
+                    is_force_snapshot = True
+                    latest_dt = datetime.now(timezone.utc)
+                    w_pct = float(eval_res.get("target_weight_pct") or 0.0)
+                    last_s = eval_res.get("last_signal") or {}
+                    signal_to_send = Signal(
+                        signal_id=f"macro_aw_preview:{sym}:{int(latest_dt.timestamp())}",
+                        strategy="macro_all_weather",
+                        symbol=sym,
+                        market=Market.from_symbol(sym),
+                        period=Period.DAY,
+                        side=SignalSide.BUY if w_pct > 0 else SignalSide.SELL,
+                        price=float(eval_res.get("latest_close") or 0.0),
+                        timestamp=latest_dt,
+                        reason=(
+                            f"【盘后巡检快照 · 今日无新仓位变动】当前目标仓位 {w_pct:.0f}%"
+                            + (
+                                f"（最近一次信号：{last_s.get('date')} {last_s.get('side')} · {last_s.get('reason')}）"
+                                if last_s
+                                else ""
+                            )
+                        ),
+                        indicators=dict(eval_res.get("indicators") or {}),
+                        target_weight=w_pct / 100.0,
+                    )
+
+                if signal_to_send is not None:
+                    if not is_force_snapshot and eff_buy_only and signal_to_send.side != SignalSide.BUY:
+                        skipped_reason = "buy_only_filtered"
+                    else:
+                        dedup_key = (
+                            f"{eval_res['latest_date']}:{signal_to_send.side.value}:"
+                            f"{round((signal_to_send.target_weight or 0.0) * 100.0, 1)}"
+                        )
+                        if not is_force_snapshot and dispatched_map.get(sym) == dedup_key:
+                            skipped_reason = "already_dispatched_today"
+                        else:
+                            dispatched_outcomes = await dispatcher.dispatch(signal_to_send, force=True)
+                            if not is_force_snapshot:
+                                dispatched_map[sym] = dedup_key
+                            sent_count += 1
+
+            eval_res["sync"] = sync_reports.get(sym, "skipped")
+            eval_res["notified"] = bool(dispatched_outcomes)
+            eval_res["notify_outcomes"] = dispatched_outcomes
+            if skipped_reason:
+                eval_res["skipped_reason"] = skipped_reason
+            results_summary.append(eval_res)
+
+        now_iso = datetime.now(timezone.utc).isoformat()
+        state["last_run_at"] = now_iso
+        state["last_macro_refresh"] = macro_refresh
+        state["last_results"] = results_summary
+        self._save_state(state)
+
+        return {
+            "ran_at": now_iso,
+            "watch_symbols": eff_symbols,
+            "buy_only": eff_buy_only,
+            "macro_refresh": macro_refresh,
+            "sent_count": sent_count,
+            "results": results_summary,
+        }
+
+    # --- macOS launchd recurring schedule (weekdays 15:35 CST after CN close) ---
+
+    def _plist_path(self) -> Path:
+        return Path.home() / "Library" / "LaunchAgents" / f"{MACRO_SIGNAL_LAUNCHD_LABEL}.plist"
+
+    def get_schedule_status(self) -> dict[str, Any]:
+        plist_path = self._plist_path()
+        installed = plist_path.exists()
+        loaded = False
+        hour = 15
+        minute = 35
+        if installed:
+            try:
+                data = plistlib.loads(plist_path.read_bytes())
+                sci = data.get("StartCalendarInterval")
+                if isinstance(sci, list) and sci:
+                    hour = int(sci[0].get("Hour", hour))
+                    minute = int(sci[0].get("Minute", minute))
+                elif isinstance(sci, dict):
+                    hour = int(sci.get("Hour", hour))
+                    minute = int(sci.get("Minute", minute))
+            except Exception:
+                pass
+            if platform.system() == "Darwin":
+                res = subprocess.run(
+                    ["launchctl", "list", MACRO_SIGNAL_LAUNCHD_LABEL],
+                    capture_output=True,
+                    check=False,
+                )
+                loaded = res.returncode == 0
+        return {
+            "label": MACRO_SIGNAL_LAUNCHD_LABEL,
+            "installed": installed,
+            "loaded": loaded,
+            "hour": hour,
+            "minute": minute,
+            "plist_path": str(plist_path),
+            "log_path": str(self.runtime_manager.auth_service.settings.cairn_logs_dir / "macro-signal.log"),
+        }
+
+    def install_schedule(self, *, hour: int = 15, minute: int = 35) -> dict[str, Any]:
+        if platform.system() != "Darwin":
+            raise RuntimeError("自动安装 launchd 定时任务仅支持 macOS")
+        settings = self.runtime_manager.auth_service.settings
+        settings.cairn_logs_dir.mkdir(parents=True, exist_ok=True)
+        log_path = settings.cairn_logs_dir / "macro-signal.log"
+
+        cairn_bin = shutil.which("cairn") or str(Path(sys.executable).parent / "cairn")
+        argv: list[str] = []
+        if Path("/usr/bin/caffeinate").exists():
+            argv.extend(["/usr/bin/caffeinate", "-i"])
+        argv.extend([cairn_bin, "ops", "macro-signal"])
+
+        intervals = [
+            {"Weekday": wd, "Hour": int(hour), "Minute": int(minute)}
+            for wd in (1, 2, 3, 4, 5)  # Mon-Fri
+        ]
+        plist = {
+            "Label": MACRO_SIGNAL_LAUNCHD_LABEL,
+            "ProgramArguments": argv,
+            "WorkingDirectory": str(settings.cairn_home),
+            "EnvironmentVariables": {
+                "CAIRN_HOME": str(settings.cairn_home),
+                "HOME": str(Path.home()),
+                "PATH": os.environ.get("PATH", "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin"),
+                "PYTHONUNBUFFERED": "1",
+            },
+            "StartCalendarInterval": intervals,
+            "StandardOutPath": str(log_path),
+            "StandardErrorPath": str(log_path),
+            "KeepAlive": False,
+            "RunAtLoad": False,
+            "Nice": 10,
+            "ProcessType": "Background",
+        }
+        plist_path = self._plist_path()
+        plist_path.parent.mkdir(parents=True, exist_ok=True)
+        plist_path.write_bytes(plistlib.dumps(plist))
+
+        uid = str(os.getuid())
+        subprocess.run(
+            ["launchctl", "bootout", f"gui/{uid}/{MACRO_SIGNAL_LAUNCHD_LABEL}"],
+            capture_output=True,
+            check=False,
+        )
+        subprocess.run(
+            ["launchctl", "bootstrap", f"gui/{uid}", str(plist_path)],
+            capture_output=True,
+            check=False,
+        )
+        return self.get_schedule_status()
+
+    def uninstall_schedule(self) -> dict[str, Any]:
+        plist_path = self._plist_path()
+        if platform.system() == "Darwin":
+            uid = str(os.getuid())
+            subprocess.run(
+                ["launchctl", "bootout", f"gui/{uid}/{MACRO_SIGNAL_LAUNCHD_LABEL}"],
+                capture_output=True,
+                check=False,
+            )
+        if plist_path.exists():
+            plist_path.unlink()
+        return self.get_schedule_status()

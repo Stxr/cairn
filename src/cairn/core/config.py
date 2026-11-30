@@ -115,6 +115,13 @@ CAIRN_FEISHU_AUTO_SYNC_COMMANDS=true
 CAIRN_FEISHU_ALLOWED_OPEN_IDS=
 CAIRN_SIGNAL_COOLDOWN_SECONDS=300
 
+CAIRN_WEIXIN_ENABLED=true
+CAIRN_WEIXIN_BASE_URL=https://ilinkai.weixin.qq.com
+CAIRN_WEIXIN_BOT_TYPE=3
+
+CAIRN_MACRO_WATCH_SYMBOLS=159915.SZ
+CAIRN_MACRO_BUY_ONLY=false
+
 CAIRN_AI_PROVIDER=gemini
 GEMINI_API_KEY=
 GEMINI_MODEL=gemini-4-neon
@@ -256,6 +263,15 @@ class CairnSettings(BaseSettings):
     cairn_feishu_webhook_url: str = Field(default="", alias="CAIRN_FEISHU_WEBHOOK_URL")
     cairn_feishu_secret: str = Field(default="", alias="CAIRN_FEISHU_SECRET")
     cairn_signal_cooldown_seconds: int = Field(default=300, alias="CAIRN_SIGNAL_COOLDOWN_SECONDS")
+
+    # Native Tencent Weixin iLink channel (zero OpenClaw dependency)
+    cairn_weixin_enabled: bool = Field(default=True, alias="CAIRN_WEIXIN_ENABLED")
+    cairn_weixin_base_url: str = Field(default="https://ilinkai.weixin.qq.com", alias="CAIRN_WEIXIN_BASE_URL")
+    cairn_weixin_bot_type: str = Field(default="3", alias="CAIRN_WEIXIN_BOT_TYPE")
+
+    # Post-close D1 Five-Pillar Macro All-Weather signal watch list
+    cairn_macro_watch_symbols: str = Field(default="159915.SZ", alias="CAIRN_MACRO_WATCH_SYMBOLS")
+    cairn_macro_buy_only: bool = Field(default=False, alias="CAIRN_MACRO_BUY_ONLY")
 
     # Pluggable AI provider (default: gemini / gemini-4-neon / medium thinking)
     cairn_ai_provider: str = Field(default="gemini", alias="CAIRN_AI_PROVIDER")

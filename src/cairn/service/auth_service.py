@@ -351,6 +351,29 @@ class AuthService:
         self.reload_settings()
         return self.get_status()
 
+    def update_macro_watch_config(
+        self,
+        *,
+        symbols: list[str] | None = None,
+        buy_only: bool | None = None,
+    ) -> CairnSettings:
+        """Persist D1 Macro All-Weather watch symbols & buy_only filter to `.env` and hot-reload."""
+        updates: dict[str, str] = {}
+        if symbols is not None:
+            cleaned = list(dict.fromkeys(s.strip().upper() for s in symbols if s.strip()))
+            if not cleaned:
+                raise ValueError("监听标的列表不能为空，例如 159915.SZ")
+            updates["CAIRN_MACRO_WATCH_SYMBOLS"] = ",".join(cleaned)
+        if buy_only is not None:
+            updates["CAIRN_MACRO_BUY_ONLY"] = "true" if buy_only else "false"
+        if updates:
+            persist_env_vars(self.env_path, updates)
+            for k, v in updates.items():
+                if k in os.environ:
+                    os.environ[k] = v
+            return self.reload_settings()
+        return self.settings
+
     def update_ai_config(
         self,
         *,

@@ -23,6 +23,7 @@
     "echarts": "^5.6.0",
     "lightweight-charts": "^5.0.0",
     "lucide-react": "^0.511.0",
+    "qrcode": "^1.5.4",
     "react": "^19.1.0",
     "react-dom": "^19.1.0",
     "tailwind-merge": "^3.2.0"
@@ -31,6 +32,7 @@
     "@midscene/web": "^1.18.3",
     "@playwright/test": "^1.65.1",
     "@tailwindcss/vite": "^4.1.4",
+    "@types/qrcode": "^1.5.6",
     "@types/react": "^19.1.2",
     "@types/react-dom": "^19.1.2",
     "@vitejs/plugin-react": "^4.4.1",

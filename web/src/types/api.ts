@@ -106,6 +106,78 @@ export interface NotifyTestResponse {
   symbol: string;
   outcomes: Record<string, boolean>;
   feishu_error: string | null;
+  weixin_error?: string | null;
+}
+
+export interface WeixinQrLoginState {
+  status: string;
+  qrcode_url: string | null;
+  message: string;
+  error: string | null;
+  started_at: string | null;
+  completed_at: string | null;
+  needs_verify_code: boolean;
+}
+
+export interface WeixinStatus {
+  connected: boolean;
+  polling: boolean;
+  bot_id_hint: string;
+  user_id_hint: string;
+  has_context_token: boolean;
+  base_url: string;
+  connected_at: string | null;
+  last_inbound_at: string | null;
+  messages_received: number;
+  poll_error: string | null;
+  qr_login: WeixinQrLoginState;
+}
+
+export interface MacroSignalItemResult {
+  symbol: string;
+  ok: boolean;
+  error?: string;
+  bars_count?: number;
+  latest_date?: string;
+  latest_close?: number;
+  target_weight_pct?: number;
+  triggered_today?: boolean;
+  notified?: boolean;
+  notify_outcomes?: Record<string, boolean>;
+  skipped_reason?: string;
+  last_signal?: {
+    date: string;
+    side: string;
+    price: number;
+    target_weight_pct: number;
+    reason: string;
+  } | null;
+}
+
+export interface MacroSignalScheduleStatus {
+  label: string;
+  installed: boolean;
+  loaded: boolean;
+  hour: number;
+  minute: number;
+  plist_path: string;
+  log_path: string;
+}
+
+export interface MacroSignalStatus {
+  watch_symbols: string[];
+  buy_only: boolean;
+  last_run_at: string | null;
+  last_results: MacroSignalItemResult[];
+  schedule: MacroSignalScheduleStatus;
+}
+
+export interface MacroSignalRunResponse {
+  ran_at: string;
+  watch_symbols: string[];
+  buy_only: boolean;
+  sent_count: number;
+  results: MacroSignalItemResult[];
 }
 
 export interface OverviewResponse {
