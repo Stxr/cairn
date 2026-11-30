@@ -199,10 +199,18 @@ def test_portfolio_backtest_engine_shared_cash_and_rebalance() -> None:
 
 
 def test_web_api_portfolio_and_etf_flow_backtest(tmp_path: Path) -> None:
-    cfg = CairnSettings(cairn_data_dir=tmp_path / "data", cairn_reports_dir=tmp_path / "reports")
-    macro = MacroDataStore(cfg.cairn_data_dir)
+    from cairn.core.models import TradeSessionFilter
+    from cairn.data.quota import StateDatabase
+    from cairn.data.storage import MarketDataStore
+    from cairn.data.tushare import tushare_daily_to_bars
 
-    # Seed synthetic 40-day macro archive for 000300.SH, 510300.SH, and 159915.SZ
+    cfg = CairnSettings(cairn_data_dir=tmp_path / "data", cairn_reports_dir=tmp_path / "reports")
+    cfg.ensure_dirs()
+    state_db = StateDatabase(cfg.cairn_data_dir / "cairn_state.sqlite")
+    store = MarketDataStore(cfg.cairn_data_dir, state_db)
+    macro = MacroDataStore(cfg.cairn_data_dir, market_store=store)
+
+    # Seed synthetic 40-day K-lines into unified MarketDataStore + non-K-line metadata into MacroDataStore
     start = datetime(2025, 1, 2, tzinfo=timezone.utc)
     idx_basic_rows: list[dict[str, Any]] = []
     idx_daily_rows: list[dict[str, Any]] = []
@@ -226,15 +234,15 @@ def test_web_api_portfolio_and_etf_flow_backtest(tmp_path: Path) -> None:
         f159_daily.append({"ts_code": "159915.SZ", "trade_date": d8, "open": pxcyb, "high": pxcyb * 1.01, "low": pxcyb * 0.99, "close": pxcyb, "vol": 100_000.0, "amount": pxcyb * 1000.0})
         f159_nav.append({"ts_code": "159915.SZ", "nav_date": d8, "unit_nav": pxcyb, "adj_nav": pxcyb})
 
+    store.save_bars(tushare_daily_to_bars("000300.SH", Market.CN, idx_daily_rows, is_cn_lot_vol=True), session=TradeSessionFilter.INTRADAY)
+    store.save_bars(tushare_daily_to_bars("510300.SH", Market.CN, f510_daily, is_cn_lot_vol=True), session=TradeSessionFilter.INTRADAY)
+    store.save_bars(tushare_daily_to_bars("159915.SZ", Market.CN, f159_daily, is_cn_lot_vol=True), session=TradeSessionFilter.INTRADAY)
     macro.upsert_rows("index_dailybasic", "000300.SH", idx_basic_rows, unique_cols=["ts_code", "trade_date"])
-    macro.upsert_rows("index_daily", "000300.SH", idx_daily_rows, unique_cols=["ts_code", "trade_date"])
-    macro.upsert_rows("fund_daily", "510300.SH", f510_daily, unique_cols=["ts_code", "trade_date"])
     macro.upsert_rows("fund_nav", "510300.SH", f510_nav, unique_cols=["ts_code", "nav_date"], sort_col="nav_date")
     macro.upsert_rows("fund_share", "510300.SH", f510_share, unique_cols=["ts_code", "trade_date"])
-    macro.upsert_rows("fund_daily", "159915.SZ", f159_daily, unique_cols=["ts_code", "trade_date"])
     macro.upsert_rows("fund_nav", "159915.SZ", f159_nav, unique_cols=["ts_code", "nav_date"], sort_col="nav_date")
 
-    app = create_app(settings=cfg)
+    app = create_app(settings=cfg, state_db=state_db, store=store)
     client = TestClient(app)
 
     # 1. Single-symbol macro strategy backtest
@@ -310,8 +318,16 @@ def test_macro_all_weather_strategy_scoring_and_web_api(tmp_path: Path) -> None:
     assert res.indicator_panes["ERP_PCT"] == "sub"
 
     # Also verify MacroDataStore.get_macro_all_weather_bundle() + /api/backtest/portfolio
+    from cairn.core.models import TradeSessionFilter
+    from cairn.data.quota import StateDatabase
+    from cairn.data.storage import MarketDataStore
+    from cairn.data.tushare import tushare_daily_to_bars
+
     cfg = CairnSettings(cairn_data_dir=tmp_path / "data", cairn_reports_dir=tmp_path / "reports")
-    macro = MacroDataStore(cfg.cairn_data_dir)
+    cfg.ensure_dirs()
+    state_db = StateDatabase(cfg.cairn_data_dir / "cairn_state.sqlite")
+    store = MarketDataStore(cfg.cairn_data_dir, state_db)
+    macro = MacroDataStore(cfg.cairn_data_dir, market_store=store)
     # Seed 30 months of CN_M and SF_MONTH + 40 days of CN10Y / 000300 / 510300
     cn_m_rows = []
     sf_rows = []
@@ -333,9 +349,9 @@ def test_macro_all_weather_strategy_scoring_and_web_api(tmp_path: Path) -> None:
         idx_b.append({"ts_code": "000300.SH", "trade_date": d8, "float_mv": 4e13, "total_mv": 5e13, "pe_ttm": 13.0, "pb": 1.3})
         f_d.append({"ts_code": "510300.SH", "trade_date": d8, "open": px, "high": px * 1.01, "low": px * 0.99, "close": px, "vol": 1e5, "amount": 4e5})
         f_n.append({"ts_code": "510300.SH", "nav_date": d8, "unit_nav": px, "adj_nav": px})
+    store.save_bars(tushare_daily_to_bars("510300.SH", Market.CN, f_d, is_cn_lot_vol=True), session=TradeSessionFilter.INTRADAY)
     macro.upsert_rows("macro", "CN10Y", cn10y_rows, unique_cols=["trade_date"])
     macro.upsert_rows("index_dailybasic", "000300.SH", idx_b, unique_cols=["ts_code", "trade_date"])
-    macro.upsert_rows("fund_daily", "510300.SH", f_d, unique_cols=["ts_code", "trade_date"])
     macro.upsert_rows("fund_nav", "510300.SH", f_n, unique_cols=["ts_code", "nav_date"], sort_col="nav_date")
 
     built = macro.get_macro_all_weather_bundle()
@@ -343,7 +359,7 @@ def test_macro_all_weather_strategy_scoring_and_web_api(tmp_path: Path) -> None:
     assert len(built["m1_accel_by_date"]) > 0
     assert len(built["credit_impulse_by_date"]) > 0
 
-    app = create_app(settings=cfg)
+    app = create_app(settings=cfg, state_db=state_db, store=store)
     client = TestClient(app)
     r = client.post(
         "/api/backtest/portfolio",

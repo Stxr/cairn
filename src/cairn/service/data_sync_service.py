@@ -104,7 +104,7 @@ class DataSyncService:
         self.auth_service = auth_service
         self.state_db = state_db
         self.store = store
-        self.macro_store = macro_store or MacroDataStore(store.data_dir)
+        self.macro_store = macro_store or MacroDataStore(store.data_dir, market_store=store)
         self.ops_db = ops_db or OpsLogDatabase(store.data_dir / "cairn_ops.sqlite")
         self.universe_path = universe_path or auth_service.settings.universe_file
         self._syncer_factory = syncer_factory

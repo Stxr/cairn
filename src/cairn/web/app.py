@@ -325,7 +325,7 @@ def create_app(
     db = state_db or StateDatabase(cfg.cairn_data_dir / "cairn_state.sqlite")
     ops_db = ops_log_db or OpsLogDatabase(cfg.cairn_data_dir / "cairn_ops.sqlite")
     data_store = store or MarketDataStore(cfg.cairn_data_dir, db)
-    macro_store = MacroDataStore(cfg.cairn_data_dir)
+    macro_store = MacroDataStore(cfg.cairn_data_dir, market_store=data_store)
     static_dist = dist_dir if dist_dir is not None else _default_dist_dir()
 
     data_sync_holder: dict[str, DataSyncService | None] = {"instance": None}
@@ -442,19 +442,6 @@ def create_app(
         start_dt, end_dt = _parse_date_bounds(
             start, end, days, latest_cached_iso=cov["latest_ts"] if cov else None
         )
-        # For CN daily ETF/index backtests under forward adjust, prefer dividend-adjusted
-        # NAV bars from local `macro/` archive when present (0 API calls, total-return accurate).
-        if period == Period.DAY and Market.from_symbol(symbol) == Market.CN:
-            macro_bars = await asyncio.to_thread(
-                macro_store.load_etf_adjusted_day_bars,
-                symbol,
-                start_dt=start_dt,
-                end_dt=end_dt,
-                forward_adjust=(adjust == AdjustMode.FORWARD),
-            )
-            if macro_bars:
-                return macro_bars, None
-
         bars = await asyncio.to_thread(
             data_store.load_bars, symbol, period, start_dt, end_dt, session, adjust
         )

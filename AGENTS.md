@@ -49,9 +49,11 @@
 
 1. **A 股硬锁定只读（`SIGNAL_ONLY`）**
    - Longbridge OpenAPI 不支持 A 股自动交易；`RiskManager` 必须硬拦截所有 `.SH` / `.SZ` 订单，A 股只做行情缓存、回测、监控与信号推送。
-2. **本地缓存永存原始不复权（`NoAdjust`）+ 动态复权**
-   - 历史已收盘的原始分钟线是确定且不可变的；本地 Parquet 分区只存 `NoAdjust` 原始 OHLCV，通过 `corp_actions` 在查询时动态计算前复权，避免除权日产生拼接跳空断层。
-   - 缓存优先：同步历史数据前必须先核查 `sync_coverage` 水位线，命中本地已确定区间时必须做到 **0 API 请求**。
+2. **单一 K 线真理源（Single Source of Truth）+ 原始不复权（`NoAdjust`）+ 动态复权**
+   - **唯一 K 线存储**：全系统所有标的的 OHLCV K 线（`1m` / `1h` / `day`）**只能**存于 `MarketDataStore`（`~/.cairn/data/cache/bars/`）的 `NoAdjust` 原始不复权 Parquet 分区；Web 行情研究、单/多标的回测、网格寻优、实时监控与因子打分必须统一从此读取，**严禁在 `macro/` 或其他目录保存重复/平行的 K 线表**（如 `index_daily`、`fund_daily`），杜绝多套 K 线更新不同步造成的数据分裂。
+   - **职责分离**：`~/.cairn/data/macro/`（`MacroDataStore`）仅存放非 K 线的扩展研究数据（如 ETF 净值 `fund_nav`、份额 `fund_share`、估值 `daily_basic`/`index_dailybasic`、资金流 `flows`、宏观经济与财报指标）；需要收盘价计算折溢价或比率时，必须从 `MarketDataStore` 读取。
+   - **统一动态复权**：所有分红、派息、拆合股事件（含长桥 `corp_actions`、Tushare `adj_factor`、A 股 ETF `fund_nav` 复权净值跳变、美股拆股与分红）统一归一写入 `cairn_state.sqlite` 的 `corp_actions` 表，查询时通过 `MarketDataStore.load_bars(..., adjust=AdjustMode.FORWARD)` 动态计算前复权，避免除权日产生拼接跳空断层。
+   - **缓存优先**：同步历史数据前必须先核查 `sync_coverage` 水位线，命中本地已确定区间时必须做到 **0 API 请求**。
 3. **三地数据口径强制标准化**
    - **成交量单位**：Longbridge 对 A 股返回**手（100 股）**、港美股返回**股**；入库统一归一化为 `volume`（股），同时保留 `raw_volume` 审计字段。
    - **Longbridge SDK 双向时区**：Python SDK 5.5.0 返回的 `candle.timestamp` 为**本机时区 naive `datetime`**，入库必须准确转为 UTC；而 `history_candlesticks_by_offset(..., time=...)` 传入游标必须转为**交易所本地时区**（`America/New_York` / `Asia/Hong_Kong` / `Asia/Shanghai`）。

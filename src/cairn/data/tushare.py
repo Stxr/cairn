@@ -506,6 +506,86 @@ def adj_factors_to_corp_actions(
     return actions
 
 
+def fund_nav_to_corp_actions(
+    symbol: str,
+    nav_rows: list[dict[str, Any]],
+    daily_close_by_date: dict[str, float],
+) -> list[CorpAction]:
+    """Synthesize Cairn `CorpAction` events from Tushare `fund_nav` (`adj_nav / unit_nav`) jumps.
+
+    Includes the unit-scale glitch guard (rejecting >3x factor jumps such as 100-yuan par -> 1-yuan par
+    re-indexing when raw close price did not split inversely).
+    """
+    raw_pairs: list[tuple[str, float]] = []
+    ordered = sorted(
+        nav_rows,
+        key=lambda r: str(r.get("nav_date") or r.get("end_date") or "")[:8],
+    )
+    for r in ordered:
+        d8 = str(r.get("nav_date") or r.get("end_date") or "")[:8]
+        u = r.get("unit_nav")
+        a = r.get("adj_nav")
+        if len(d8) == 8 and u is not None and a is not None and float(u) > 0 and float(a) > 0:
+            raw_pairs.append((d8, float(a) / float(u)))
+
+    if len(raw_pairs) < 2:
+        return []
+
+    # Filter unit-scale glitches chronologically
+    clean_pairs: list[tuple[str, float]] = []
+    prev_af: float | None = None
+    prev_d8: str | None = None
+    for d8, af in raw_pairs:
+        if prev_af is not None and prev_af > 0:
+            af_ratio = af / prev_af
+            if af_ratio < 0.3 or af_ratio > 3.0:
+                c_now = daily_close_by_date.get(d8)
+                c_prev = daily_close_by_date.get(prev_d8 or "")
+                px_ratio = (c_now / c_prev) if (c_now and c_prev and c_prev > 0) else 1.0
+                if not (0.7 <= af_ratio * px_ratio <= 1.3):
+                    continue
+        clean_pairs.append((d8, af))
+        prev_af = af
+        prev_d8 = d8
+
+    if len(clean_pairs) < 2:
+        return []
+
+    sym = symbol.upper().strip()
+    actions: list[CorpAction] = []
+    p_d8, p_af = clean_pairs[0]
+    for d8, af in clean_pairs[1:]:
+        if p_af > 0 and af > 0:
+            ratio = af / p_af
+            if abs(ratio - 1.0) > 1e-4:
+                ex_date_iso = f"{d8[:4]}-{d8[4:6]}-{d8[6:8]}"
+                pre_close = daily_close_by_date.get(p_d8, 0.0)
+                if 1.0 < ratio < 1.15 and pre_close > 0:
+                    cash_div = round(pre_close * (1.0 - 1.0 / ratio), 6)
+                    actions.append(
+                        CorpAction(
+                            symbol=sym,
+                            ex_date=ex_date_iso,
+                            cash_dividend=max(0.0, cash_div),
+                            split_ratio=1.0,
+                            source="tushare_fund_nav",
+                        )
+                    )
+                elif ratio > 0:
+                    actions.append(
+                        CorpAction(
+                            symbol=sym,
+                            ex_date=ex_date_iso,
+                            cash_dividend=0.0,
+                            split_ratio=round(ratio, 6),
+                            source="tushare_fund_nav",
+                        )
+                    )
+        p_d8, p_af = d8, af
+
+    return actions
+
+
 def _snap_split_ratio(raw_ratio: float) -> float:
     """Snap noisy price-ratio estimates to exact common corporate split ratios when within 1.5%."""
     if raw_ratio <= 0:
@@ -727,12 +807,144 @@ def _atomic_write_parquet(df: pl.DataFrame, path: Path) -> None:
 
 
 class MacroDataStore:
-    """Atomic Zstd Parquet archive for Tushare macro, index, ETF share/NAV, and factor tables."""
+    """Atomic Zstd Parquet archive for non-OHLCV Tushare macro, ETF share/NAV, and factor tables.
 
-    def __init__(self, data_dir: Path) -> None:
+    All OHLCV K-lines live strictly in `MarketDataStore` (`cache/bars/`). `MacroDataStore` reads
+    daily prices from `MarketDataStore` (falling back to legacy `macro/` tables only for offline tests).
+    """
+
+    def __init__(self, data_dir: Path, market_store: MarketDataStore | None = None) -> None:
         self.data_dir = data_dir
         self.root = data_dir / "macro"
         self.root.mkdir(parents=True, exist_ok=True)
+        self._market_store = market_store
+
+    def _get_market_store(self) -> MarketDataStore | None:
+        if self._market_store is not None:
+            return self._market_store
+        state_path = self.data_dir / "cairn_state.sqlite"
+        if state_path.is_file():
+            self._market_store = MarketDataStore(self.data_dir, StateDatabase(state_path))
+            return self._market_store
+        return None
+
+    def _load_cache_day_bars(
+        self,
+        symbol: str,
+        *,
+        market: Market = Market.CN,
+        start_dt: datetime | None = None,
+        end_dt: datetime | None = None,
+        adjust: AdjustMode = AdjustMode.NONE,
+    ) -> list[Bar]:
+        """Read daily bars from the unified `MarketDataStore` (`cache/bars/`)."""
+        sym = symbol.upper().strip()
+        store = self._get_market_store()
+        if store is not None:
+            return store.load_bars(
+                sym,
+                Period.DAY,
+                start_dt,
+                end_dt,
+                TradeSessionFilter.INTRADAY,
+                adjust,
+            )
+        # Lightweight Parquet-only read when no cairn_state.sqlite exists yet (e.g. unit tests)
+        sym_dir = self.data_dir / "cache" / "bars" / market.value / Period.DAY.value / TradeSessionFilter.INTRADAY.value / sym
+        if not sym_dir.is_dir():
+            return []
+        files = sorted(sym_dir.glob("*.parquet"))
+        if not files:
+            return []
+        df = pl.concat([pl.read_parquet(p) for p in files], how="diagonal_relaxed").sort("timestamp")
+        bars: list[Bar] = []
+        for r in df.iter_rows(named=True):
+            ts = r["timestamp"]
+            if start_dt is not None and ts < start_dt:
+                continue
+            if end_dt is not None and ts > end_dt:
+                continue
+            bars.append(
+                Bar(
+                    symbol=sym,
+                    market=market,
+                    period=Period.DAY,
+                    timestamp=ts,
+                    open=float(r["open"]),
+                    high=float(r["high"]),
+                    low=float(r["low"]),
+                    close=float(r["close"]),
+                    volume=int(r["volume"]),
+                    raw_volume=int(r["raw_volume"]),
+                    turnover=float(r["turnover"]),
+                    session=str(r.get("session") or "Intraday"),
+                )
+            )
+        return bars
+
+    def _read_daily_close_map(
+        self,
+        symbol: str,
+        *,
+        market: Market = Market.CN,
+        legacy_table: str | None = None,
+    ) -> dict[str, float]:
+        """Return `{YYYYMMDD: raw_close}` from unified `cache/bars/` (with legacy fallback)."""
+        tz = MARKET_TIMEZONES[market]
+        bars = self._load_cache_day_bars(symbol, market=market, adjust=AdjustMode.NONE)
+        if bars:
+            out: dict[str, float] = {}
+            for b in bars:
+                if b.close > 0:
+                    out[b.timestamp.astimezone(tz).strftime("%Y%m%d")] = float(b.close)
+            if out:
+                return out
+        if legacy_table:
+            legacy_df = self.read_table(legacy_table, symbol)
+            if legacy_df is not None and not legacy_df.is_empty():
+                out = {}
+                for r in legacy_df.iter_rows(named=True):
+                    td = str(r.get("trade_date") or "")[:8]
+                    c = r.get("close")
+                    if len(td) == 8 and c is not None and float(c) > 0:
+                        out[td] = float(c)
+                return out
+        return {}
+
+    def sync_etf_corp_actions_from_nav(
+        self,
+        state_db: StateDatabase,
+        store: MarketDataStore,
+        symbols: list[str] | None = None,
+    ) -> dict[str, int]:
+        """Derive CN ETF dividend/split `CorpAction` rows from cached `fund_nav` + unified `cache/bars/`."""
+        nav_dir = self.root / "fund_nav"
+        if not nav_dir.is_dir():
+            return {}
+        target_syms = (
+            [s.upper().strip() for s in symbols if s.strip()]
+            if symbols is not None
+            else sorted(p.stem.upper() for p in nav_dir.glob("*.parquet"))
+        )
+        tz = MARKET_TIMEZONES[Market.CN]
+        counts: dict[str, int] = {}
+        for sym in target_syms:
+            nav_df = self.read_table("fund_nav", sym)
+            if nav_df is None or nav_df.is_empty():
+                continue
+            bars = store.load_bars(sym, Period.DAY, None, None, TradeSessionFilter.INTRADAY, AdjustMode.NONE)
+            close_by_d = {
+                b.timestamp.astimezone(tz).strftime("%Y%m%d"): float(b.close)
+                for b in bars
+                if b.close > 0
+            }
+            if not close_by_d:
+                close_by_d = self._read_daily_close_map(sym, market=Market.CN, legacy_table="fund_daily")
+            actions = fund_nav_to_corp_actions(sym, nav_df.to_dicts(), close_by_d)
+            if actions:
+                state_db.upsert_corp_actions(actions)
+            counts[sym] = len(actions)
+        return counts
 
     def table_path(self, category: str, name: str) -> Path:
         safe = name.upper().replace("/", "_")
@@ -790,7 +1002,7 @@ class MacroDataStore:
         """Compute daily time series of Top CSI 300 ETFs combined market cap / CSI 300 float market cap."""
         target_etfs = etfs or TOP_CSI300_ETFS
         idx_basic = self.read_table("index_dailybasic", "000300.SH")
-        idx_daily = self.read_table("index_daily", "000300.SH")
+        idx_close_map = self._read_daily_close_map("000300.SH", market=Market.CN, legacy_table="index_daily")
 
         if idx_basic is None or idx_basic.is_empty():
             return {
@@ -817,17 +1029,11 @@ class MacroDataStore:
                 "total_mv_yi": (float(tmv) / 1e8) if tmv is not None else None,
                 "pe_ttm": float(r["pe_ttm"]) if r.get("pe_ttm") is not None else None,
                 "pb": float(r["pb"]) if r.get("pb") is not None else None,
-                "close": None,
+                "close": idx_close_map.get(td),
             }
 
-        if idx_daily is not None and not idx_daily.is_empty():
-            for r in idx_daily.iter_rows(named=True):
-                td = str(r.get("trade_date") or "")[:8]
-                if td in idx_map and r.get("close") is not None:
-                    idx_map[td]["close"] = float(r["close"])
-
         # For each ETF, build trade_date -> market cap in 亿元 = (fd_share [万份] / 10000) * unit_nav [元]
-        # Fallback to fund_daily.close when unit_nav is missing on a given trade_date.
+        # Fallback to unified MarketDataStore close when unit_nav is missing on a given trade_date.
         etf_mv_maps: dict[str, dict[str, float]] = {}
         etf_share_maps: dict[str, dict[str, float]] = {}
         etf_coverage: list[dict[str, Any]] = []
@@ -836,14 +1042,10 @@ class MacroDataStore:
             code = meta["ts_code"]
             share_df = self.read_table("fund_share", code)
             nav_df = self.read_table("fund_nav", code)
-            daily_df = self.read_table("fund_daily", code)
 
-            nav_map: dict[str, float] = {}
-            if daily_df is not None and not daily_df.is_empty():
-                for r in daily_df.iter_rows(named=True):
-                    td = str(r.get("trade_date") or "")[:8]
-                    if td and r.get("close") is not None:
-                        nav_map[td] = float(r["close"])
+            nav_map: dict[str, float] = dict(
+                self._read_daily_close_map(code, market=Market.CN, legacy_table="fund_daily")
+            )
             if nav_df is not None and not nav_df.is_empty():
                 # Prefer official unit_nav over market close when available
                 for r in nav_df.iter_rows(named=True):
@@ -1108,9 +1310,9 @@ class MacroDataStore:
         result: dict[str, dict[str, float]] = {}
         for raw_sym in symbols:
             sym = raw_sym.upper().strip()
-            daily_df = self.read_table("fund_daily", sym)
+            close_by_d = self._read_daily_close_map(sym, market=Market.CN, legacy_table="fund_daily")
             nav_df = self.read_table("fund_nav", sym)
-            if daily_df is None or daily_df.is_empty() or nav_df is None or nav_df.is_empty():
+            if not close_by_d or nav_df is None or nav_df.is_empty():
                 continue
             nav_by_d: dict[str, float] = {}
             for r in nav_df.sort("nav_date").iter_rows(named=True):
@@ -1122,15 +1324,12 @@ class MacroDataStore:
                 continue
             prem_map: dict[str, float] = {}
             last_nav: float | None = None
-            for r in daily_df.sort("trade_date").iter_rows(named=True):
-                d8 = str(r.get("trade_date") or "")[:8]
-                c = r.get("close")
-                if len(d8) != 8 or c is None or float(c) <= 0:
-                    continue
+            for d8 in sorted(close_by_d.keys()):
+                c = close_by_d[d8]
                 if d8 in nav_by_d:
                     last_nav = nav_by_d[d8]
                 if last_nav is not None and last_nav > 0:
-                    prem = (float(c) - last_nav) / last_nav
+                    prem = (c - last_nav) / last_nav
                     # Guard against occasional 100x unit-scale glitches between close and unit_nav
                     if -0.5 < prem < 0.5:
                         prem_map[f"{d8[:4]}-{d8[4:6]}-{d8[6:8]}"] = round(prem, 6)
@@ -1146,9 +1345,67 @@ class MacroDataStore:
         end_dt: datetime | None = None,
         forward_adjust: bool = True,
     ) -> list[Bar]:
-        """Build dividend-adjusted CN ETF/index daily Bars from local `macro/` archive (0 API calls)."""
+        """Load CN ETF/index daily Bars from unified `MarketDataStore` (`cache/bars/`) with dynamic forward adjust."""
         sym = symbol.upper().strip()
         kind = classify_cn_symbol(sym)
+
+        # Primary: single source of truth `MarketDataStore` (`cache/bars/` + `corp_actions`)
+        store = self._get_market_store()
+        if store is not None:
+            adj_mode = AdjustMode.FORWARD if forward_adjust else AdjustMode.NONE
+            cached_bars = store.load_bars(
+                sym,
+                Period.DAY,
+                start_dt,
+                end_dt,
+                TradeSessionFilter.INTRADAY,
+                adj_mode,
+            )
+            if cached_bars:
+                # If ETF has fund_nav but corp_actions was not yet seeded, apply fund_nav dynamically on the fly
+                if forward_adjust and kind == "etf" and not store.state_db.get_corp_actions(sym):
+                    nav_df = self.read_table("fund_nav", sym)
+                    if nav_df is not None and not nav_df.is_empty():
+                        tz = MARKET_TIMEZONES[Market.CN]
+                        raw_df = store.load_bars_df(
+                            sym,
+                            Period.DAY,
+                            start_dt,
+                            end_dt,
+                            TradeSessionFilter.INTRADAY,
+                            AdjustMode.NONE,
+                        )
+                        if not raw_df.is_empty():
+                            from cairn.data.storage import apply_forward_adjust
+
+                            close_by_d = {
+                                ts.astimezone(tz).strftime("%Y%m%d"): float(c)
+                                for ts, c in zip(raw_df["timestamp"].to_list(), raw_df["close"].to_list())
+                                if c and float(c) > 0
+                            }
+                            actions = fund_nav_to_corp_actions(sym, nav_df.to_dicts(), close_by_d)
+                            if actions:
+                                adj_df = apply_forward_adjust(raw_df, Market.CN, actions)
+                                return [
+                                    Bar(
+                                        symbol=r["symbol"],
+                                        market=Market(r["market"]),
+                                        period=Period(r["period"]),
+                                        timestamp=r["timestamp"],
+                                        open=float(r["open"]),
+                                        high=float(r["high"]),
+                                        low=float(r["low"]),
+                                        close=float(r["close"]),
+                                        volume=int(r["volume"]),
+                                        raw_volume=int(r["raw_volume"]),
+                                        turnover=float(r["turnover"]),
+                                        session=str(r["session"]),
+                                    )
+                                    for r in adj_df.iter_rows(named=True)
+                                ]
+                return cached_bars
+
+        # Legacy offline fallback (only when unified cache has no bars for this symbol)
         daily_table = "index_daily" if kind == "index" else "fund_daily"
         daily_df = self.read_table(daily_table, sym)
         if daily_df is None or daily_df.is_empty():
@@ -1166,9 +1423,6 @@ class MacroDataStore:
         if forward_adjust and kind == "etf":
             nav_df = self.read_table("fund_nav", sym)
             if nav_df is not None and not nav_df.is_empty():
-                # Build chronologically and guard against unit-scale glitches in Tushare fund_nav
-                # (e.g. 511010.SH bond ETF switching adj_nav from 100-yuan par to 1-yuan par overnight
-                # while raw close price barely moved).
                 raw_pairs: list[tuple[str, float]] = []
                 for r in nav_df.sort("nav_date").iter_rows(named=True):
                     d8 = str(r.get("nav_date") or r.get("end_date") or "")[:8]
@@ -1183,11 +1437,9 @@ class MacroDataStore:
                     if prev_af is not None and prev_af > 0:
                         af_ratio = af / prev_af
                         if af_ratio < 0.3 or af_ratio > 3.0:
-                            # Only accept a >3x adjustment factor jump if raw close actually split inversely
                             c_now = close_by_d.get(d8)
                             c_prev = close_by_d.get(prev_d8 or "")
                             px_ratio = (c_now / c_prev) if (c_now and c_prev and c_prev > 0) else 1.0
-                            # True split: af_ratio * px_ratio ≈ 1.0 (within [0.7, 1.3]); unit-scale glitch violates this
                             if not (0.7 <= af_ratio * px_ratio <= 1.3):
                                 continue
                     adj_map[d8] = af
@@ -1519,7 +1771,7 @@ class TushareSyncer:
         self.client = client
         self.store = store
         self.state_db = state_db
-        self.macro = macro or MacroDataStore(store.data_dir)
+        self.macro = macro or MacroDataStore(store.data_dir, market_store=store)
 
     def _local_date_bounds(
         self,
@@ -1762,11 +2014,10 @@ class TushareSyncer:
                             end_date=today_str,
                             page_size_hint=3900,
                         )
-                        cnt = self.macro.upsert_rows("index_daily", idx_code, rows, unique_cols=["ts_code", "trade_date"])
                         bars = tushare_daily_to_bars(idx_code, Market.CN, rows, is_cn_lot_vol=True)
                         if bars:
                             self.store.save_bars(bars, session=TradeSessionFilter.INTRADAY)
-                        log(f"  index_daily {idx_code}: {cnt} rows cached (+{len(bars)} Cairn day bars)")
+                        log(f"  index_daily {idx_code}: +{len(bars)} Cairn day bars (unified cache)")
                         state.mark_done(k_daily, self.client, bars_added=len(bars))
                     except Exception as exc:
                         log(f"  WARN index_daily {idx_code}: {exc}")
@@ -1790,6 +2041,25 @@ class TushareSyncer:
                         log(f"  WARN fund_share {etf_code}: {exc}")
                         state.mark_failed(k_share, str(exc), self.client)
 
+                k_fd = f"p1:fund_daily:{etf_code}"
+                if not state.is_done(k_fd):
+                    try:
+                        rows = self.client.query_date_paginated(
+                            "fund_daily",
+                            {"ts_code": etf_code},
+                            start_date=start_str,
+                            end_date=today_str,
+                            page_size_hint=1900,
+                        )
+                        bars = tushare_daily_to_bars(etf_code, Market.CN, rows, is_cn_lot_vol=True)
+                        if bars:
+                            self.store.save_bars(bars, session=TradeSessionFilter.INTRADAY)
+                        log(f"  fund_daily {etf_code}: +{len(bars)} Cairn day bars (unified cache)")
+                        state.mark_done(k_fd, self.client, bars_added=len(bars))
+                    except Exception as exc:
+                        log(f"  WARN fund_daily {etf_code}: {exc}")
+                        state.mark_failed(k_fd, str(exc), self.client)
+
                 k_nav = f"p1:fund_nav:{etf_code}"
                 if not state.is_done(k_nav):
                     try:
@@ -1808,31 +2078,15 @@ class TushareSyncer:
                             unique_cols=["ts_code", "nav_date"],
                             sort_col="nav_date",
                         )
-                        log(f"  fund_nav {etf_code}: {cnt} rows cached")
+                        close_by_d = self.macro._read_daily_close_map(etf_code, market=Market.CN)
+                        nav_actions = fund_nav_to_corp_actions(etf_code, rows, close_by_d)
+                        if nav_actions:
+                            self.state_db.upsert_corp_actions(nav_actions)
+                        log(f"  fund_nav {etf_code}: {cnt} rows cached (+{len(nav_actions)} corp_actions)")
                         state.mark_done(k_nav, self.client)
                     except Exception as exc:
                         log(f"  WARN fund_nav {etf_code}: {exc}")
                         state.mark_failed(k_nav, str(exc), self.client)
-
-                k_fd = f"p1:fund_daily:{etf_code}"
-                if not state.is_done(k_fd):
-                    try:
-                        rows = self.client.query_date_paginated(
-                            "fund_daily",
-                            {"ts_code": etf_code},
-                            start_date=start_str,
-                            end_date=today_str,
-                            page_size_hint=1900,
-                        )
-                        cnt = self.macro.upsert_rows("fund_daily", etf_code, rows, unique_cols=["ts_code", "trade_date"])
-                        bars = tushare_daily_to_bars(etf_code, Market.CN, rows, is_cn_lot_vol=True)
-                        if bars:
-                            self.store.save_bars(bars, session=TradeSessionFilter.INTRADAY)
-                        log(f"  fund_daily {etf_code}: {cnt} rows cached (+{len(bars)} Cairn day bars)")
-                        state.mark_done(k_fd, self.client, bars_added=len(bars))
-                    except Exception as exc:
-                        log(f"  WARN fund_daily {etf_code}: {exc}")
-                        state.mark_failed(k_fd, str(exc), self.client)
 
         # Phase 2: Macro market flows (moneyflow_hsgt + margin, 2015~today)
         if "2" in eff_phases:

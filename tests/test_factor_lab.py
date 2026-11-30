@@ -214,6 +214,85 @@ def test_etf_adjusted_day_bars_guards_bond_nav_scale_glitch(tmp_path) -> None:
         assert abs(ret) < 0.02, f"Unexpected jump {ret:.4f} on bar {i}"
 
 
+def test_unified_kline_source_and_fund_nav_corp_actions(tmp_path) -> None:
+    """Verify MarketDataStore is the single K-line source of truth and fund_nav derives corp_actions cleanly."""
+    from datetime import datetime, timedelta, timezone
+    from cairn.core.models import AdjustMode, Bar, Market, Period, TradeSessionFilter
+    from cairn.data.quota import StateDatabase
+    from cairn.data.storage import MarketDataStore
+    from cairn.data.tushare import MacroDataStore, fund_nav_to_corp_actions
+
+    data_dir = tmp_path / "data"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    state_db = StateDatabase(data_dir / "cairn_state.sqlite")
+    store = MarketDataStore(data_dir, state_db)
+    macro = MacroDataStore(data_dir, market_store=store)
+
+    # Seed 5 unified daily bars in MarketDataStore (Nov 25..Nov 30), with an ETF cash dividend on Nov 27
+    base = datetime(2026, 11, 24, 16, 0, tzinfo=timezone.utc)  # 2026-11-25 00:00 CST
+    etf_bars = [
+        Bar(
+            symbol="510300.SH",
+            market=Market.CN,
+            period=Period.DAY,
+            timestamp=base + timedelta(days=i),
+            open=4.00 if i < 2 else 3.92,
+            high=4.05 if i < 2 else 3.98,
+            low=3.95 if i < 2 else 3.88,
+            close=4.00 if i < 2 else 3.92,
+            volume=100000,
+            raw_volume=1000,
+            turnover=400000.0,
+            session="Intraday",
+        )
+        for i in range(6)
+    ]
+    store.save_bars(etf_bars, session=TradeSessionFilter.INTRADAY)
+
+    # Seed stale legacy macro/fund_daily stopping early at Nov 27 + fund_nav with 2% dividend jump on Nov 27
+    macro.upsert_rows(
+        "fund_daily",
+        "510300.SH",
+        [{"ts_code": "510300.SH", "trade_date": "20261125", "open": 4.0, "high": 4.05, "low": 3.95, "close": 4.0, "vol": 1000.0, "amount": 400.0}],
+        unique_cols=["ts_code", "trade_date"],
+    )
+    nav_rows = [
+        {"ts_code": "510300.SH", "nav_date": "20261125", "unit_nav": 4.00, "adj_nav": 4.00},
+        {"ts_code": "510300.SH", "nav_date": "20261126", "unit_nav": 4.00, "adj_nav": 4.00},
+        {"ts_code": "510300.SH", "nav_date": "20261127", "unit_nav": 3.92, "adj_nav": 4.00},  # ~2% dividend
+        {"ts_code": "510300.SH", "nav_date": "20261130", "unit_nav": 3.92, "adj_nav": 4.00},
+    ]
+    macro.upsert_rows("fund_nav", "510300.SH", nav_rows, unique_cols=["ts_code", "nav_date"], sort_col="nav_date")
+
+    # 1) Sync fund_nav -> corp_actions
+    synced = macro.sync_etf_corp_actions_from_nav(state_db, store)
+    assert synced["510300.SH"] == 1
+    acts = state_db.get_corp_actions("510300.SH")
+    assert len(acts) == 1 and acts[0].ex_date == "2026-11-27" and acts[0].cash_dividend > 0.07
+
+    # 2) Unified MarketDataStore forward-adjusted load returns ALL 6 bars (never truncated by stale legacy macro)
+    #    and eliminates the ex-dividend cliff smoothly
+    fwd_bars = store.load_bars("510300.SH", Period.DAY, None, None, TradeSessionFilter.INTRADAY, AdjustMode.FORWARD)
+    assert len(fwd_bars) == 6
+    assert abs(fwd_bars[1].close - fwd_bars[2].close) < 0.01
+
+    # 3) MacroDataStore.load_etf_adjusted_day_bars delegates to unified MarketDataStore (all 6 bars, not stale 1 bar)
+    via_macro = macro.load_etf_adjusted_day_bars("510300.SH", forward_adjust=True)
+    assert len(via_macro) == 6
+    assert abs(via_macro[1].close - via_macro[2].close) < 0.01
+
+    # 4) Unit-scale glitch (100x bond par) is ignored by fund_nav_to_corp_actions
+    glitch_actions = fund_nav_to_corp_actions(
+        "511010.SH",
+        [
+            {"nav_date": "20260525", "unit_nav": 141.0, "adj_nav": 141.5},
+            {"nav_date": "20260526", "unit_nav": 141.1, "adj_nav": 1.45},
+        ],
+        {"20260525": 141.0, "20260526": 141.1},
+    )
+    assert glitch_actions == []
+
+
 def test_five_pillar_macro_all_weather_with_cpi_ppi_scissors(tmp_path) -> None:
     """Verify CPI-PPI 5th pillar PIT lag, 5-vote weighting (20% each), and graceful 4-pillar fallback."""
     from datetime import datetime, timedelta, timezone
