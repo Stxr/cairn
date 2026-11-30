@@ -145,7 +145,7 @@ flowchart TB
 | **AI 模型与推理档位配置** | `AuthService` + `AiService` (`LLMProvider`) | `cairn ai status` / `cairn ai config --model ... --thinking ...` | 「连接与体检」与「资讯与 AI」页可视化配置并热生效 | `/ai` Card 2.0 按钮一键切换并热生效 |
 | **Google Drive 云端增量备份** | `BackupService` (`rclone` + `launchd` · 0 AI) | `cairn backup status/run/schedule` | 「缓存配额」页一键增量备份、查 30T 容量与配置 1~24h 定时 | `/backup` Card 2.0 按钮触发备份与开关定时 |
 
-### 4.2 四项关键工程设计
+### 4.2 五项关键工程设计
 
 1. **零终端 OAuth 授权状态机与 `.env` 热重载**
    - `AuthService.start_oauth_flow()` 合并「自动注册 OAuth Client ID 并原子写入 `~/.cairn/.env`」与「后台 `OAuthBuilder.build_async(on_url)` 回调监听」为单一流程：前端立即获取 `auth_url` 打开授权页并轮询 `/api/auth/status`，回调完成后自动热刷新内存 `CairnSettings` 并重置缓存的 `HistorySyncer`，全程无需重启进程。
@@ -158,6 +158,11 @@ flowchart TB
    - 若终端或 `cairn daemon` 已启动监控，Web 端自动识别外部运行态并降级为只读实时观测，杜绝互踢下线。
 4. **Web 端交易安全边界**
    - Web 端启动监控强制锁定 `ExecutionMode.SIGNAL_ONLY`，不暴露任何直连下单或实盘切换接口；实盘/模拟盘仍需通过 CLI 显式校验 `CAIRN_CONFIRM_MEMBER_ID` 或独立 Token 凭证。
+5. **A 股盘中智能分流与双源对齐兜底（`QuoteHub` + `data/cn_intraday_feed.py`）**
+   - 针对长桥 OpenAPI WebSocket 盘中不推送 A 股 `Confirmed` 分钟线，以及 `CN_Connect` 免费包对非中华通个股与 A 股指数固定 15 分钟延时的问题，`QuoteHub` 仅在 A 股盘中时段且 WS 静默超过 90 秒时，每分钟 `:05` 秒触发轻量化兜底补拉：
+     - **中华通实时标的**：继续走长桥官方 `candlesticks()`（0 延迟、10 req/s 额度、不耗历史配额）；
+     - **自动识别的长桥 15 分钟延时标的**：自动升级至 `CnIntradayFeed`（东方财富 `fqt=0` 主用 + 腾讯 `mkline` 备用），按 `timestamp = 源时间 - period`（bar open UTC）与 `volume = raw_volume × 100` 精确对齐后落盘并驱动策略，内置单源随机抖动限频与连续失败 3 次冷却 10 分钟的熔断器（全失败自动降级回长桥）；
+     - **盘后封口**：每天 `15:00` 后 `daily_sync:cn,hk` 仍按长桥官方口径完整覆盖校准（补齐 `15:00` 尾盘竞价）。
 
 ---
 

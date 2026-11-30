@@ -3,21 +3,118 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from collections.abc import Callable
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from longbridge.openapi import AdjustType, AsyncQuoteContext, Config, PushCandlestick
 from rich.console import Console
 
 from cairn.broker.auth import from_lb_candlestick, to_lb_period, to_lb_session
 from cairn.core.models import Bar, ExecutionMode, Market, Period, TradeSessionFilter
+from cairn.data.cn_intraday_feed import CnIntradayFeed
 from cairn.data.storage import MarketDataStore
 from cairn.execution.oms import OrderManager
 from cairn.notify.dispatcher import SignalDispatcher
 from cairn.strategy.base import BaseStrategy, StrategyContext
 
 MAX_WS_SUBSCRIPTIONS = 500
+CN_TZ = ZoneInfo("Asia/Shanghai")
+PERIOD_SECONDS: dict[Period, int] = {
+    Period.MIN_1: 60,
+    Period.MIN_5: 300,
+    Period.MIN_15: 900,
+    Period.MIN_30: 1800,
+    Period.MIN_60: 3600,
+}
+# Non-CN_Connect symbols receive a 15-minute delayed feed; distinguish them from real-time bars.
+CN_DELAY_THRESHOLD_SECONDS = 13 * 60
+CN_DELAY_OFFSET_SECONDS = 15 * 60
+CN_LB_DELAY_DETECT_SECONDS = 10 * 60
+CN_POLL_OFFSET_SECONDS = 5.0
+CN_POLL_TAIL_COUNT = 5
+
+
+def is_cn_intraday_poll_window(now_utc: datetime) -> bool:
+    """Return True during CN A-share trading hours plus 15m delayed-feed close buffer."""
+    dt = now_utc.astimezone(CN_TZ)
+    if dt.weekday() >= 5:
+        return False
+    hm = dt.hour * 60 + dt.minute
+    morning = (9 * 60 + 31) <= hm <= (11 * 60 + 47)
+    afternoon = (13 * 60 + 1) <= hm <= (15 * 60 + 17)
+    return morning or afternoon
+
+
+def is_cn_active_session_for_delay_probe(now_utc: datetime) -> bool:
+    """Return True strictly inside continuous CN trading hours where 15m LB delay is unambiguous."""
+    dt = now_utc.astimezone(CN_TZ)
+    if dt.weekday() >= 5:
+        return False
+    hm = dt.hour * 60 + dt.minute
+    morning = (9 * 60 + 36) <= hm <= (11 * 60 + 29)
+    afternoon = (13 * 60 + 6) <= hm <= (14 * 60 + 59)
+    return morning or afternoon
+
+
+def is_lb_bars_delayed(bars: list[Bar], period: Period, now_utc: datetime) -> bool:
+    """Detect whether Longbridge intraday bars for a CN symbol belong to a 15-min delayed feed."""
+    if not bars or not period.is_intraday or not is_cn_active_session_for_delay_probe(now_utc):
+        return False
+    latest = max(bars, key=lambda b: b.timestamp)
+    now_sh = now_utc.astimezone(CN_TZ)
+    latest_sh = latest.timestamp.astimezone(CN_TZ)
+    if latest_sh.date() != now_sh.date():
+        return False
+    period_sec = PERIOD_SECONDS.get(period, 60)
+    bar_close_utc = latest.timestamp + timedelta(seconds=period_sec)
+    return (now_utc - bar_close_utc).total_seconds() >= CN_LB_DELAY_DETECT_SECONDS
+
+
+def extract_closed_bars(
+    bars: list[Bar],
+    period: Period,
+    now_utc: datetime,
+    *,
+    grace_seconds: float = 3.0,
+) -> list[Bar]:
+    """Return only closed (confirmed) bars from an ascending candlestick snapshot.
+
+    Any bar strictly earlier than a newer bar in the same snapshot is guaranteed closed.
+    For the trailing bar, check elapsed time against the bar duration (accounting for
+    15-minute delayed feeds when the bar timestamp lags wall-clock by >= 13 minutes).
+    """
+    if not bars:
+        return []
+    ordered = sorted(bars, key=lambda b: b.timestamp)
+    period_sec = PERIOD_SECONDS.get(period)
+    if period_sec is None:
+        return ordered
+
+    closed = ordered[:-1]
+    last = ordered[-1]
+    age = (now_utc - last.timestamp).total_seconds()
+    if age >= CN_DELAY_THRESHOLD_SECONDS:
+        is_last_closed = age >= (CN_DELAY_OFFSET_SECONDS + period_sec + grace_seconds)
+    else:
+        is_last_closed = age >= (period_sec + grace_seconds)
+    if is_last_closed:
+        closed.append(last)
+    return closed
+
+
+def _seconds_until_next_poll_tick(
+    now_utc: datetime,
+    offset_seconds: float = CN_POLL_OFFSET_SECONDS,
+) -> float:
+    """Sleep duration until `:offset_seconds` past the next minute boundary."""
+    sec = now_utc.second + now_utc.microsecond / 1_000_000.0
+    wait = (offset_seconds - sec) % 60.0
+    if wait < 1.0:
+        wait += 60.0
+    return wait
 
 
 class QuoteHub:
@@ -34,6 +131,10 @@ class QuoteHub:
         warmup_bars: int = 200,
         console: Console | None = None,
         on_event: Callable[[dict[str, Any]], None] | None = None,
+        cn_poll_fallback: bool = True,
+        cn_poll_ws_silence_seconds: float = 90.0,
+        cn_poll_pacing_seconds: float = 0.15,
+        cn_intraday_feed: CnIntradayFeed | None = None,
     ) -> None:
         self.sdk_config = sdk_config
         self.store = store
@@ -44,12 +145,21 @@ class QuoteHub:
         self.warmup_bars = warmup_bars
         self.console = console or Console()
         self._on_event = on_event
+        self.cn_poll_fallback = cn_poll_fallback
+        self._cn_poll_ws_silence_seconds = cn_poll_ws_silence_seconds
+        self._cn_poll_pacing_seconds = cn_poll_pacing_seconds
+        self._owns_cn_feed = cn_intraday_feed is None
+        self._cn_feed = cn_intraday_feed or CnIntradayFeed()
 
         self.ctx = StrategyContext(max_history=max(warmup_bars + 100, 400))
         self._quote_ctx: AsyncQuoteContext | None = None
         self._cn_delay_warned: set[str] = set()
+        self._cn_lb_delayed: set[str] = set()
+        self._last_emitted_ts: dict[tuple[str, Period], datetime] = {}
+        self._last_ws_push_at: dict[tuple[str, Period], float] = {}
         self._stop_event = asyncio.Event()
         self.bars_received: int = 0
+        self.polled_bars_received: int = 0
 
     def _emit_event(self, kind: str, message: str, **extra: Any) -> None:
         if self._on_event is None:
@@ -87,56 +197,101 @@ class QuoteHub:
         period: Period,
         session: TradeSessionFilter,
     ) -> int:
+        sym = symbol.upper()
         # 1) Load recent cached bars from local Parquet
-        cached = self.store.load_bars(symbol, period, session=session)
+        cached = self.store.load_bars(sym, period, session=session)
         tail_cached = cached[-self.warmup_bars :] if cached else []
         for b in tail_cached:
             self.ctx.push_bar(b)
+        if tail_cached:
+            self._last_emitted_ts[(sym, period)] = tail_cached[-1].timestamp
 
         # 2) Top up any gap from latest `candlesticks` pull (no history 60/30s slow cap)
+        now = datetime.now(timezone.utc)
         try:
             raw = await quote_ctx.candlesticks(
-                symbol,
+                sym,
                 to_lb_period(period),
                 min(self.warmup_bars, 1000),
                 AdjustType.NoAdjust,
                 to_lb_session(session),
             )
-            fresh = [from_lb_candlestick(symbol, period, c) for c in raw]
-            fresh.sort(key=lambda b: b.timestamp)
+            fresh_raw = [from_lb_candlestick(sym, period, c) for c in raw]
+            fresh = (
+                extract_closed_bars(fresh_raw, period, now)
+                if period.is_intraday
+                else sorted(fresh_raw, key=lambda b: b.timestamp)
+            )
+
+            # Auto-detect 15-min delayed CN symbols (non-CN_Connect / indices) and top up gap
+            if (
+                self.cn_poll_fallback
+                and Market.from_symbol(sym) == Market.CN
+                and period.is_intraday
+                and is_lb_bars_delayed(fresh_raw, period, now)
+            ):
+                self._cn_lb_delayed.add(sym)
+                self.console.print(
+                    f"  [yellow]↻[/yellow] 检测到 [bold]{sym}[/bold] 长桥为 15 分钟延时行情，"
+                    f"盘中自动切换东财/腾讯 0 延迟双源对齐落库"
+                )
+                try:
+                    provider, rt_raw = await self._cn_feed.fetch_bars(sym, period, limit=30)
+                    rt_closed = extract_closed_bars(rt_raw, period, now)
+                    if rt_closed:
+                        merged = {b.timestamp: b for b in fresh}
+                        for b in rt_closed:
+                            merged[b.timestamp] = b
+                        fresh = sorted(merged.values(), key=lambda b: b.timestamp)
+                        self.console.print(
+                            f"    [dim]已通过 {provider} 补齐 {sym} 最近 {len(rt_closed)} 根 0 延迟 K 线[/dim]"
+                        )
+                except Exception as exc:
+                    self.console.print(f"[yellow]预热补拉 {sym} 0 延迟行情失败（沿用长桥）: {exc}[/yellow]")
+
             if fresh:
                 self.store.save_bars(fresh, session=session)
                 for b in fresh[-self.warmup_bars :]:
                     self.ctx.push_bar(b)
+                prev_ts = self._last_emitted_ts.get((sym, period))
+                if prev_ts is None or fresh[-1].timestamp > prev_ts:
+                    self._last_emitted_ts[(sym, period)] = fresh[-1].timestamp
                 return len(fresh)
         except Exception as exc:
-            self.console.print(f"[yellow]预热拉取 {symbol} 最新 K 线失败（将沿用本地缓存）: {exc}[/yellow]")
+            self.console.print(f"[yellow]预热拉取 {sym} 最新 K 线失败（将沿用本地缓存）: {exc}[/yellow]")
         return len(tail_cached)
 
-    async def _handle_candlestick_push(self, symbol: str, event: PushCandlestick) -> None:
-        # Only react to Confirmed (closed) bars so signals don't flicker mid-minute
-        if not getattr(event, "is_confirmed", True):
-            return
+    async def _process_confirmed_bar(
+        self,
+        bar: Bar,
+        period: Period,
+        *,
+        source: str = "ws",
+    ) -> bool:
+        sym = bar.symbol.upper()
+        key = (sym, period)
+        if source == "ws":
+            self._last_ws_push_at[key] = time.monotonic()
 
-        sym = symbol.upper()
-        # Map pushed period back to Cairn Period
-        matched_period = Period.MIN_1
-        for _, p, syms in self.strategies:
-            if sym in [s.upper() for s in syms]:
-                matched_period = p
-                break
+        # Deduplicate across WS push & fallback poller (atomic before first await)
+        last_ts = self._last_emitted_ts.get(key)
+        if last_ts is not None and bar.timestamp <= last_ts:
+            return False
+        self._last_emitted_ts[key] = bar.timestamp
 
-        bar: Bar = from_lb_candlestick(sym, matched_period, event.candlestick)
         self.bars_received += 1
+        if source.startswith("poll"):
+            self.polled_bars_received += 1
 
-        # Detect CN 15-min overseas IP delay on first confirmed bar
+        # Detect CN 15-min delay (overseas node or non-CN_Connect stock) on first confirmed bar
         if bar.market == Market.CN and sym not in self._cn_delay_warned:
-            lag_sec = (datetime.now(timezone.utc) - bar.timestamp).total_seconds()
+            bar_close_ts = bar.timestamp + timedelta(seconds=PERIOD_SECONDS.get(period, 60))
+            lag_sec = (datetime.now(timezone.utc) - bar_close_ts).total_seconds()
             if lag_sec > 180:
                 self._cn_delay_warned.add(sym)
                 warn_msg = (
                     f"A 股延迟告警：{sym} 推送延迟约 {lag_sec / 60:.1f} 分钟。"
-                    f"若在国内网络建议在连接设置中将节点切换为 cn。"
+                    f"若在国内网络请确认节点为 cn；若已是 cn 节点，说明该标的暂不在中华通（CN_Connect）实时范围。"
                 )
                 self.console.print(f"[bold yellow]⚠ {warn_msg}[/bold yellow]")
                 self._emit_event("warning", warn_msg, symbol=sym, lag_minutes=round(lag_sec / 60, 1))
@@ -146,24 +301,26 @@ class QuoteHub:
         self.store.save_bars([bar], session=sess)
         self.ctx.push_bar(bar)
 
+        src_tag = f" [dim][{source}][/dim]" if source != "ws" else ""
         self.console.print(
             f"[dim]{bar.timestamp.strftime('%H:%M:%S UTC')}[/dim] "
-            f"[cyan]{sym}[/cyan] ({matched_period.value}) "
+            f"[cyan]{sym}[/cyan] ({period.value}){src_tag} "
             f"O={bar.open:.3f} H={bar.high:.3f} L={bar.low:.3f} C=[bold]{bar.close:.3f}[/bold] "
             f"V={bar.volume:,}"
         )
         self._emit_event(
             "bar",
-            f"{sym} ({matched_period.value}) 收盘定型 C={bar.close:.3f} V={bar.volume:,}",
+            f"{sym} ({period.value}) 收盘定型 C={bar.close:.3f} V={bar.volume:,}",
             symbol=sym,
-            period=matched_period.value,
+            period=period.value,
             close=bar.close,
             volume=bar.volume,
+            source=source,
         )
 
         # Evaluate matching strategies
-        for strat, period, syms in self.strategies:
-            if period != matched_period or sym not in [s.upper() for s in syms]:
+        for strat, strat_period, syms in self.strategies:
+            if strat_period != period or sym not in [s.upper() for s in syms]:
                 continue
             signals = strat.on_bar(bar, self.ctx)
             for sig in signals:
@@ -183,6 +340,160 @@ class QuoteHub:
                     self.console.print(
                         f"[dim]信号 {sig.signal_id} 已记录（执行模式: {self.order_manager.mode.value}）[/dim]"
                     )
+        return True
+
+    async def _handle_candlestick_push(self, symbol: str, event: PushCandlestick) -> None:
+        # Only react to Confirmed (closed) bars so signals don't flicker mid-minute
+        if not getattr(event, "is_confirmed", True):
+            return
+
+        sym = symbol.upper()
+        # Map pushed period back to Cairn Period
+        matched_period = Period.MIN_1
+        for _, p, syms in self.strategies:
+            if sym in [s.upper() for s in syms]:
+                matched_period = p
+                break
+
+        bar: Bar = from_lb_candlestick(sym, matched_period, event.candlestick)
+        await self._process_confirmed_bar(bar, matched_period, source="ws")
+
+    async def _fetch_cn_poll_bars(
+        self,
+        quote_ctx: AsyncQuoteContext,
+        sym: str,
+        period: Period,
+        sess: TradeSessionFilter,
+        now_utc: datetime,
+    ) -> tuple[str, list[Bar]]:
+        """Smart-route CN intraday poll: LB for real-time CN_Connect; EM/TX failover for delayed symbols."""
+        rotate_public = len(self._cn_lb_delayed) >= 2
+
+        if sym in self._cn_lb_delayed:
+            try:
+                provider, bars = await self._cn_feed.fetch_bars(
+                    sym,
+                    period,
+                    limit=CN_POLL_TAIL_COUNT,
+                    rotate_providers=rotate_public,
+                )
+                return f"poll:{provider}", bars
+            except Exception as exc:
+                self.console.print(
+                    f"[yellow]A 股双源补拉 {sym} 失败（自动降级回长桥）: {exc}[/yellow]"
+                )
+                raw = await quote_ctx.candlesticks(
+                    sym,
+                    to_lb_period(period),
+                    CN_POLL_TAIL_COUNT,
+                    AdjustType.NoAdjust,
+                    to_lb_session(sess),
+                )
+                return "poll:lb", [from_lb_candlestick(sym, period, c) for c in raw]
+
+        raw = await quote_ctx.candlesticks(
+            sym,
+            to_lb_period(period),
+            CN_POLL_TAIL_COUNT,
+            AdjustType.NoAdjust,
+            to_lb_session(sess),
+        )
+        lb_bars = [from_lb_candlestick(sym, period, c) for c in raw]
+        if is_lb_bars_delayed(lb_bars, period, now_utc):
+            self._cn_lb_delayed.add(sym)
+            self.console.print(
+                f"  [yellow]↻[/yellow] 检测到 [bold]{sym}[/bold] 长桥为 15 分钟延时行情，"
+                f"自动切换东财/腾讯 0 延迟双源对齐落库"
+            )
+            try:
+                provider, rt_bars = await self._cn_feed.fetch_bars(
+                    sym,
+                    period,
+                    limit=CN_POLL_TAIL_COUNT,
+                    rotate_providers=(len(self._cn_lb_delayed) >= 2),
+                )
+                return f"poll:{provider}", rt_bars
+            except Exception as exc:
+                self.console.print(
+                    f"[yellow]A 股双源补拉 {sym} 失败（暂沿用长桥）: {exc}[/yellow]"
+                )
+        return "poll:lb", lb_bars
+
+    async def _poll_cn_bars_once(
+        self,
+        quote_ctx: AsyncQuoteContext,
+        cn_subs: list[tuple[str, Period, TradeSessionFilter]],
+        *,
+        now_utc: datetime | None = None,
+        mono_now: float | None = None,
+    ) -> int:
+        """Poll recent candlesticks for WS-silent CN intraday symbols and emit newly closed bars."""
+        now = now_utc or datetime.now(timezone.utc)
+        if not is_cn_intraday_poll_window(now):
+            return 0
+
+        mono = time.monotonic() if mono_now is None else mono_now
+        emitted = 0
+        for idx, (sym, period, sess) in enumerate(cn_subs):
+            if self._stop_event.is_set():
+                break
+
+            key = (sym, period)
+            silence_threshold = max(
+                self._cn_poll_ws_silence_seconds,
+                PERIOD_SECONDS.get(period, 60) + 30.0,
+            )
+            last_ws = self._last_ws_push_at.get(key)
+            if last_ws is not None and (mono - last_ws) < silence_threshold:
+                continue
+
+            if idx > 0 and self._cn_poll_pacing_seconds > 0:
+                await asyncio.sleep(self._cn_poll_pacing_seconds)
+
+            try:
+                source, parsed = await self._fetch_cn_poll_bars(quote_ctx, sym, period, sess, now)
+            except Exception as exc:
+                self.console.print(f"[yellow]A 股兜底轮询 {sym} ({period.value}) 失败: {exc}[/yellow]")
+                continue
+
+            closed = extract_closed_bars(parsed, period, now)
+            if not closed:
+                continue
+
+            last_ts = self._last_emitted_ts.get(key)
+            if last_ts is None:
+                # Never replay historical bars if warmup had no cache; only emit the latest closed bar
+                candidates = [closed[-1]]
+            else:
+                candidates = [b for b in closed if b.timestamp > last_ts]
+
+            for bar in candidates:
+                if await self._process_confirmed_bar(bar, period, source=source):
+                    emitted += 1
+        return emitted
+
+    async def _cn_fallback_poll_loop(
+        self,
+        quote_ctx: AsyncQuoteContext,
+        cn_subs: list[tuple[str, Period, TradeSessionFilter]],
+    ) -> None:
+        """Align wakeups to `:05` past each minute and poll silent CN intraday subscriptions."""
+        while not self._stop_event.is_set():
+            wait_sec = _seconds_until_next_poll_tick(datetime.now(timezone.utc))
+            try:
+                await asyncio.wait_for(self._stop_event.wait(), timeout=wait_sec)
+                break
+            except asyncio.TimeoutError:
+                pass
+
+            if self._stop_event.is_set():
+                break
+            try:
+                await self._poll_cn_bars_once(quote_ctx, cn_subs)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self.console.print(f"[yellow]A 股兜底轮询循环异常（将自动重试）: {exc}[/yellow]")
 
     async def run(self, duration_seconds: float | None = None) -> None:
         loop = asyncio.get_running_loop()
@@ -211,6 +522,22 @@ class QuoteHub:
                 f"  [green]✓[/green] 已订阅 [bold]{sym}[/bold] ({period.value}, {sess.value}) · 预热 {warmed} 根"
             )
 
+        cn_intraday_subs = [
+            (sym, period, sess)
+            for sym, period, sess in subs
+            if Market.from_symbol(sym) == Market.CN and period.is_intraday
+        ]
+        poll_task: asyncio.Task[None] | None = None
+        if self.cn_poll_fallback and cn_intraday_subs and not self._stop_event.is_set():
+            poll_task = asyncio.create_task(
+                self._cn_fallback_poll_loop(quote_ctx, cn_intraday_subs),
+                name="cairn-cn-fallback-poll",
+            )
+            self.console.print(
+                f"  [cyan]↻[/cyan] 已启用 A 股盘中智能兜底轮询（{len(cn_intraday_subs)} 路："
+                f"中华通走长桥，延时标的走东财/腾讯双源对齐落库）"
+            )
+
         self.console.print("[bold cyan]实时监控运行中（按 Ctrl+C 停止）...[/bold cyan]")
         try:
             if duration_seconds is not None and duration_seconds > 0:
@@ -220,13 +547,26 @@ class QuoteHub:
         except asyncio.TimeoutError:
             pass
         finally:
+            if poll_task is not None and not poll_task.done():
+                poll_task.cancel()
+                try:
+                    await poll_task
+                except asyncio.CancelledError:
+                    pass
+            if self._owns_cn_feed:
+                try:
+                    await self._cn_feed.aclose()
+                except Exception:
+                    pass
             for sym, period, _ in subs:
                 try:
                     await quote_ctx.unsubscribe_candlesticks(sym, to_lb_period(period))
                 except Exception:
                     pass
             self.console.print(
-                f"[bold]Cairn QuoteHub 已停止[/bold]（本次累计接收 Confirmed Bar: {self.bars_received}）"
+                f"[bold]Cairn QuoteHub 已停止[/bold]（本次累计接收 Confirmed Bar: {self.bars_received}"
+                + (f"，其中 A 股兜底补拉: {self.polled_bars_received}" if self.polled_bars_received else "")
+                + "）"
             )
 
     def stop(self) -> None:
