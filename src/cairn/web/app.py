@@ -34,6 +34,11 @@ from cairn.core.config import (
 from cairn.core.errors import CairnDomainError
 from cairn.core.models import AdjustMode, Bar, ExecutionMode, Market, Period, TradeSessionFilter
 from cairn.data.catalog import suggest_symbols_online, sync_symbol_catalog
+from cairn.data.jin10_mcp import (
+    Jin10McpError,
+    Jin10NotConfiguredError,
+    Jin10QuotaExceededError,
+)
 from cairn.data.ops_log import OpsLogDatabase
 from cairn.data.quality_audit import audit_market_data_store
 from cairn.data.quota import QuotaBudgetExceededError, StateDatabase, make_history_kline_limiter
@@ -46,6 +51,8 @@ from cairn.service.auth_service import AuthService
 from cairn.service.backup_service import BackupService
 from cairn.service.data_sync_service import DataSource, DataSyncService
 from cairn.service.global_market_service import GlobalMarketService
+from cairn.service.gold_radar_service import GoldRadarService
+from cairn.service.jin10_service import DEFAULT_MACRO_QUOTE_CODES, Jin10Service
 from cairn.service.macro_signal_service import MacroSignalService
 from cairn.service.news_service import NewsService
 from cairn.service.ops_service import OpsService
@@ -67,6 +74,7 @@ from cairn.web.schemas import (
     FeishuChannelConfigRequest,
     GlobalFavoritesUpdateRequest,
     GridSearchRequest,
+    Jin10ConfigUpdateRequest,
     MacroSignalConfigRequest,
     MacroSignalRunRequest,
     MacroSignalScheduleRequest,
@@ -336,6 +344,7 @@ def create_app(
     news_service: NewsService | None = None,
     ai_service: AiService | None = None,
     global_market_service: GlobalMarketService | None = None,
+    jin10_service: Jin10Service | None = None,
     backup_service: BackupService | None = None,
     data_sync_service: DataSyncService | None = None,
     ops_log_db: OpsLogDatabase | None = None,
@@ -357,12 +366,15 @@ def create_app(
 
     data_sync_holder: dict[str, DataSyncService | None] = {"instance": None}
     news_svc_holder: dict[str, NewsService | None] = {"instance": None}
+    jin10_svc_holder: dict[str, Jin10Service | None] = {"instance": None}
 
     def _reset_syncer() -> None:
         if data_sync_holder["instance"] is not None:
             data_sync_holder["instance"].reset_clients()
         if news_svc_holder["instance"] is not None:
             news_svc_holder["instance"].reset_clients()
+        if jin10_svc_holder["instance"] is not None:
+            jin10_svc_holder["instance"].reset_clients()
 
     auth_svc = auth_service or AuthService(
         settings=cfg,
@@ -383,10 +395,28 @@ def create_app(
 
     news_svc = news_service or NewsService(auth_service=auth_svc)
     news_svc_holder["instance"] = news_svc
+    jin10_svc = jin10_service or Jin10Service(
+        auth_service=auth_svc,
+        state_db=db,
+        ops_log=ops_db,
+    )
+    jin10_svc_holder["instance"] = jin10_svc
     ai_svc = ai_service or AiService.from_auth_service(auth_svc)
-    global_mkt_svc = global_market_service or GlobalMarketService(ops_log=ops_db)
-    if global_market_service is not None and global_mkt_svc._ops_log is None:
-        global_mkt_svc._ops_log = ops_db
+    gold_radar_svc = GoldRadarService(
+        store=data_store,
+        macro_store=macro_store,
+        ai_service=ai_svc,
+        jin10_service=jin10_svc,
+    )
+    global_mkt_svc = global_market_service or GlobalMarketService(
+        ops_log=ops_db,
+        jin10_service=jin10_svc,
+    )
+    if global_market_service is not None:
+        if global_mkt_svc._ops_log is None:
+            global_mkt_svc._ops_log = ops_db
+        if global_mkt_svc._jin10_service is None:
+            global_mkt_svc._jin10_service = jin10_svc
     watchlist_svc = WatchlistService(universe_path=eff_universe_path, state_db=db)
     backup_svc = backup_service or BackupService(cfg)
     data_sync_svc = data_sync_service or DataSyncService(
@@ -1809,6 +1839,12 @@ def create_app(
         st = db.get_static(sym)
         lot_size = st.lot_size if st else None
 
+        macro_ctx: dict[str, Any] | None = None
+        try:
+            macro_ctx = await jin10_svc.build_ai_macro_context(symbol=sym, market=market)
+        except Exception:
+            macro_ctx = None
+
         try:
             report = await ai_svc.analyze_symbol_intel(
                 symbol=sym,
@@ -1817,6 +1853,7 @@ def create_app(
                 news=intel.get("news", []),
                 topics=intel.get("topics", []),
                 market_temperatures=intel.get("market_temperatures", {}),
+                macro_context=macro_ctx,
                 model=req.model,
                 thinking_level=req.thinking_level,
                 lot_size=lot_size,
@@ -1892,7 +1929,186 @@ def create_app(
             end_date=end,
         )
 
-    _MACRO_STRATEGY_KEYS = {"etf_flow_regime", "macro_all_weather", "us_macro_all_weather"}
+    # --- Jin10 Financial Data MCP Routes (7x24 Flash / Deep News / Calendar / Macro Quotes) ---
+
+    def _raise_jin10_http_error(exc: Exception) -> None:
+        if isinstance(exc, Jin10NotConfiguredError):
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if isinstance(exc, Jin10QuotaExceededError):
+            raise HTTPException(status_code=429, detail=str(exc)) from exc
+        if isinstance(exc, ValueError):
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if isinstance(exc, Jin10McpError):
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        raise HTTPException(status_code=502, detail=f"金十数据 MCP 请求失败：{exc}") from exc
+
+    @app.get("/api/jin10/status")
+    async def get_jin10_status() -> dict[str, Any]:
+        return jin10_svc.get_status()
+
+    @app.post("/api/jin10/config")
+    async def update_jin10_config(req: Jin10ConfigUpdateRequest) -> dict[str, Any]:
+        try:
+            return jin10_svc.update_config(
+                enabled=req.enabled,
+                token=req.token,
+                server_url=req.server_url,
+                daily_budget=req.daily_budget,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/jin10/test")
+    async def test_jin10_connection() -> dict[str, Any]:
+        try:
+            return await jin10_svc.test_connection()
+        except Exception as exc:
+            _raise_jin10_http_error(exc)
+
+    @app.get("/api/jin10/codes")
+    async def get_jin10_codes(force_refresh: bool = Query(default=False)) -> dict[str, Any]:
+        try:
+            return await jin10_svc.get_codes(force_refresh=force_refresh)
+        except Exception as exc:
+            _raise_jin10_http_error(exc)
+
+    @app.get("/api/jin10/quote")
+    async def get_jin10_quote(
+        code: str = Query(..., min_length=1, max_length=32),
+        force_refresh: bool = Query(default=False),
+    ) -> dict[str, Any]:
+        try:
+            return await jin10_svc.get_quote(code, force_refresh=force_refresh)
+        except Exception as exc:
+            _raise_jin10_http_error(exc)
+
+    @app.get("/api/jin10/quotes")
+    async def get_jin10_quotes_batch(
+        codes: str | None = Query(default=None, description="逗号分隔品种代码，留空返回默认宏观核心8品种"),
+        force_refresh: bool = Query(default=False),
+    ) -> dict[str, Any]:
+        if not jin10_svc.is_ready():
+            raise HTTPException(status_code=400, detail="金十数据 MCP 未启用或未配置 Token")
+        code_list = (
+            [c.strip().upper() for c in codes.split(",") if c.strip()][:16]
+            if codes and codes.strip()
+            else list(DEFAULT_MACRO_QUOTE_CODES)
+        )
+        items = await jin10_svc.get_quotes_batch(code_list, force_refresh=force_refresh)
+        return {
+            "fetched_at": datetime.now(timezone.utc).isoformat(),
+            "count": len(items),
+            "items": items,
+        }
+
+    @app.get("/api/jin10/kline")
+    async def get_jin10_kline(
+        code: str = Query(..., min_length=1, max_length=32),
+        time_ts: int | None = Query(default=None, alias="time", ge=0),
+        count: int = Query(default=100, ge=1, le=100),
+        force_refresh: bool = Query(default=False),
+    ) -> dict[str, Any]:
+        try:
+            return await jin10_svc.get_kline(
+                code,
+                start_time=time_ts,
+                count=count,
+                force_refresh=force_refresh,
+            )
+        except Exception as exc:
+            _raise_jin10_http_error(exc)
+
+    @app.get("/api/jin10/flash")
+    async def get_jin10_flash(
+        cursor: str | None = Query(default=None),
+        keyword: str | None = Query(default=None, max_length=64),
+        force_refresh: bool = Query(default=False),
+    ) -> dict[str, Any]:
+        try:
+            if keyword and keyword.strip():
+                res = await jin10_svc.search_flash(keyword.strip(), force_refresh=force_refresh)
+                return {**res, "mode": "search"}
+            res = await jin10_svc.list_flash(cursor=cursor, force_refresh=force_refresh)
+            return {**res, "mode": "list"}
+        except Exception as exc:
+            _raise_jin10_http_error(exc)
+
+    @app.get("/api/jin10/news")
+    async def get_jin10_news(
+        cursor: str | None = Query(default=None),
+        keyword: str | None = Query(default=None, max_length=64),
+        force_refresh: bool = Query(default=False),
+    ) -> dict[str, Any]:
+        try:
+            if keyword and keyword.strip():
+                res = await jin10_svc.search_news(
+                    keyword.strip(),
+                    cursor=cursor,
+                    force_refresh=force_refresh,
+                )
+                return {**res, "mode": "search"}
+            res = await jin10_svc.list_news(cursor=cursor, force_refresh=force_refresh)
+            return {**res, "mode": "list"}
+        except Exception as exc:
+            _raise_jin10_http_error(exc)
+
+    @app.get("/api/jin10/news/{news_id}")
+    async def get_jin10_news_detail(
+        news_id: str,
+        force_refresh: bool = Query(default=False),
+    ) -> dict[str, Any]:
+        try:
+            return await jin10_svc.get_news(news_id, force_refresh=force_refresh)
+        except Exception as exc:
+            _raise_jin10_http_error(exc)
+
+    @app.get("/api/jin10/calendar")
+    async def get_jin10_calendar(
+        min_star: int = Query(default=1, ge=1, le=5),
+        date: str | None = Query(default=None, max_length=16),
+        keyword: str | None = Query(default=None, max_length=64),
+        upcoming_only: bool = Query(default=False),
+        force_refresh: bool = Query(default=False),
+    ) -> dict[str, Any]:
+        try:
+            return await jin10_svc.get_calendar(
+                min_star=min_star,
+                date_filter=date,
+                keyword=keyword,
+                upcoming_only=upcoming_only,
+                force_refresh=force_refresh,
+            )
+        except Exception as exc:
+            _raise_jin10_http_error(exc)
+
+    @app.post("/api/macro/gold/refresh")
+    async def refresh_gold_macro_archive(
+        include_historical_fomc: bool = Query(default=True),
+        score_fomc: bool = Query(default=True),
+    ) -> dict[str, Any]:
+        return await gold_radar_svc.refresh_gold_archive(
+            include_historical_fomc=include_historical_fomc,
+            score_fomc=score_fomc,
+        )
+
+    @app.get("/api/macro/gold/radar")
+    async def get_gold_macro_radar(
+        symbol: str = Query(default="GLD.US", min_length=3, max_length=24),
+        archive_decision: bool = Query(default=True),
+        force_refresh_jin10: bool = Query(default=False),
+    ) -> dict[str, Any]:
+        return await gold_radar_svc.scan_live_radar(
+            symbol=symbol,
+            archive_jin10_decision=archive_decision,
+            force_refresh_jin10=force_refresh_jin10,
+        )
+
+    _MACRO_STRATEGY_KEYS = {
+        "etf_flow_regime",
+        "macro_all_weather",
+        "us_macro_all_weather",
+        "gold_macro_all_weather",
+    }
 
     def _build_macro_initial_state(strategy_key: str) -> dict[str, Any] | None:
         if strategy_key == "etf_flow_regime":
@@ -1918,6 +2134,16 @@ def create_app(
             ):
                 return None
             return {"us_macro_all_weather": bundle}
+        if strategy_key == "gold_macro_all_weather":
+            bundle = macro_store.get_gold_macro_bundle()
+            if not (
+                bundle.get("dy2_60d_by_date")
+                or bundle.get("tbr_slope_by_date")
+                or bundle.get("y2_minus_dff_by_date")
+                or bundle.get("dslope_10_2_60d_by_date")
+            ):
+                return None
+            return {"gold_macro_all_weather": bundle}
         return None
 
     @app.post("/api/backtest/run")

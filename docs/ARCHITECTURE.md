@@ -88,14 +88,14 @@ cairn/
 ├── src/cairn/
 │   ├── core/                   # models.py (Bar/Signal/OrderIntent), config.py, errors.py (领域异常)
 │   ├── broker/                 # auth.py (OAuth/Token, 双向时区转换, 模拟盘守卫)
-│   ├── data/                   # quota.py (SQLite WAL + 双限流 + symbol_catalog), catalog.py (三地目录同步/在线兜底), storage.py (Parquet+DuckDB), syncer.py, tushare.py (零依赖 HTTP 客户端 + MacroDataStore + US/HK 拆股拼接校准与美股研究归档)
-│   ├── strategy/               # base.py + builtins/{macro_all_weather(中国五维全天候), us_macro_all_weather(美股五维利率全天候), cross_asset_rotation(跨资产ETF抗溢价轮动), etf_flow_regime, vwap_reversion, vpa_breakout, mfi_flow, ai_fusion, ema_cross, rsi_reversion, orb_breakout}.py
+│   ├── data/                   # quota.py (SQLite WAL + 双限流 + provider_daily_quota + symbol_catalog), catalog.py (三地目录同步/在线兜底), storage.py (Parquet+DuckDB), syncer.py, cn_macro_free.py (免费中国宏观刷新), us_macro_free.py (免费 FRED + 美联储 FOMC 官方声明刷新与美债双源兜底), jin10_mcp.py (标准 MCP Streamable HTTP 2025-11-25 零依赖客户端), tushare.py (零依赖 HTTP 客户端 + MacroDataStore + US/HK 拆股拼接校准与美股研究归档)
+│   ├── strategy/               # base.py + builtins/{macro_all_weather(中国五维全天候), us_macro_all_weather(美股五维利率全天候), gold_macro_all_weather(黄金五维宏观+Decision全天候), cross_asset_rotation(跨资产ETF抗溢价轮动), etf_flow_regime, vwap_reversion, vpa_breakout, mfi_flow, ai_fusion, ema_cross, rsi_reversion, orb_breakout}.py
 │   ├── backtest/               # market_rules.py, engine.py (含 target_weight 分仓), portfolio.py (多标的共享资金池与动态横截面轮动引擎), metrics.py, grid.py (参数网格寻优)
 │   ├── research/               # factor_lab.py (轻量 Polars 因子评估器与 RD-Agent 式量化防火墙), rotation_scores.py (申万 31 行业、跨资产 ETF、美股五维宏观、美股跨资产 ETF 与美股四维正交多因子离线打分)
 │   ├── notify/                 # cards.py (Card 2.0 卡片/原生表格), slash_commands.py (斜杠命令清单与 v7 同步器), dispatcher.py, lark_bot.py (lark-oapi + WS)
 │   ├── execution/              # risk.py (A股硬禁/美股合规), oms.py (幂等下单/TradePush)
 │   ├── live/                   # quote_hub.py (单 WS 预热/实盘落盘/A股延迟告警), daemon.py (后台 start/stop/restart)
-│   ├── service/                # auth_service.py, runtime_manager.py, backup_service.py (rclone+launchd 云端增量备份), news_service.py (长桥资讯/社区/市场温度), ai_service.py (LLMProvider 抽象 + GeminiProvider + AiService)
+│   ├── service/                # auth_service.py, runtime_manager.py, backup_service.py (rclone+launchd 云端增量备份), news_service.py (长桥资讯/社区/市场温度), jin10_service.py (金十 MCP 7x24 快讯/深度资讯/本周财经日历/宏观行情 + TTL 缓存与北京时间日配额保护), gold_radar_service.py (FRED/FOMC + Gemini Decision 1 + 金十 MCP 黄金实时雷达), ai_service.py (LLMProvider 抽象 + GeminiProvider 含 Decisions API + AiService)
 │   ├── web/                    # app.py, schemas.py (FastAPI REST+SSE 与 web/dist 托管)
 │   └── cli/                    # main.py (cairn 命令入口，含 init/upgrade/daemon/web/factor，与 Web 共享 service/)
 └── tests/                      # 全链路离线单元测试（零外部网络依赖）
@@ -144,6 +144,7 @@ flowchart TB
 | **实时监控与飞书 WS** | `RuntimeManager` | `cairn monitor` / `cairn bot [sync-commands]` / `cairn daemon` | 实时监控看板**一键启停监控与飞书 WS**、查看实时事件流 | `/` 原生斜杠补全 + `/pause` `/resume` `/status` `/quote` |
 | **通知通道联调** | `RuntimeManager.send_test_signal()` | `cairn notify-test` | 页面一键「测试通知」并实时展示终端 / macOS / 飞书回执 | `/notify-test [标的]` + 收到测试卡片 |
 | **AI 模型与推理档位配置** | `AuthService` + `AiService` (`LLMProvider`) | `cairn ai status` / `cairn ai config --model ... --thinking ...` | 「连接与体检」与「资讯与 AI」页可视化配置并热生效 | `/ai` Card 2.0 按钮一键切换并热生效 |
+| **金十数据 MCP（宏观快讯/日历/行情）** | `Jin10Service` (`Jin10McpClient` + `provider_daily_quota`) | `cairn jin10 status\|config\|test\|flash\|news\|calendar\|quote\|codes` | 「资讯与 AI」页浏览 7×24 快讯/深度资讯/本周财经日历与 1m 宏观快照，「连接与体检」页热配置 Token 与监控各工具日配额；自动融合进 AI 研判与全球行情跨源兜底 | — |
 | **Google Drive 云端增量备份** | `BackupService` (`rclone` + `launchd` · 0 AI) | `cairn backup status/run/schedule` | 「缓存配额」页一键增量备份、查 30T 容量与配置 1~24h 定时 | `/backup` Card 2.0 按钮触发备份与开关定时 |
 
 ### 4.2 五项关键工程设计
@@ -176,7 +177,7 @@ flowchart TB
 | **配置与凭证** | `~/.cairn/.env`、`~/.cairn/config/{universe,strategies}.yaml` | Pydantic Settings + YAML | 任意目录调用 `cairn` / `cairn web` 均读取同一份配置与密钥（`cairn init` 自动初始化模板）。 |
 | **K 线列式缓存（唯一 K 线真理源）** | `~/.cairn/data/cache/bars/{market}/{period}/{session}/{symbol}/{year}.parquet` | Polars 写（原子 `.tmp` 替换）+ DuckDB 读（内存实例） | 全系统所有 `1m`/`1h`/`day` 原始不复权 OHLCV K 线的唯一存储位置，被 Web 研究、回测、实盘监控与因子打分统一复用；Zstd 压缩比高（20,000 根 1m Bar 仅约 `0.44 MB`），读写互不锁库。 |
 | **宏观与因子扩展归档（非 K 线）** | `~/.cairn/data/macro/{fund_nav,fund_share,daily_basic,index_dailybasic,flows,macro,sw_daily,...}/*.parquet` | Polars Zstd 原子写 | 仅存非 K 线的扩展研究表（ETF 净值/份额、估值、资金流、申万行业、宏观与财报）；严禁与 `cache/bars/` 重复存 K 线，计算折溢价与比率时收盘价直读 `MarketDataStore`。 |
-| **元数据与偏好库** | `~/.cairn/data/cairn_state.sqlite`、`~/.cairn/data/daemon.json`、`~/.cairn/data/.monitor.lock` | SQLite WAL 模式 + 原子 JSON | 维护 `monthly_symbol_quota`、`sync_coverage`（水位线与账户历史下限）、`security_static`、`symbol_catalog`（26,000+ 三地证券名称检索目录）、`corp_actions`、`signals_log`、`orders_log`、`ai_analyses`（AI 研判快照与前向准度验证）、`user_favorites`（全球行情红心收藏等高价值用户偏好，自动随 Google Drive WAL 热快照备份）、守护进程状态与单 WS 锁。 |
+| **元数据与偏好库** | `~/.cairn/data/cairn_state.sqlite`、`~/.cairn/data/daemon.json`、`~/.cairn/data/.monitor.lock` | SQLite WAL 模式 + 原子 JSON | 维护 `monthly_symbol_quota`、`provider_daily_quota`（金十等按日按工具限流账本，北京时间自然日重置）、`sync_coverage`（水位线与账户历史下限）、`security_static`、`symbol_catalog`（26,000+ 三地证券名称检索目录）、`corp_actions`、`signals_log`、`orders_log`、`ai_analyses`（AI 研判快照与前向准度验证）、`user_favorites`（全球行情红心收藏等高价值用户偏好，自动随 Google Drive WAL 热快照备份）、守护进程状态与单 WS 锁。 |
 | **运维诊断与错误日志库** | `~/.cairn/data/cairn_ops.sqlite` | 独立 SQLite WAL 模式 | 专门记录 `api_error_logs`（Web 5xx 接口错误、东财/CNN/Crypto 上游拉取失败、每日同步/补洞 15 次重试耗尽与备份/目录失败明细）、`job_runs`（定时任务执行历史、耗时、重试数与飞书告警状态）与 `verified_gaps`（已核实源头无成交的 1m 空洞，避免重复白拉），与核心 `cairn_state.sqlite` 彻底写隔离，支持默认 30 天滚动裁剪，不阻塞核心配额/同步写锁也不膨胀核心热备快照。 |
 | **守护进程日志** | `~/.cairn/logs/cairn-daemon.log` | 标准库自动 20 MB 轮转 | 记录后台 `monitor` / `bot` 实时输出，支持 `cairn daemon logs -f`。 |
 

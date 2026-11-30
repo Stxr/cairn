@@ -151,6 +151,8 @@ class AuthService:
             "cn_hard_locked": True,
             "tushare_enabled": bool(s.tushare_enabled),
             "tushare_token_configured": bool(s.tushare_token.strip() or os.environ.get("TUSHARE_TOKEN", "").strip()),
+            "jin10_enabled": bool(s.jin10_mcp_enabled),
+            "jin10_token_configured": bool(s.jin10_mcp_token.strip() or os.environ.get("JIN10_MCP_TOKEN", "").strip()),
             "oauth_flow": flow_dict,
         }
 
@@ -349,6 +351,40 @@ class AuthService:
         if "TUSHARE_ENABLED" in os.environ:
             os.environ["TUSHARE_ENABLED"] = val
         self.reload_settings()
+        return self.get_status()
+
+    def update_jin10_config(
+        self,
+        *,
+        enabled: bool | None = None,
+        token: str | None = None,
+        server_url: str | None = None,
+        daily_budget: int | None = None,
+    ) -> dict[str, Any]:
+        """Persist Jin10 MCP settings to `.env` and hot-reload without restarting."""
+        updates: dict[str, str] = {}
+        if enabled is not None:
+            updates["JIN10_MCP_ENABLED"] = "true" if enabled else "false"
+        if token is not None:
+            cleaned_tok = token.strip()
+            if cleaned_tok:
+                updates["JIN10_MCP_TOKEN"] = cleaned_tok
+        if server_url is not None:
+            cleaned_url = server_url.strip()
+            if cleaned_url:
+                if not cleaned_url.startswith(("http://", "https://")):
+                    raise ValueError("Jin10 MCP URL 必须以 http:// 或 https:// 开头")
+                updates["JIN10_MCP_URL"] = cleaned_url
+        if daily_budget is not None:
+            if daily_budget < 10 or daily_budget > 1500:
+                raise ValueError("单工具每日安全配额需在 10 ~ 1500 之间")
+            updates["JIN10_DAILY_TOOL_BUDGET"] = str(int(daily_budget))
+        if updates:
+            persist_env_vars(self.env_path, updates)
+            for k, v in updates.items():
+                if k in os.environ:
+                    os.environ[k] = v
+            self.reload_settings()
         return self.get_status()
 
     def update_macro_watch_config(

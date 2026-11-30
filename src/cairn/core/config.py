@@ -131,6 +131,11 @@ TUSHARE_ENABLED=true
 TUSHARE_TOKEN=
 TUSHARE_HTTP_URL=https://api.tushare.pro
 
+JIN10_MCP_ENABLED=true
+JIN10_MCP_URL=https://mcp.jin10.com/mcp
+JIN10_MCP_TOKEN=
+JIN10_DAILY_TOOL_BUDGET=1450
+
 CAIRN_BACKUP_REMOTE=gdrive:cairn-backup
 CAIRN_BACKUP_INTERVAL_HOURS=6
 
@@ -283,6 +288,12 @@ class CairnSettings(BaseSettings):
     tushare_enabled: bool = Field(default=True, alias="TUSHARE_ENABLED")
     tushare_token: str = Field(default="", alias="TUSHARE_TOKEN")
     tushare_http_url: str = Field(default="https://api.tushare.pro", alias="TUSHARE_HTTP_URL")
+
+    # Optional Jin10 Financial Data MCP service (7x24 flash wire, deep articles, economic calendar, macro quotes)
+    jin10_mcp_enabled: bool = Field(default=True, alias="JIN10_MCP_ENABLED")
+    jin10_mcp_url: str = Field(default="https://mcp.jin10.com/mcp", alias="JIN10_MCP_URL")
+    jin10_mcp_token: str = Field(default="", alias="JIN10_MCP_TOKEN")
+    jin10_daily_tool_budget: int = Field(default=1450, alias="JIN10_DAILY_TOOL_BUDGET")
 
     # Optional Cloud Backup (rclone -> Google Drive incremental backup + macOS launchd schedule)
     cairn_backup_remote: str = Field(default="gdrive:cairn-backup", alias="CAIRN_BACKUP_REMOTE")

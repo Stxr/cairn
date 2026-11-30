@@ -56,6 +56,7 @@ _SAFE_OPERATIONS: frozenset[tuple[str, str]] = frozenset(
         ("GET", "/api/ops/gaps"),
         ("GET", "/api/ops/audit"),
         ("GET", "/api/news"),
+        ("GET", "/api/jin10/status"),
         ("GET", "/api/ai/status"),
         ("GET", "/api/ai/history"),
         ("GET", "/api/macro/csi300-etf-ratio"),

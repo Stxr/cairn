@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   ArrowUpRight,
   BarChart3,
+  CalendarDays,
   CheckCircle2,
   Clock,
   ExternalLink,
@@ -11,6 +12,7 @@ import {
   Loader2,
   MessageSquare,
   Newspaper,
+  Radio,
   RefreshCw,
   Share2,
   ShieldAlert,
@@ -19,6 +21,7 @@ import {
   TrendingUp,
   XCircle,
 } from "lucide-react";
+import { Jin10IntelPanel } from "../components/Jin10IntelPanel";
 import { Csi300EtfRatioChart } from "../components/charts/Csi300EtfRatioChart";
 import { Alert } from "../components/ui/Alert";
 import { Select } from "../components/ui/Select";
@@ -77,8 +80,17 @@ function tempBarColor(temp: number): string {
 
 const INTEL_PREFS_STORAGE_KEY = "cairn.intel.prefs.v1";
 
+type IntelSubView = "intel" | "jin10_feed" | "jin10_calendar" | "macro_csi300";
+
+const INTEL_SUBVIEWS: readonly IntelSubView[] = [
+  "intel",
+  "jin10_feed",
+  "jin10_calendar",
+  "macro_csi300",
+];
+
 interface IntelPrefs {
-  subView: "intel" | "macro_csi300";
+  subView: IntelSubView;
   feedTab: "news" | "topics";
   aiPeriod: Period;
   historyScope: "all" | "symbol";
@@ -92,12 +104,15 @@ const DEFAULT_INTEL_PREFS: IntelPrefs = {
 };
 
 const VALID_AI_PERIODS = new Set<Period>(["1m", "5m", "15m", "30m", "1h", "day"]);
+const VALID_SUBVIEWS = new Set<IntelSubView>(INTEL_SUBVIEWS);
 
 function sanitizeIntelPrefs(raw: unknown): Partial<IntelPrefs> {
   if (!raw || typeof raw !== "object") return {};
   const obj = raw as Record<string, unknown>;
   const out: Partial<IntelPrefs> = {};
-  if (obj.subView === "intel" || obj.subView === "macro_csi300") out.subView = obj.subView;
+  if (typeof obj.subView === "string" && VALID_SUBVIEWS.has(obj.subView as IntelSubView)) {
+    out.subView = obj.subView as IntelSubView;
+  }
   if (obj.feedTab === "news" || obj.feedTab === "topics") out.feedTab = obj.feedTab;
   if (typeof obj.aiPeriod === "string" && VALID_AI_PERIODS.has(obj.aiPeriod as Period)) {
     out.aiPeriod = obj.aiPeriod as Period;
@@ -132,7 +147,7 @@ export function NewsAiView({
       sanitizeIntelPrefs
     );
   const { subView, feedTab, aiPeriod, historyScope } = intelPrefs;
-  const setSubView = (v: "intel" | "macro_csi300") => setIntelPref("subView", v);
+  const setSubView = (v: IntelSubView) => setIntelPref("subView", v);
   const setFeedTab = (v: "news" | "topics") => setIntelPref("feedTab", v);
   const setAiPeriod = (v: Period) => setIntelPref("aiPeriod", v);
   const setHistoryScope = (v: "all" | "symbol") => setIntelPref("historyScope", v);
@@ -140,7 +155,7 @@ export function NewsAiView({
   useEffect(() => {
     const patch: Partial<IntelPrefs> = {};
     if (initialQuery.has("view")) {
-      patch.subView = readEnumParam(initialQuery, "view", ["intel", "macro_csi300"] as const, "intel");
+      patch.subView = readEnumParam(initialQuery, "view", INTEL_SUBVIEWS, "intel");
     }
     if (initialQuery.has("feed")) {
       patch.feedTab = readEnumParam(initialQuery, "feed", ["news", "topics"] as const, "news");
@@ -266,8 +281,8 @@ export function NewsAiView({
   useTabQuerySync(
     "intel",
     active,
-    subView === "macro_csi300"
-      ? { view: "macro_csi300" }
+    subView !== "intel"
+      ? { view: subView }
       : {
           symbol: symbol.trim().toUpperCase() || undefined,
           feed: feedTab !== "news" ? feedTab : undefined,
@@ -275,7 +290,7 @@ export function NewsAiView({
           scope: historyScope !== "all" ? historyScope : undefined,
         },
     (params) => {
-      const nextView = readEnumParam(params, "view", ["intel", "macro_csi300"] as const, "intel");
+      const nextView = readEnumParam(params, "view", INTEL_SUBVIEWS, "intel");
       setSubView(nextView);
       const nextSym = params.get("symbol")?.trim().toUpperCase();
       if (nextSym && nextSym !== symbol) {
@@ -327,9 +342,9 @@ export function NewsAiView({
 
   return (
     <div className="space-y-5">
-      {/* Sub-view Switcher: Stock Intel & AI vs Macro CSI 300 ETF Ratio */}
+      {/* Sub-view Switcher: Stock Intel & AI vs Jin10 Feed/Calendar vs Macro CSI 300 ETF Ratio */}
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="inline-flex rounded-xl bg-slate-900/85 p-1 border border-slate-800/90">
+        <div className="inline-flex flex-wrap rounded-xl bg-slate-900/85 p-1 border border-slate-800/90 gap-1">
           <button
             type="button"
             onClick={() => setSubView("intel")}
@@ -341,6 +356,30 @@ export function NewsAiView({
           >
             <Sparkles className="w-3.5 h-3.5" />
             个股资讯与 AI 深度研判
+          </button>
+          <button
+            type="button"
+            onClick={() => setSubView("jin10_feed")}
+            className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer ${
+              subView === "jin10_feed"
+                ? "bg-slate-800 text-cyan-300 ring-1 ring-cyan-500/25"
+                : "text-slate-400 hover:text-slate-200"
+            }`}
+          >
+            <Radio className="w-3.5 h-3.5" />
+            金十 7×24 快讯与资讯
+          </button>
+          <button
+            type="button"
+            onClick={() => setSubView("jin10_calendar")}
+            className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer ${
+              subView === "jin10_calendar"
+                ? "bg-slate-800 text-cyan-300 ring-1 ring-cyan-500/25"
+                : "text-slate-400 hover:text-slate-200"
+            }`}
+          >
+            <CalendarDays className="w-3.5 h-3.5" />
+            本周财经日历
           </button>
           <button
             type="button"
@@ -359,6 +398,10 @@ export function NewsAiView({
 
       {subView === "macro_csi300" ? (
         <Csi300EtfRatioChart />
+      ) : subView === "jin10_feed" ? (
+        <Jin10IntelPanel mode="feed" />
+      ) : subView === "jin10_calendar" ? (
+        <Jin10IntelPanel mode="calendar" />
       ) : (
         <>
       {/* Top Bar: Symbol Selector + AI Provider Readiness */}
@@ -706,6 +749,9 @@ export function NewsAiView({
                 <div className="text-[10px] text-slate-500 font-mono-num">
                   {analysis.provider_label} · {analysis.model}
                   {analysis.thinking_level ? ` (${analysis.thinking_level})` : ""} · 融合 {analysis.news_used} 条资讯 / {analysis.topics_used} 条讨论
+                  {(analysis.jin10_calendar_used || analysis.jin10_flashes_used)
+                    ? ` · 金十宏观 ${analysis.jin10_calendar_used ?? 0} 日历 / ${analysis.jin10_flashes_used ?? 0} 快讯`
+                    : ""}
                 </div>
               </div>
 

@@ -170,6 +170,9 @@ pnpm --dir web dev
 | `GET /api/ops/audit` | 量化数据质量哨兵：零联网扫描本地 Parquet 缓存与 SQLite 状态，发现未复权悬崖、OHLCV 逻辑倒挂/负值、单真理源违规、假成交额单位偏差与元数据漂移 |
 | `POST /api/ops/sync-daily` / `POST /api/ops/schedule` / `POST /api/ops/alert-test` | 后台触发 Longbridge 每日增量同步、一键安装/卸载 macOS `launchd` 定时任务与联调测试飞书运维告警卡片 |
 | `GET /api/news` | 拉取长桥个股资讯、社区热议与港/美/A 三地市场温度（180s TTL 缓存） |
+| `GET /api/jin10/status` / `POST /api/jin10/config` / `POST /api/jin10/test` | 查询金十数据 MCP 状态与北京时间单工具日配额账本（绝不回传明文 Token）、热更新配置与标准 MCP 协议连通测试 |
+| `GET /api/jin10/flash` / `GET /api/jin10/news` / `GET /api/jin10/news/{id}` / `GET /api/jin10/calendar` | 金十 7×24 快讯流/搜索、`cursor` 分页深度文章与正文阅读、本周全球宏观财经日历（支持星级/日期/关键词/待公布零额外配额本地筛选） |
+| `GET /api/jin10/codes` / `GET /api/jin10/quote` / `GET /api/jin10/quotes` / `GET /api/jin10/kline` | 查询金十 `quote://codes` 97 品种目录、跨市场实时行情与近 24h 1 分钟线（作为日内快照与全球行情跨源兜底，严禁混入 `cache/bars/`） |
 | `GET /api/ai/status` | 查询当前可插拔 AI Provider 就绪状态、默认模型（默认 `gemini-4-neon`）与推理档位（默认 `medium`）（绝不回传 API Key） |
 | `POST /api/ai/config` | 持久化修改默认 AI Provider / 模型 / 推理思考档位至 `~/.cairn/.env` 并热生效（与 CLI `cairn ai config`、飞书 `/ai` 卡片同步） |
 | `POST /api/ai/analyze` | 综合 K 线量价特征 + 自动内置策略回测验证 + 长桥资讯与市场温度生成结构化 AI 研判报告并持久化落盘 |

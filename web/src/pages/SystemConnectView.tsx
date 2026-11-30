@@ -11,6 +11,7 @@ import {
   Monitor,
   PlusCircle,
   QrCode,
+  Radio,
   Save,
   Send,
   Settings2,
@@ -29,6 +30,8 @@ import type {
   AiStatus,
   AuthStatus,
   DoctorReport,
+  Jin10StatusResponse,
+  Jin10TestResponse,
   NotificationChannelItem,
   NotifyTestResponse,
   WeixinStatus,
@@ -178,6 +181,79 @@ export function SystemConnectView({
   const [wxBusy, setWxBusy] = useState(false);
   const [wxVerifyCode, setWxVerifyCode] = useState("");
 
+  // Jin10 MCP financial data state
+  const [jin10Status, setJin10Status] = useState<Jin10StatusResponse | null>(null);
+  const [jin10TokenInput, setJin10TokenInput] = useState("");
+  const [jin10UrlInput, setJin10UrlInput] = useState("https://mcp.jin10.com/mcp");
+  const [jin10BudgetInput, setJin10BudgetInput] = useState("1450");
+  const [jin10Busy, setJin10Busy] = useState(false);
+  const [jin10TestBusy, setJin10TestBusy] = useState(false);
+  const [jin10TestRes, setJin10TestRes] = useState<Jin10TestResponse | null>(null);
+
+  const loadJin10Status = async () => {
+    try {
+      const st = await api.getJin10Status();
+      setJin10Status(st);
+      setJin10UrlInput(st.server_url || "https://mcp.jin10.com/mcp");
+      setJin10BudgetInput(String(st.daily_budget_per_tool || 1450));
+    } catch {
+      // Ignore transient load error
+    }
+  };
+
+  const handleToggleJin10 = async (nextEnabled: boolean) => {
+    setJin10Busy(true);
+    try {
+      const st = await api.updateJin10Config({ enabled: nextEnabled });
+      setJin10Status(st);
+      toast.success(nextEnabled ? "已启用金十数据 MCP" : "已停用金十数据 MCP");
+      onDataChanged();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "切换金十 MCP 状态失败");
+    } finally {
+      setJin10Busy(false);
+    }
+  };
+
+  const handleSaveJin10Config = async () => {
+    setJin10Busy(true);
+    try {
+      const parsedBudget = Number(jin10BudgetInput);
+      const st = await api.updateJin10Config({
+        token: jin10TokenInput.trim() || undefined,
+        server_url: jin10UrlInput.trim() || undefined,
+        daily_budget: Number.isFinite(parsedBudget) ? parsedBudget : undefined,
+      });
+      setJin10Status(st);
+      setJin10TokenInput("");
+      toast.success("金十数据 MCP 配置已保存并热生效", {
+        description: `协议 ${st.protocol_version} · 单工具安全上限 ${st.daily_budget_per_tool}/日`,
+      });
+      onDataChanged();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "保存金十 MCP 配置失败");
+    } finally {
+      setJin10Busy(false);
+    }
+  };
+
+  const handleTestJin10 = async () => {
+    setJin10TestBusy(true);
+    try {
+      const res = await api.testJin10Connection();
+      setJin10TestRes(res);
+      toast.success("金十数据 MCP 连通正常", {
+        description: `协议 ${res.protocol_version} · ${res.tools_count} 工具 · ${res.quote_codes_count} 品种 · ${res.latency_ms}ms`,
+      });
+      void loadJin10Status();
+    } catch (err) {
+      setJin10TestRes(null);
+      toast.error(err instanceof Error ? err.message : "金十 MCP 连通测试失败");
+    } finally {
+      setJin10TestBusy(false);
+    }
+  };
+
   const loadChannelsAndWeixin = async () => {
     try {
       const [chRes, wx] = await Promise.all([api.getChannels(), api.getWeixinStatus()]);
@@ -190,6 +266,7 @@ export function SystemConnectView({
 
   useEffect(() => {
     void loadChannelsAndWeixin();
+    void loadJin10Status();
   }, []);
 
   // Generate QR code locally in-browser (never sends QR URL to any third-party server)
@@ -657,6 +734,134 @@ export function SystemConnectView({
             </div>
           </div>
         </div>
+      </div>
+
+      {/* Jin10 Financial Data MCP Configuration & Daily Quota Card */}
+      <div className="rounded-xl border border-amber-500/25 bg-[#0d1424] p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800/80 pb-3.5">
+          <div className="flex items-center gap-2.5">
+            <span className="inline-flex h-8 w-8 items-center justify-center rounded-lg bg-amber-500/15 text-amber-300 border border-amber-500/30">
+              <Radio className="w-4 h-4" />
+            </span>
+            <div>
+              <h3 className="text-sm font-semibold text-slate-100">金十数据 MCP（财经快讯 / 深度资讯 / 本周日历 / 宏观行情）</h3>
+              <p className="text-[11px] text-slate-400">
+                标准 MCP Streamable HTTP（协议 {jin10Status?.protocol_version ?? "2025-11-25"}）· 单工具官方上限 1500 次/日（北京时间 00:00 重置），自动融合 AI 研判与全球行情兜底
+              </p>
+            </div>
+          </div>
+          <div className="flex items-center gap-3">
+            <span
+              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold border ${
+                jin10Status?.ready
+                  ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/35"
+                  : "bg-amber-500/15 text-amber-300 border-amber-500/35"
+              }`}
+            >
+              {jin10Status?.ready ? <CheckCircle2 className="w-3 h-3" /> : <AlertTriangle className="w-3 h-3" />}
+              {jin10Status?.ready ? "已就绪" : jin10Status?.configured ? "已停用" : "未配置 Token"}
+            </span>
+            <label className="inline-flex items-center gap-1.5 text-xs text-slate-200 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={jin10Status?.enabled ?? true}
+                disabled={jin10Busy}
+                onChange={(e) => void handleToggleJin10(e.target.checked)}
+                className="h-4 w-4 rounded border-slate-600 bg-slate-900 accent-amber-400 cursor-pointer"
+              />
+              <span>{jin10Status?.enabled ? "启用" : "停用"}</span>
+            </label>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-12 gap-3">
+          <div className="md:col-span-5">
+            <label className="block text-[11px] text-slate-400 mb-1">
+              Bearer Token {jin10Status?.token_hint ? `（当前已保存: ${jin10Status.token_hint}，留空保持不变）` : "（写入 ~/.cairn/.env，绝不回传明文）"}
+            </label>
+            <input
+              type="password"
+              value={jin10TokenInput}
+              onChange={(e) => setJin10TokenInput(e.target.value)}
+              placeholder="输入新的 sk-… Bearer Token（留空不改）"
+              className="w-full rounded-lg border border-slate-700/80 bg-slate-900/90 px-3 py-1.5 text-xs text-slate-100 font-mono-num focus:border-amber-400 focus:outline-none"
+            />
+          </div>
+          <div className="md:col-span-4">
+            <label className="block text-[11px] text-slate-400 mb-1">MCP Server URL</label>
+            <input
+              value={jin10UrlInput}
+              onChange={(e) => setJin10UrlInput(e.target.value)}
+              className="w-full rounded-lg border border-slate-700/80 bg-slate-900/90 px-3 py-1.5 text-xs text-slate-100 font-mono-num focus:border-amber-400 focus:outline-none"
+            />
+          </div>
+          <div className="md:col-span-3">
+            <label className="block text-[11px] text-slate-400 mb-1">单工具安全日限（≤1500）</label>
+            <input
+              type="number"
+              min={10}
+              max={1500}
+              value={jin10BudgetInput}
+              onChange={(e) => setJin10BudgetInput(e.target.value)}
+              className="w-full rounded-lg border border-slate-700/80 bg-slate-900/90 px-3 py-1.5 text-xs text-slate-100 font-mono-num focus:border-amber-400 focus:outline-none"
+            />
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            disabled={jin10Busy}
+            onClick={() => void handleSaveJin10Config()}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-amber-500/20 border border-amber-500/40 px-3.5 py-1.5 text-xs font-semibold text-amber-100 hover:bg-amber-500/30 disabled:opacity-50 transition cursor-pointer"
+          >
+            {jin10Busy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
+            保存并热生效
+          </button>
+          <button
+            type="button"
+            disabled={jin10TestBusy || !jin10Status?.ready}
+            onClick={() => void handleTestJin10()}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-cyan-500/15 border border-cyan-500/35 px-3.5 py-1.5 text-xs font-semibold text-cyan-200 hover:bg-cyan-500/25 disabled:opacity-50 transition cursor-pointer"
+          >
+            {jin10TestBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Activity className="w-3.5 h-3.5" />}
+            标准 MCP 连通测试（0 配额）
+          </button>
+          {jin10TestRes && (
+            <span className="text-[11px] font-mono-num text-emerald-300">
+              ✓ {jin10TestRes.tools_count} 工具 · {jin10TestRes.quote_codes_count} 品种 · {jin10TestRes.latency_ms}ms
+            </span>
+          )}
+        </div>
+
+        {jin10Status && (
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-1">
+            {jin10Status.tools_quota.map((row) => {
+              const pct = Math.min(100, Math.round((row.used / Math.max(1, row.budget)) * 100));
+              return (
+                <div
+                  key={row.tool}
+                  className="rounded-lg bg-slate-900/75 border border-slate-800 px-3 py-2 space-y-1"
+                >
+                  <div className="flex items-center justify-between text-[11px] font-mono-num">
+                    <span className="text-slate-300">{row.tool}</span>
+                    <span className="text-slate-400">
+                      {row.used}/{row.budget}
+                    </span>
+                  </div>
+                  <div className="h-1 rounded-full bg-slate-800 overflow-hidden">
+                    <div
+                      className={`h-full rounded-full ${
+                        pct >= 85 ? "bg-rose-400" : pct >= 50 ? "bg-amber-400" : "bg-cyan-400"
+                      }`}
+                      style={{ width: `${pct}%` }}
+                    />
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
       </div>
 
       {/* Full Doctor Diagnostics Section */}

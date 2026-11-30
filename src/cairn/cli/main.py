@@ -67,6 +67,7 @@ from cairn.service.ai_service import AiService
 from cairn.service.auth_service import AuthService
 from cairn.service.backup_service import BackupService
 from cairn.service.data_sync_service import DataSource, DataSyncService
+from cairn.service.jin10_service import Jin10Service
 from cairn.service.ops_service import OpsService
 from cairn.service.runtime_manager import RuntimeManager
 from cairn.service.watchlist_service import WatchlistService
@@ -112,6 +113,12 @@ factor_app = typer.Typer(
     no_args_is_help=True,
 )
 app.add_typer(factor_app, name="factor")
+
+jin10_app = typer.Typer(
+    help="金十数据 MCP 财经数据服务（7x24 快讯 / 深度资讯 / 本周财经日历 / 宏观行情 / 配额管理）",
+    no_args_is_help=True,
+)
+app.add_typer(jin10_app, name="jin10")
 
 console = Console()
 
@@ -2603,17 +2610,22 @@ def ops_alert_test_cmd() -> None:
 
 @ops_app.command("macro-signal")
 def ops_macro_signal_cmd(
-    symbols: str | None = typer.Option(None, "--symbols", "-s", help="覆盖监听标的（逗号分隔，如 159915.SZ,399006.SZ）"),
+    symbols: str | None = typer.Option(None, "--symbols", "-s", help="覆盖监听标的（逗号分隔，如 159915.SZ,GLD.US）"),
+    strategy: str | None = typer.Option(None, "--strategy", help="限定策略类型（如 macro_all_weather / gold_macro_all_weather / us_macro_all_weather）"),
+    markets: str | None = typer.Option(None, "--markets", "-m", help="仅扫描指定市场（逗号分隔，如 CN 或 US）"),
     no_sync: bool = typer.Option(False, "--no-sync", help="跳过日线增量同步，仅用本地缓存"),
-    no_refresh_macro: bool = typer.Option(False, "--no-macro-refresh", help="跳过免费公开源刷新中国宏观指标"),
+    no_refresh_macro: bool = typer.Option(False, "--no-macro-refresh", help="跳过免费公开源刷新宏观指标"),
     no_notify: bool = typer.Option(False, "--no-notify", help="仅打印巡检结果，不发飞书/微信通知"),
     force_notify: bool = typer.Option(False, "--force-notify", help="即使今日无仓位变动也发送状态快照到飞书+微信"),
-    install_schedule: bool = typer.Option(False, "--install-schedule", help="安装工作日 15:35 自动盘后巡检 launchd 定时任务"),
+    install_schedule: bool = typer.Option(False, "--install-schedule", help="安装工作日 15:35 A 股盘后巡检 launchd 定时任务"),
+    install_us_schedule: bool = typer.Option(False, "--install-us-schedule", help="安装周二至周六 07:00 美股/黄金盘后巡检 launchd 定时任务"),
     uninstall_schedule: bool = typer.Option(False, "--uninstall-schedule", help="卸载盘后宏观信号 launchd 定时任务"),
-    hour: int = typer.Option(15, "--hour", min=0, max=23, help="定时任务小时（默认 15）"),
-    minute: int = typer.Option(35, "--minute", min=0, max=59, help="定时任务分钟（默认 35）"),
+    hour: int = typer.Option(15, "--hour", min=0, max=23, help="A 股定时任务小时（默认 15）"),
+    minute: int = typer.Option(35, "--minute", min=0, max=59, help="A 股定时任务分钟（默认 35）"),
+    us_hour: int = typer.Option(7, "--us-hour", min=0, max=23, help="美股/黄金定时任务小时（默认 7）"),
+    us_minute: int = typer.Option(0, "--us-minute", min=0, max=59, help="美股/黄金定时任务分钟（默认 0）"),
 ) -> None:
-    """运行盘后 D1 五维宏观全天候信号扫描，触发买入/加仓/减仓时双推送飞书 + 微信。"""
+    """运行盘后 D1 宏观全天候信号扫描（支持 CN / US / Gold），触发买卖时双推送飞书 + 微信。"""
     from cairn.service.data_sync_service import DataSyncService
     from cairn.service.macro_signal_service import MacroSignalService
 
@@ -2634,28 +2646,38 @@ def ops_macro_signal_cmd(
     if install_schedule:
         sched = svc.install_schedule(hour=hour, minute=minute)
         console.print(
-            f"[bold green]✓ 已安装工作日盘后五维宏观信号定时任务[/bold green] "
+            f"[bold green]✓ 已安装工作日 A 股盘后宏观信号定时任务[/bold green] "
             f"({sched['label']} · 周一至周五 {sched['hour']:02d}:{sched['minute']:02d})"
+        )
+        return
+    if install_us_schedule:
+        sched = svc.install_us_schedule(hour=us_hour, minute=us_minute)
+        console.print(
+            f"[bold green]✓ 已安装美股/黄金盘后宏观信号定时任务[/bold green] "
+            f"({sched['label']} · 周二至周六 {sched['hour']:02d}:{sched['minute']:02d} CST)"
         )
         return
     if uninstall_schedule:
         svc.uninstall_schedule()
-        console.print("[yellow]已卸载盘后五维宏观信号定时任务。[/yellow]")
+        console.print("[yellow]已卸载盘后宏观信号定时任务。[/yellow]")
         return
 
     sym_list = [x.strip().upper() for x in symbols.split(",") if x.strip()] if symbols else None
+    mkt_list = [x.strip().upper() for x in markets.split(",") if x.strip()] if markets else None
     rep = asyncio.run(
         svc.run_scan(
             symbols=sym_list,
+            strategy_type=strategy,
+            markets=mkt_list,
             sync_data=not no_sync,
             refresh_macro=not no_refresh_macro,
             notify=not no_notify,
             force_notify=force_notify,
         )
     )
-    console.print(f"[bold cyan]五维宏观全天候 D1 盘后巡检完成[/bold cyan] · 监听标的: {', '.join(rep['watch_symbols'])}")
-    if rep.get("macro_refresh", {}).get("updated"):
-        console.print(f"  免费宏观刷新: {rep['macro_refresh']['updated']}")
+    console.print(f"[bold cyan]宏观全天候 D1 盘后巡检完成[/bold cyan] · 监听标的: {', '.join(rep['watch_symbols']) or '无'}")
+    if rep.get("macro_refresh") and not rep["macro_refresh"].get("skipped"):
+        console.print(f"  免费宏观刷新: {rep['macro_refresh']}")
     for r in rep["results"]:
         if not r.get("ok"):
             console.print(f"  [red]✗ {r['symbol']}[/red]: {r.get('error')}")
@@ -2663,13 +2685,84 @@ def ops_macro_signal_cmd(
         ls = r.get("last_signal") or {}
         tag = "[bold green]★ 今日触发新信号[/bold green]" if r.get("triggered_today") else "[dim]今日仓位无变动[/dim]"
         console.print(
-            f"  [bold]{r['symbol']}[/bold] ({r['latest_date']} 收 {r['latest_close']:.4f}) | "
+            f"  [bold]{r['symbol']}[/bold] [{r.get('strategy', 'macro_all_weather')}] ({r['latest_date']} 收 {r['latest_close']:.4f}) | "
             f"目标仓位 [bold]{r['target_weight_pct']:.0f}%[/bold] | {tag}"
         )
         if ls:
             console.print(f"    最近信号: {ls.get('date')} {ls.get('side')} @{ls.get('price')} · {ls.get('reason')}")
         if r.get("notify_outcomes"):
             console.print(f"    推送回执: {r['notify_outcomes']}")
+
+
+@ops_app.command("gold-radar")
+def ops_gold_radar_cmd(
+    symbol: str = typer.Option("GLD.US", "--symbol", "-s", help="目标黄金标的（默认 GLD.US，也可传 518880.SH）"),
+    refresh: bool = typer.Option(False, "--refresh", help="先刷新 FRED 免费美债/利率、FOMC 官方声明与 Gemini Decision 1 增量打分"),
+    no_archive: bool = typer.Option(False, "--no-archive", help="不将本次金十雷达 Decision 打分落盘归档"),
+) -> None:
+    """运行黄金宏观全天候 + 金十 MCP 跨资产/日历 + Gemini Decision 1 实时雷达。"""
+    from cairn.data.tushare import MacroDataStore
+    from cairn.service.ai_service import AiService
+    from cairn.service.gold_radar_service import GoldRadarService
+
+    settings, state_db, store, auth_svc, _ = _load_runtime()
+    macro_store = MacroDataStore(settings.cairn_data_dir, market_store=store)
+    ai_svc = AiService.from_auth_service(auth_svc)
+    jin10_svc = Jin10Service(auth_service=auth_svc, state_db=state_db)
+    svc = GoldRadarService(
+        store=store,
+        macro_store=macro_store,
+        ai_service=ai_svc,
+        jin10_service=jin10_svc,
+    )
+
+    async def _run() -> tuple[dict[str, Any] | None, dict[str, Any]]:
+        ref = await svc.refresh_gold_archive() if refresh else None
+        rad = await svc.scan_live_radar(symbol=symbol, archive_jin10_decision=not no_archive)
+        return ref, rad
+
+    ref_res, rad = asyncio.run(_run())
+    if ref_res:
+        console.print(
+            f"[bold cyan]FRED / FOMC 增量归档完成[/bold cyan] | "
+            f"FRED更新: {ref_res['fred'].get('updated')} | "
+            f"FOMC新增: {ref_res['fomc_statements'].get('added')} (累计 {ref_res['fomc_statements'].get('total')}) | "
+            f"Decision新打分: {ref_res['fomc_decisions'].get('scored')}"
+        )
+
+    snap = rad.get("strategy_snapshot") or {}
+    if snap.get("ok"):
+        console.print(
+            f"[bold gold1]{snap['symbol']}[/bold gold1] ({snap['latest_date']} 收 {snap['latest_close']:.2f}) | "
+            f"黄金宏观全天候目标仓位: [bold]{snap['target_weight_pct']:.1f}%[/bold]"
+        )
+        ls = snap.get("last_signal")
+        if ls:
+            console.print(f"  最近调仓: {ls['date']} {ls['side']} @{ls['price']} · {ls['reason']}")
+    else:
+        console.print(f"[red]策略评估跳过[/red]: {snap.get('error')}")
+
+    j10 = rad.get("jin10") or {}
+    if j10.get("ready"):
+        ca = j10.get("cross_asset") or {}
+        console.print(
+            f"[bold cyan]金十 24h 跨资产雷达[/bold cyan]: "
+            f"XAUUSD={ca.get('xauusd')} ({ca.get('xauusd_pct')}%) | "
+            f"XAGUSD={ca.get('xagusd')} ({ca.get('xagusd_pct')}%) | "
+            f"金银比={ca.get('gold_silver_ratio')} | "
+            f"合成DXY日变动={ca.get('synth_dxy_change_pct')}% | "
+            f"WTI={ca.get('usoil')} | "
+            f"本周待发高星事件={len(j10.get('upcoming_high_impact') or [])}条"
+        )
+    dec = rad.get("live_decision")
+    if dec:
+        console.print(
+            f"[bold magenta]Gemini Decision 1 实时消息面打分[/bold magenta] ({dec['date']}): "
+            f"鹰鸽分={dec['hawk_dove_score']:.2f}/4 | 利多黄金={dec['is_dovish_for_gold']:.2f} | "
+            f"加息风险={dec['rate_hike_risk']:.2f} | 宽松信号={dec['easing_signal']:.2f} | "
+            f"边际转鸽={dec['turned_more_dovish']:.2f} | 边际转鹰={dec['turned_more_hawkish']:.2f} | "
+            f"地缘避险={dec['geopolitical_tail_risk']:.2f} (in={dec['input_tokens']} tok, out=0)"
+        )
 
 
 @weixin_app.command("status")
@@ -3092,6 +3185,224 @@ def factor_sync_us_cmd(
         f"[bold green]✓ 美股研究归档同步完成[/bold green] · 耗时 {res['elapsed_seconds']}s · "
         f"请求 {res['requests']} 次 · 限频退避 {res['rate_limit_hits']} 次"
     )
+
+
+# ---------------------------------------------------------------------------
+# Jin10 Financial Data MCP Commands (`cairn jin10 ...`)
+# ---------------------------------------------------------------------------
+
+
+def _build_jin10_service() -> Jin10Service:
+    settings, state_db, _, auth_svc, _ = _load_runtime()
+    ops_db = OpsLogDatabase(settings.cairn_data_dir / "cairn_ops.sqlite")
+    return Jin10Service(auth_service=auth_svc, state_db=state_db, ops_log=ops_db)
+
+
+@jin10_app.command("status")
+def jin10_status() -> None:
+    """查看金十数据 MCP 配置状态与今日各工具配额使用情况（北京时间自然日）。"""
+    svc = _build_jin10_service()
+    st = svc.get_status()
+    badge = "[bold green]就绪[/bold green]" if st["ready"] else "[bold yellow]未就绪[/bold yellow]"
+    console.print(
+        f"金十数据 MCP: {badge} | 开关={'启用' if st['enabled'] else '停用'} | "
+        f"Token={st['token_hint'] or '(未配置)'} | 协议={st['protocol_version']} | "
+        f"北京时间={st['day_cst']} | 今日总调用={st['total_calls_today']}"
+    )
+    table = Table(title=f"金十 MCP 每日工具配额（{st['day_cst']}，官方上限 {st['official_limit_per_tool']}/日）")
+    table.add_column("工具名称", style="cyan")
+    table.add_column("已用", justify="right")
+    table.add_column("本地安全上限", justify="right")
+    table.add_column("剩余", justify="right", style="green")
+    table.add_column("最近调用 (UTC)", style="dim")
+    for row in st["tools_quota"]:
+        table.add_row(
+            row["tool"],
+            str(row["used"]),
+            str(row["budget"]),
+            str(row["remaining"]),
+            str(row["last_called_at"] or "—")[:19],
+        )
+    console.print(table)
+
+
+@jin10_app.command("config")
+def jin10_config(
+    token: Optional[str] = typer.Option(None, "--token", help="写入 JIN10_MCP_TOKEN 到 ~/.cairn/.env"),
+    url: Optional[str] = typer.Option(None, "--url", help="MCP Server URL"),
+    enable: Optional[bool] = typer.Option(None, "--enable/--disable", help="启用或停用金十数据 MCP"),
+    budget: Optional[int] = typer.Option(None, "--budget", help="单工具每日安全上限 (10~1500)"),
+) -> None:
+    """配置并热保存金十数据 MCP 参数到 ~/.cairn/.env。"""
+    svc = _build_jin10_service()
+    try:
+        st = svc.update_config(enabled=enable, token=token, server_url=url, daily_budget=budget)
+    except ValueError as exc:
+        console.print(f"[bold red]✗ 配置失败:[/bold red] {exc}")
+        raise typer.Exit(code=1) from exc
+    console.print(
+        f"[bold green]✓ 已更新金十 MCP 配置[/bold green] · 开关={'启用' if st['enabled'] else '停用'} · "
+        f"Token={st['token_hint'] or '(未配置)'} · 上限={st['daily_budget_per_tool']}/日"
+    )
+
+
+@jin10_app.command("test")
+def jin10_test() -> None:
+    """测试金十 MCP 标准协议握手（initialize -> notifications/initialized -> quote://codes，不耗工具日配额）。"""
+    svc = _build_jin10_service()
+    try:
+        res = asyncio.run(svc.test_connection())
+    except Exception as exc:
+        console.print(f"[bold red]✗ 连通测试失败:[/bold red] {exc}")
+        raise typer.Exit(code=1) from exc
+    info = res.get("server_info") or {}
+    console.print(
+        f"[bold green]✓ 金十 MCP 连通正常[/bold green] · {info.get('title') or info.get('name')} v{info.get('version', '')} · "
+        f"协议={res['protocol_version']} · 工具={res['tools_count']} 个 · "
+        f"品种={res['quote_codes_count']} 个 · 耗时={res['latency_ms']}ms"
+    )
+
+
+@jin10_app.command("flash")
+def jin10_flash(
+    keyword: Optional[str] = typer.Option(None, "--keyword", "-k", help="按关键词搜索快讯（最多150条）"),
+    limit: int = typer.Option(15, "--limit", "-n", min=1, max=150, help="显示条数"),
+) -> None:
+    """查看金十 7x24 实时财经快讯或按关键词检索。"""
+    svc = _build_jin10_service()
+    try:
+        res = asyncio.run(svc.search_flash(keyword) if keyword else svc.list_flash())
+    except Exception as exc:
+        console.print(f"[bold red]✗ 获取快讯失败:[/bold red] {exc}")
+        raise typer.Exit(code=1) from exc
+    items = (res.get("items") or [])[:limit]
+    title = f"金十快讯搜索「{keyword}」({len(items)}/{len(res.get('items') or [])})" if keyword else f"金十 7x24 最新快讯 ({len(items)})"
+    table = Table(title=title, show_lines=True)
+    table.add_column("时间", style="cyan", width=19)
+    table.add_column("内容", style="white")
+    for it in items:
+        table.add_row(str(it.get("time") or "")[:19].replace("T", " "), str(it.get("content") or ""))
+    console.print(table)
+
+
+@jin10_app.command("news")
+def jin10_news(
+    keyword: Optional[str] = typer.Option(None, "--keyword", "-k", help="按关键词搜索深度文章"),
+    news_id: Optional[str] = typer.Option(None, "--id", help="查看指定文章 ID 的完整正文"),
+    limit: int = typer.Option(10, "--limit", "-n", min=1, max=50),
+) -> None:
+    """浏览、搜索或阅读金十深度财经文章。"""
+    svc = _build_jin10_service()
+    try:
+        if news_id:
+            art = asyncio.run(svc.get_news(news_id))
+            console.print(f"[bold cyan]{art['title']}[/bold cyan]")
+            console.print(f"[dim]{art['time']} · ID={art['id']} · {art['url']}[/dim]\n")
+            if art.get("introduction"):
+                console.print(f"[italic]{art['introduction']}[/italic]\n")
+            console.print(art.get("content") or "")
+            return
+        res = asyncio.run(svc.search_news(keyword) if keyword else svc.list_news())
+    except Exception as exc:
+        console.print(f"[bold red]✗ 获取文章失败:[/bold red] {exc}")
+        raise typer.Exit(code=1) from exc
+    items = (res.get("items") or [])[:limit]
+    table = Table(title=f"金十深度资讯{' · ' + keyword if keyword else ''}", show_lines=True)
+    table.add_column("ID", style="cyan", width=8)
+    table.add_column("发布时间", style="dim", width=19)
+    table.add_column("标题与摘要")
+    for it in items:
+        body = f"[bold]{it.get('title', '')}[/bold]\n[dim]{it.get('introduction', '')}[/dim]"
+        table.add_row(str(it.get("id", "")), str(it.get("time", ""))[:19].replace("T", " "), body)
+    console.print(table)
+
+
+@jin10_app.command("calendar")
+def jin10_calendar(
+    min_star: int = typer.Option(3, "--min-star", "-s", min=1, max=5, help="最低星级重要度（默认 3 星）"),
+    date_filter: Optional[str] = typer.Option(None, "--date", "-d", help="过滤日期 YYYY-MM-DD"),
+    upcoming: bool = typer.Option(False, "--upcoming", help="仅看本周待公布指标"),
+    keyword: Optional[str] = typer.Option(None, "--keyword", "-k", help="指标名称关键词"),
+) -> None:
+    """查看本周全球宏观财经日历。"""
+    svc = _build_jin10_service()
+    try:
+        res = asyncio.run(
+            svc.get_calendar(
+                min_star=min_star,
+                date_filter=date_filter,
+                keyword=keyword,
+                upcoming_only=upcoming,
+            )
+        )
+    except Exception as exc:
+        console.print(f"[bold red]✗ 获取财经日历失败:[/bold red] {exc}")
+        raise typer.Exit(code=1) from exc
+    table = Table(
+        title=f"金十本周财经日历（筛选 {res['filtered_count']}/{res['total_week_count']} 条 · >=3星 {res['high_impact_count']} 条）"
+    )
+    table.add_column("公布时间", style="cyan", width=16)
+    table.add_column("星级", justify="center", width=6)
+    table.add_column("指标名称")
+    table.add_column("前值", justify="right")
+    table.add_column("预期", justify="right")
+    table.add_column("公布", justify="right", style="bold")
+    table.add_column("影响", width=10)
+    for it in res["items"]:
+        stars = "★" * int(it.get("star") or 1)
+        table.add_row(
+            str(it.get("pub_time") or ""),
+            f"[yellow]{stars}[/yellow]",
+            str(it.get("title") or ""),
+            str(it.get("previous") if it.get("previous") is not None else "—"),
+            str(it.get("consensus") if it.get("consensus") is not None else "—"),
+            str(it.get("actual") if it.get("actual") is not None else "待公布"),
+            str(it.get("affect_txt") or "—"),
+        )
+    console.print(table)
+
+
+@jin10_app.command("quote")
+def jin10_quote(
+    code: str = typer.Argument(..., help="金十品种代码，如 XAUUSD / USOIL / USDCNH / 000300"),
+) -> None:
+    """查询金十宏观/商品/外汇/股指实时行情。"""
+    svc = _build_jin10_service()
+    try:
+        q = asyncio.run(svc.get_quote(code))
+    except Exception as exc:
+        console.print(f"[bold red]✗ 查询行情失败:[/bold red] {exc}")
+        raise typer.Exit(code=1) from exc
+    pct = q.get("ups_percent")
+    color = "green" if (pct or 0) >= 0 else "red"
+    console.print(
+        f"[bold]{q['code']}[/bold] {q['name']}  最新 [bold {color}]{q['close']}[/bold {color}] "
+        f"([{color}]{q['ups_price']} / {pct}%[/{color}])  "
+        f"开 {q['open']} · 高 {q['high']} · 低 {q['low']} · 量 {q['volume']} · {q['time']}"
+    )
+
+
+@jin10_app.command("codes")
+def jin10_codes(
+    group: Optional[str] = typer.Option(None, "--group", "-g", help="过滤分类: commodities | fx | indices | bank_metals"),
+) -> None:
+    """列出金十支持查询的 97 个宏观/大宗/外汇/股指代码。"""
+    svc = _build_jin10_service()
+    try:
+        res = asyncio.run(svc.get_codes())
+    except Exception as exc:
+        console.print(f"[bold red]✗ 获取品种列表失败:[/bold red] {exc}")
+        raise typer.Exit(code=1) from exc
+    rows = res["codes"]
+    if group:
+        rows = [r for r in rows if r["group"] == group.strip().lower()]
+    table = Table(title=f"金十支持行情品种 ({len(rows)}/{res['total']})")
+    table.add_column("代码", style="cyan")
+    table.add_column("名称")
+    table.add_column("分类", style="dim")
+    for r in rows:
+        table.add_row(r["code"], r["name"], r["group"])
+    console.print(table)
 
 
 if __name__ == "__main__":

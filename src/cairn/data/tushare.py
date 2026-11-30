@@ -1688,6 +1688,113 @@ class MacroDataStore:
             "credit_ratio_mom60_by_date": credit_mom60,
         }
 
+    def get_gold_macro_bundle(self) -> dict[str, Any]:
+        """Build strictly point-in-time Gold macro + Gemini Decisions API bundle (0 API calls).
+
+        Extends `get_us_macro_bundle()` with:
+        - `y2_minus_dff_by_date`: 2Y Treasury - Effective Fed Funds Rate (DFF lagged 1 day for zero look-ahead)
+        - `dt5yifr_60d_by_date`: 5Y5Y Forward Inflation Expectation 60-trading-day change (pp)
+        - `dbe10_60d_by_date`: 10Y Breakeven Inflation 60-trading-day change (graceful fallback when FRED absent)
+        - `decisions_by_date`: Point-in-time Gemini Decision 1 scores keyed by `YYYY-MM-DD`
+          (combining official FOMC statement decisions and high-impact Jin10 macro radar decisions)
+        """
+        from bisect import bisect_right
+
+        base = self.get_us_macro_bundle()
+
+        def _fmt8(raw_d: Any) -> str | None:
+            s = str(raw_d or "").replace("-", "").strip()[:8]
+            if len(s) != 8 or not s.isdigit():
+                return None
+            return f"{s[:4]}-{s[4:6]}-{s[6:8]}"
+
+        # 1. 2Y Treasury - Effective Fed Funds Rate (strictly lagging DFF by +1 calendar day)
+        tycr = self.read_table("macro", "US_TYCR")
+        dff_df = self.read_table("macro", "US_FRED_DFF")
+        y2_minus_dff: dict[str, float] = {}
+        if tycr is not None and not tycr.is_empty() and dff_df is not None and not dff_df.is_empty():
+            dff_pairs: list[tuple[str, float]] = []
+            for r in dff_df.sort("date").iter_rows(named=True):
+                d_iso = _fmt8(r.get("date"))
+                v = r.get("value")
+                if d_iso and v is not None:
+                    try:
+                        eff_d = (datetime.strptime(d_iso, "%Y-%m-%d") + timedelta(days=1)).strftime("%Y-%m-%d")
+                        dff_pairs.append((eff_d, float(v)))
+                    except ValueError:
+                        continue
+            if dff_pairs:
+                dff_dates = [p[0] for p in dff_pairs]
+                dff_vals = [p[1] for p in dff_pairs]
+                d_col = "date" if "date" in tycr.columns else "trade_date"
+                for r in tycr.sort(d_col).iter_rows(named=True):
+                    d_iso = _fmt8(r.get(d_col))
+                    v2 = r.get("y2")
+                    if d_iso and v2 is not None:
+                        pos = bisect_right(dff_dates, d_iso) - 1
+                        if pos >= 0:
+                            y2_minus_dff[d_iso] = round(float(v2) - dff_vals[pos], 4)
+
+        # 2. 5Y5Y Forward Inflation Expectation 60-trading-day change
+        t5_df = self.read_table("macro", "US_FRED_T5YIFR")
+        dt5yifr_60d: dict[str, float] = {}
+        if t5_df is not None and not t5_df.is_empty():
+            t5_hist: list[tuple[str, float]] = []
+            for r in t5_df.sort("date").iter_rows(named=True):
+                d_iso = _fmt8(r.get("date"))
+                v = r.get("value")
+                if d_iso and v is not None:
+                    t5_hist.append((d_iso, float(v)))
+                    if len(t5_hist) > 60:
+                        dt5yifr_60d[d_iso] = round(t5_hist[-1][1] - t5_hist[-61][1], 4)
+
+        # 3. 10Y Breakeven Inflation 60-trading-day change (offline Tushare fallback)
+        be10 = base.get("breakeven10_by_date") or {}
+        be_dates = sorted(be10.keys())
+        dbe10_60d: dict[str, float] = {}
+        for i in range(60, len(be_dates)):
+            dbe10_60d[be_dates[i]] = round(be10[be_dates[i]] - be10[be_dates[i - 60]], 4)
+
+        # 4. Point-in-time Gemini Decision 1 scores (FOMC statements + archived Jin10 high-impact events)
+        decisions_by_date: dict[str, dict[str, Any]] = {}
+        dec_df = self.read_table("macro", "US_GOLD_DECISIONS")
+        if dec_df is not None and not dec_df.is_empty():
+            for r in dec_df.sort("date").iter_rows(named=True):
+                d_iso = _fmt8(r.get("date"))
+                if not d_iso:
+                    continue
+                decisions_by_date[d_iso] = {
+                    "date": d_iso,
+                    "source": str(r.get("source") or "fomc"),
+                    "hawk_dove_score": float(r["hawk_dove_score"]) if r.get("hawk_dove_score") is not None else 2.0,
+                    "marginal_shift_score": (
+                        float(r["marginal_shift_score"]) if r.get("marginal_shift_score") is not None else 2.0
+                    ),
+                    "is_dovish_for_gold": (
+                        float(r["is_dovish_for_gold"]) if r.get("is_dovish_for_gold") is not None else 0.5
+                    ),
+                    "rate_hike_risk": float(r["rate_hike_risk"]) if r.get("rate_hike_risk") is not None else 0.0,
+                    "easing_signal": float(r["easing_signal"]) if r.get("easing_signal") is not None else 0.0,
+                    "inflation_alarm": float(r["inflation_alarm"]) if r.get("inflation_alarm") is not None else 0.0,
+                    "turned_more_dovish": (
+                        float(r["turned_more_dovish"]) if r.get("turned_more_dovish") is not None else 0.0
+                    ),
+                    "turned_more_hawkish": (
+                        float(r["turned_more_hawkish"]) if r.get("turned_more_hawkish") is not None else 0.0
+                    ),
+                    "geopolitical_tail_risk": (
+                        float(r["geopolitical_tail_risk"]) if r.get("geopolitical_tail_risk") is not None else 0.0
+                    ),
+                }
+
+        return {
+            **base,
+            "y2_minus_dff_by_date": y2_minus_dff,
+            "dt5yifr_60d_by_date": dt5yifr_60d,
+            "dbe10_60d_by_date": dbe10_60d,
+            "decisions_by_date": decisions_by_date,
+        }
+
 
 # ---------------------------------------------------------------------------
 # Cache-First Tushare Single-Symbol Syncer & Resumable Archive Engine

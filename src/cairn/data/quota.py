@@ -10,8 +10,11 @@ from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from cairn.core.models import CorpAction, SecurityStatic, Signal
+
+BEIJING_TZ = ZoneInfo("Asia/Shanghai")
 
 
 class QuotaBudgetExceededError(RuntimeError):
@@ -180,8 +183,94 @@ class StateDatabase:
                     enabled INTEGER NOT NULL DEFAULT 1,
                     updated_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS provider_daily_quota (
+                    provider TEXT NOT NULL,
+                    tool_name TEXT NOT NULL,
+                    day_cst TEXT NOT NULL,
+                    call_count INTEGER NOT NULL DEFAULT 0,
+                    last_called_at TEXT NOT NULL,
+                    PRIMARY KEY (provider, tool_name, day_cst)
+                );
                 """
             )
+
+    # --- Daily Per-Provider Tool Quota Ledger (Asia/Shanghai calendar day) ---
+
+    @staticmethod
+    def current_beijing_day(now: datetime | None = None) -> str:
+        dt = now or datetime.now(timezone.utc)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(BEIJING_TZ).strftime("%Y-%m-%d")
+
+    def get_provider_daily_quota(
+        self,
+        provider: str,
+        *,
+        day_cst: str | None = None,
+    ) -> dict[str, dict[str, Any]]:
+        """Return `{tool_name: {used, last_called_at}}` for the given Beijing calendar day."""
+        day_key = day_cst or self.current_beijing_day()
+        prov = provider.strip().lower()
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT tool_name, call_count, last_called_at
+                FROM provider_daily_quota
+                WHERE provider = ? AND day_cst = ?
+                ORDER BY tool_name ASC
+                """,
+                (prov, day_key),
+            ).fetchall()
+        return {
+            str(r["tool_name"]): {
+                "used": int(r["call_count"]),
+                "last_called_at": str(r["last_called_at"]),
+            }
+            for r in rows
+        }
+
+    def record_provider_tool_call(
+        self,
+        provider: str,
+        tool_name: str,
+        *,
+        budget: int,
+        day_cst: str | None = None,
+    ) -> int:
+        """Reserve and record one daily tool call; raises `QuotaBudgetExceededError` if at budget."""
+        day_key = day_cst or self.current_beijing_day()
+        prov = provider.strip().lower()
+        tool = tool_name.strip()
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT call_count
+                FROM provider_daily_quota
+                WHERE provider = ? AND tool_name = ? AND day_cst = ?
+                """,
+                (prov, tool, day_key),
+            ).fetchone()
+            used = int(row["call_count"]) if row else 0
+            if budget > 0 and used >= budget:
+                raise QuotaBudgetExceededError(
+                    f"Provider '{prov}' tool '{tool}' reached daily budget ({used}/{budget}) "
+                    f"for Beijing date {day_key}."
+                )
+            next_count = used + 1
+            conn.execute(
+                """
+                INSERT INTO provider_daily_quota (provider, tool_name, day_cst, call_count, last_called_at)
+                VALUES (?, ?, ?, 1, ?)
+                ON CONFLICT(provider, tool_name, day_cst) DO UPDATE SET
+                    call_count = call_count + 1,
+                    last_called_at = excluded.last_called_at
+                """,
+                (prov, tool, day_key, now_iso),
+            )
+            return next_count
 
     # --- Quota Ledger ---
 

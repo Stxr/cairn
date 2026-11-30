@@ -82,6 +82,30 @@ class GlobalAssetSpec:
     tencent_symbol: str | None = None
     sina_quote: str | None = None
     sina_kline: str | None = None  # Prefix: fut:<sym> | fx:<sym> | us:<sym> | cn:<sym>
+    jin10_code: str | None = None  # Optional Jin10 MCP quote code for cross-provider fallback
+
+
+GLOBAL_ASSET_JIN10_MAP: dict[str, str] = {
+    "SZZS": "000001",
+    "SZCZ": "399001",
+    "CYBZ": "399006",
+    "HS300": "000300",
+    "HSI": "HSI",
+    "SPX": "SPX",
+    "DJI": "DJI",
+    "N225": "N225",
+    "KOSPI": "KS11",
+    "GDAXI": "GDAXI",
+    "FTSE": "FTSE",
+    "XAU": "XAUUSD",
+    "XAG": "XAGUSD",
+    "CL": "USOIL",
+    "BRENT": "UKOIL",
+    "USDCNH": "USDCNH",
+    "USDHKD": "USDHKD",
+    "USDJPY": "USDJPY",
+    "EURUSD": "EURUSD",
+}
 
 
 GLOBAL_MARKET_GROUPS: tuple[dict[str, str], ...] = (
@@ -665,6 +689,7 @@ class GlobalMarketService:
         eastmoney_cooldown_seconds: float = 300.0,
         http_client: httpx.AsyncClient | None = None,
         ops_log: OpsLogDatabase | None = None,
+        jin10_service: Any | None = None,
     ) -> None:
         self._quote_ttl = quote_ttl_seconds
         self._daily_ttl = daily_history_ttl_seconds
@@ -672,6 +697,7 @@ class GlobalMarketService:
         self._cooldown_seconds = eastmoney_cooldown_seconds
         self._external_client = http_client
         self._ops_log = ops_log
+        self._jin10_service = jin10_service
 
         self._quote_cache: tuple[float, dict[str, dict[str, Any]]] | None = None
         self._quote_lock = asyncio.Lock()
@@ -1269,6 +1295,43 @@ class GlobalMarketService:
         await asyncio.gather(*(_one(a) for a in GLOBAL_MARKET_ASSETS))
         return by_secid
 
+    async def _fetch_live_quotes_jin10(self) -> dict[str, dict[str, Any]]:
+        """Cross-provider live quote fallback via Jin10 MCP for mapped indices/commodities/FX."""
+        svc = self._jin10_service
+        if svc is None or not svc.is_ready():
+            return {}
+        code_to_spec: dict[str, GlobalAssetSpec] = {}
+        for spec in GLOBAL_MARKET_ASSETS:
+            jcode = spec.jin10_code or GLOBAL_ASSET_JIN10_MAP.get(spec.id)
+            if jcode:
+                code_to_spec[jcode.upper()] = spec
+        if not code_to_spec:
+            return {}
+        try:
+            quotes = await svc.get_quotes_batch(list(code_to_spec.keys()))
+        except Exception:
+            return {}
+        by_secid: dict[str, dict[str, Any]] = {}
+        for q in quotes:
+            jcode = str(q.get("code") or "").upper()
+            spec = code_to_spec.get(jcode)
+            price = _safe_float(q.get("close"))
+            if spec is None or price is None:
+                continue
+            chg = _safe_float(q.get("ups_price"))
+            chg_pct = _safe_float(q.get("ups_percent"))
+            prev_close = (price - chg) if chg is not None else None
+            by_secid[spec.secid] = {
+                "price": price,
+                "change": round(chg, spec.decimals + 1) if chg is not None else None,
+                "change_pct": round(chg_pct, 2) if chg_pct is not None else None,
+                "high": _safe_float(q.get("high")),
+                "low": _safe_float(q.get("low")),
+                "open": _safe_float(q.get("open")),
+                "prev_close": round(prev_close, spec.decimals + 1) if prev_close is not None else None,
+            }
+        return by_secid
+
     async def _fetch_live_quotes(self, force_refresh: bool = False) -> dict[str, dict[str, Any]]:
         now = time.monotonic()
         if not force_refresh and self._quote_cache and (now - self._quote_cache[0]) < self._quote_ttl:
@@ -1339,6 +1402,13 @@ class GlobalMarketService:
                     self._last_quote_source = "yahoo"
                     self._quote_cache = (time.monotonic(), fallback_yf)
                     return fallback_yf
+
+                # Tier 4.5: Jin10 MCP cross-provider fallback (zero quota consumed when Tiers 1-4 succeed)
+                fallback_jin10 = await self._fetch_live_quotes_jin10()
+                if fallback_jin10:
+                    self._last_quote_source = "jin10_mcp"
+                    self._quote_cache = (time.monotonic(), fallback_jin10)
+                    return fallback_jin10
 
                 # Tier 5: Stale cache fallback before failing
                 if self._quote_cache and self._quote_cache[1]:

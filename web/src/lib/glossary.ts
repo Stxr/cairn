@@ -156,6 +156,24 @@ export const STRATEGY_GLOSSARY: Record<string, HelpEntry> = {
     ],
     tip: "建议用于美股宽基 ETF（SPY.US / QQQ.US）日线回测，避免在高波动小盘股上过度解读宏观利率信号。",
   },
+  gold_macro_all_weather: {
+    title: "黄金五维宏观+Decision全天候",
+    subtitle: "gold_macro_all_weather",
+    badge: "黄金宏观 · Decision融合",
+    summary:
+      "专为美股黄金 ETF（GLD.US）及跨境黄金设计的零未来函数宏观全天候策略：美联储短端斜率/2Y-DFF 转向信号 + 2Y 利率冲击 + 10Y-2Y 熊平防护 + 5Y5Y 远期通胀逼鹰防护 + 右侧 MA60 与 RV20 波动率过热刹车 + Gemini Decision 1 鹰鸽概率修正（Overlay ±20%）。",
+    sections: [
+      {
+        label: "宏观底盘 + 消息面修正如何配合",
+        text: "前四维美债与通胀支柱 + MA60 负责 75%~80% 的慢变量仓位底盘；当 20 日年化波动率超过 24% 时触发过热刹车防抛物线见顶；Gemini Decision 1 根据 FOMC 官方声明与金十雷达的边际转鹰/转鸽概率叠加 ±20% 修正。",
+      },
+      {
+        label: "优雅降级机制",
+        text: "无 FRED 数据时自动退回本地 10Y 盈亏平衡通胀；无 Decision 缓存或将修正设为 0 时自动退化为纯宏观+技术模型。",
+      },
+    ],
+    tip: "最推荐用于 GLD.US 日线回测与盘后监控；空仓资金可停泊于短债 ETF（如 SGOV）进一步增厚夏普。",
+  },
   cross_asset_rotation: {
     title: "跨资产 ETF 抗溢价动量轮动",
     subtitle: "cross_asset_rotation",

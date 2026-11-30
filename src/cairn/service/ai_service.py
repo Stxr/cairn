@@ -104,6 +104,8 @@ class LLMProvider(ABC):
 # ---------------------------------------------------------------------------
 
 GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta"
+GEMINI_DECISIONS_URL = f"{GEMINI_API_BASE}/decisions"
+GEMINI_DECISION_MODEL = "gemini-decision-1"
 GEMINI_DEFAULT_MODEL = "gemini-4-neon"
 GEMINI_SUGGESTED_MODELS = [
     "gemini-4-neon",
@@ -278,6 +280,58 @@ class GeminiProvider(LLMProvider):
             if resp.status_code != 200:
                 raise RuntimeError(f"Gemini API HTTP {resp.status_code}: {resp.text[:300]}")
             return self._extract_text(resp.json())
+
+    def decide_sync(
+        self,
+        input_text: str,
+        questions: dict[str, dict[str, Any]],
+        *,
+        model: str = GEMINI_DECISION_MODEL,
+    ) -> dict[str, Any]:
+        """Call Google Gemini Decisions API (`v1beta/decisions`) synchronously (0 output tokens)."""
+        api_key = self._api_key()
+        if not api_key:
+            raise RuntimeError(self.missing_config_hint())
+        payload = {
+            "model": model or GEMINI_DECISION_MODEL,
+            "input": input_text,
+            "questions": questions,
+        }
+        with httpx.Client(timeout=self.timeout_seconds) as client:
+            resp = client.post(
+                GEMINI_DECISIONS_URL,
+                headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
+                json=payload,
+            )
+            if resp.status_code != 200:
+                raise RuntimeError(f"Gemini Decisions API HTTP {resp.status_code}: {resp.text[:300]}")
+            return resp.json()
+
+    async def decide_async(
+        self,
+        input_text: str,
+        questions: dict[str, dict[str, Any]],
+        *,
+        model: str = GEMINI_DECISION_MODEL,
+    ) -> dict[str, Any]:
+        """Call Google Gemini Decisions API (`v1beta/decisions`) asynchronously (0 output tokens)."""
+        api_key = self._api_key()
+        if not api_key:
+            raise RuntimeError(self.missing_config_hint())
+        payload = {
+            "model": model or GEMINI_DECISION_MODEL,
+            "input": input_text,
+            "questions": questions,
+        }
+        async with httpx.AsyncClient(timeout=self.timeout_seconds) as client:
+            resp = await client.post(
+                GEMINI_DECISIONS_URL,
+                headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
+                json=payload,
+            )
+            if resp.status_code != 200:
+                raise RuntimeError(f"Gemini Decisions API HTTP {resp.status_code}: {resp.text[:300]}")
+            return resp.json()
 
 
 def build_llm_provider(auth_service: AuthService, provider_id: str | None = None) -> LLMProvider:
@@ -896,6 +950,7 @@ class AiService:
         news: list[dict[str, Any]],
         topics: list[dict[str, Any]],
         market_temperatures: dict[str, dict[str, Any]],
+        macro_context: dict[str, Any] | None = None,
         model: str | None = None,
         thinking_level: str | None = None,
         lot_size: int | None = None,
@@ -972,8 +1027,17 @@ class AiService:
             else "本地内置策略自动回测验证: 暂无足够K线执行回测\n"
         )
 
+        macro_cal = list((macro_context or {}).get("high_impact_calendar") or [])[:10]
+        macro_flashes = list((macro_context or {}).get("latest_flashes") or [])[:8]
+        jin10_section = ""
+        if macro_cal or macro_flashes:
+            jin10_section = (
+                f"金十本周高重要度(>=3星)财经日历({len(macro_cal)}条): {json.dumps(macro_cal, ensure_ascii=False)}\n"
+                f"金十7x24最新宏观快讯({len(macro_flashes)}条): {json.dumps(macro_flashes, ensure_ascii=False)}\n"
+            )
+
         prompt = (
-            "你是 Cairn 叠石量化的首席 AI 量价与资讯投研分析师。请综合以下「量价技术数据 + 本地策略真实回测表现 + 长桥实时资讯 + 社区讨论 + 市场温度」，"
+            "你是 Cairn 叠石量化的首席 AI 量价与资讯投研分析师。请综合以下「量价技术数据 + 本地策略真实回测表现 + 长桥实时资讯 + 社区讨论 + 市场温度 + 金十宏观快讯与财经日历」，"
             "输出一份专业、客观、可落地的中文量化研判 JSON（严禁输出免责套话或 Markdown 代码块，仅输出合法 JSON）。\n\n"
             f"标的: {symbol} | K线周期: {period}\n"
             f"量价指标快照: {json.dumps(vp_snapshot, ensure_ascii=False)}\n"
@@ -981,7 +1045,8 @@ class AiService:
             f"{bt_section}"
             f"长桥最新个股资讯({len(compact_news)}条): {json.dumps(compact_news, ensure_ascii=False)}\n"
             f"长桥社区讨论({len(compact_topics)}条): {json.dumps(compact_topics, ensure_ascii=False)}\n"
-            f"三地市场温度: {json.dumps(market_temperatures, ensure_ascii=False)}\n\n"
+            f"三地市场温度: {json.dumps(market_temperatures, ensure_ascii=False)}\n"
+            f"{jin10_section}\n"
             "请严格按以下 JSON 结构返回：\n"
             "{\n"
             '  "verdict": "BULLISH" | "CAUTIOUSLY_BULLISH" | "NEUTRAL" | "CAUTIOUSLY_BEARISH" | "BEARISH",\n'
@@ -1058,4 +1123,6 @@ class AiService:
             "backtest_verification": bt_report,
             "news_used": len(compact_news),
             "topics_used": len(compact_topics),
+            "jin10_calendar_used": len(macro_cal),
+            "jin10_flashes_used": len(macro_flashes),
         }

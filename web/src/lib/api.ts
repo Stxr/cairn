@@ -21,6 +21,16 @@ import type {
   GlobalMarketKlineResponse,
   GlobalMarketSnapshotResponse,
   GridSearchResponse,
+  Jin10CalendarResponse,
+  Jin10CodesResponse,
+  Jin10FlashResponse,
+  Jin10KlineResponse,
+  Jin10NewsDetailResponse,
+  Jin10NewsResponse,
+  Jin10QuoteItem,
+  Jin10QuotesBatchResponse,
+  Jin10StatusResponse,
+  Jin10TestResponse,
   MacroHistoryResponse,
   MacroSignalRunResponse,
   MacroSignalStatus,
@@ -628,6 +638,77 @@ export const api = {
       method: "POST",
       body: JSON.stringify(body),
     }),
+  getJin10Status: () => requestJson<Jin10StatusResponse>("/api/jin10/status"),
+  updateJin10Config: (body: {
+    enabled?: boolean;
+    token?: string;
+    server_url?: string;
+    daily_budget?: number;
+  }) =>
+    requestJson<Jin10StatusResponse>("/api/jin10/config", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  testJin10Connection: () =>
+    requestJson<Jin10TestResponse>("/api/jin10/test", { method: "POST" }),
+  getJin10Codes: (forceRefresh = false) =>
+    requestJson<Jin10CodesResponse>(`/api/jin10/codes?force_refresh=${forceRefresh ? "true" : "false"}`),
+  getJin10Quote: (code: string, forceRefresh = false) =>
+    requestJson<Jin10QuoteItem>(
+      `/api/jin10/quote?code=${encodeURIComponent(code)}&force_refresh=${forceRefresh ? "true" : "false"}`
+    ),
+  getJin10Quotes: (codes?: string[], forceRefresh = false) => {
+    const q = new URLSearchParams();
+    if (codes && codes.length > 0) q.set("codes", codes.join(","));
+    if (forceRefresh) q.set("force_refresh", "true");
+    const qs = q.toString();
+    return requestJson<Jin10QuotesBatchResponse>(`/api/jin10/quotes${qs ? `?${qs}` : ""}`);
+  },
+  getJin10Kline: (params: { code: string; time?: number; count?: number; forceRefresh?: boolean }) => {
+    const q = new URLSearchParams({
+      code: params.code,
+      count: String(params.count ?? 100),
+    });
+    if (params.time !== undefined) q.set("time", String(params.time));
+    if (params.forceRefresh) q.set("force_refresh", "true");
+    return requestJson<Jin10KlineResponse>(`/api/jin10/kline?${q.toString()}`);
+  },
+  getJin10Flash: (params?: { cursor?: string; keyword?: string; forceRefresh?: boolean }) => {
+    const q = new URLSearchParams();
+    if (params?.cursor) q.set("cursor", params.cursor);
+    if (params?.keyword) q.set("keyword", params.keyword);
+    if (params?.forceRefresh) q.set("force_refresh", "true");
+    const qs = q.toString();
+    return requestJson<Jin10FlashResponse>(`/api/jin10/flash${qs ? `?${qs}` : ""}`);
+  },
+  getJin10News: (params?: { cursor?: string; keyword?: string; forceRefresh?: boolean }) => {
+    const q = new URLSearchParams();
+    if (params?.cursor) q.set("cursor", params.cursor);
+    if (params?.keyword) q.set("keyword", params.keyword);
+    if (params?.forceRefresh) q.set("force_refresh", "true");
+    const qs = q.toString();
+    return requestJson<Jin10NewsResponse>(`/api/jin10/news${qs ? `?${qs}` : ""}`);
+  },
+  getJin10NewsDetail: (id: string, forceRefresh = false) =>
+    requestJson<Jin10NewsDetailResponse>(
+      `/api/jin10/news/${encodeURIComponent(id)}?force_refresh=${forceRefresh ? "true" : "false"}`
+    ),
+  getJin10Calendar: (params?: {
+    minStar?: number;
+    date?: string;
+    keyword?: string;
+    upcomingOnly?: boolean;
+    forceRefresh?: boolean;
+  }) => {
+    const q = new URLSearchParams();
+    if (params?.minStar) q.set("min_star", String(params.minStar));
+    if (params?.date) q.set("date", params.date);
+    if (params?.keyword) q.set("keyword", params.keyword);
+    if (params?.upcomingOnly) q.set("upcoming_only", "true");
+    if (params?.forceRefresh) q.set("force_refresh", "true");
+    const qs = q.toString();
+    return requestJson<Jin10CalendarResponse>(`/api/jin10/calendar${qs ? `?${qs}` : ""}`);
+  },
 };
 
 export function formatIsoShort(iso: string | null | undefined, tz?: string): string {

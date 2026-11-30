@@ -201,6 +201,13 @@ class TushareConfigUpdateRequest(BaseModel):
     enabled: bool = Field(..., description="是否启用 Tushare 数据源（关闭后自动回退 Longbridge + 动态前复权）")
 
 
+class Jin10ConfigUpdateRequest(BaseModel):
+    enabled: bool | None = Field(default=None, description="是否启用金十数据 MCP 服务")
+    token: str | None = Field(default=None, description="Bearer Token（留空保持不变，绝不回传明文）")
+    server_url: str | None = Field(default=None, description="MCP Server URL（默认 https://mcp.jin10.com/mcp）")
+    daily_budget: int | None = Field(default=None, ge=10, le=1500, description="单工具每日本地安全配额上限（官方上限 1500）")
+
+
 class WeixinQrStartRequest(BaseModel):
     force: bool = Field(default=False, description="是否强制刷新二维码")
 

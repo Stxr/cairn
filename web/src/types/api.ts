@@ -35,6 +35,8 @@ export interface AuthStatus {
   cn_hard_locked: boolean;
   tushare_enabled?: boolean;
   tushare_token_configured?: boolean;
+  jin10_enabled?: boolean;
+  jin10_token_configured?: boolean;
   oauth_flow: OAuthFlowStatus;
 }
 
@@ -513,6 +515,8 @@ export interface AiAnalysisResponse {
   backtest_verification?: AiBacktestVerification | null;
   news_used: number;
   topics_used: number;
+  jin10_calendar_used?: number;
+  jin10_flashes_used?: number;
   sync_info?: SyncInfo;
 }
 
@@ -1329,4 +1333,149 @@ export interface OpsScheduleUpdateResponse {
   schedules: OpsScheduleItem[];
   installed_count?: number;
   removed?: string[];
+}
+
+export interface Jin10ToolQuotaItem {
+  tool: string;
+  used: number;
+  budget: number;
+  official_limit: number;
+  remaining: number;
+  last_called_at: string | null;
+}
+
+export interface Jin10StatusResponse {
+  enabled: boolean;
+  configured: boolean;
+  ready: boolean;
+  server_url: string;
+  protocol_version: string;
+  token_hint: string;
+  day_cst: string;
+  daily_budget_per_tool: number;
+  official_limit_per_tool: number;
+  total_calls_today: number;
+  tools_quota: Jin10ToolQuotaItem[];
+}
+
+export interface Jin10TestResponse {
+  ok: boolean;
+  server_url: string;
+  protocol_version: string;
+  server_info: Record<string, unknown>;
+  tools_count: number;
+  tool_names: string[];
+  quote_codes_count: number;
+  latency_ms: number;
+  checked_at: string;
+}
+
+export interface Jin10CodeItem {
+  code: string;
+  name: string;
+  group: "commodities" | "fx" | "indices" | "bank_metals" | string;
+}
+
+export interface Jin10CodesResponse {
+  total: number;
+  groups: { id: string; label: string; count: number }[];
+  codes: Jin10CodeItem[];
+}
+
+export interface Jin10QuoteItem {
+  code: string;
+  name: string;
+  time: string;
+  open: number | null;
+  high: number | null;
+  low: number | null;
+  close: number | null;
+  volume: number;
+  ups_price: number | null;
+  ups_percent: number | null;
+}
+
+export interface Jin10QuotesBatchResponse {
+  fetched_at: string;
+  count: number;
+  items: Jin10QuoteItem[];
+}
+
+export interface Jin10KlineBar {
+  time: number;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume: number;
+}
+
+export interface Jin10KlineResponse {
+  code: string;
+  name: string;
+  period: string;
+  klines: Jin10KlineBar[];
+}
+
+export interface Jin10FlashItem {
+  time: string;
+  title?: string;
+  content: string;
+  url: string;
+}
+
+export interface Jin10FlashResponse {
+  mode: "list" | "search";
+  keyword?: string;
+  items: Jin10FlashItem[];
+  next_cursor: string;
+  has_more: boolean;
+}
+
+export interface Jin10NewsItem {
+  id: string;
+  title: string;
+  introduction: string;
+  time: string;
+  url: string;
+}
+
+export interface Jin10NewsResponse {
+  mode: "list" | "search";
+  keyword?: string;
+  items: Jin10NewsItem[];
+  next_cursor: string;
+  has_more: boolean;
+}
+
+export interface Jin10NewsDetailResponse {
+  id: string;
+  title: string;
+  introduction: string;
+  time: string;
+  url: string;
+  content: string;
+}
+
+export interface Jin10CalendarItem {
+  pub_time: string;
+  star: number;
+  title: string;
+  previous: string | null;
+  consensus: string | null;
+  actual: string | null;
+  revised: string | null;
+  affect_txt: string;
+  is_upcoming?: boolean;
+}
+
+export interface Jin10CalendarResponse {
+  fetched_at: string;
+  today_cst: string;
+  total_week_count: number;
+  filtered_count: number;
+  high_impact_count: number;
+  upcoming_high_impact_count: number;
+  dates: string[];
+  items: Jin10CalendarItem[];
 }
