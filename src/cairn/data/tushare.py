@@ -24,7 +24,7 @@ from zoneinfo import ZoneInfo
 import httpx
 import polars as pl
 
-from cairn.core.models import Bar, CorpAction, Market, Period, TradeSessionFilter
+from cairn.core.models import AdjustMode, Bar, CorpAction, Market, Period, TradeSessionFilter
 from cairn.data.quota import StateDatabase
 from cairn.data.storage import MARKET_TIMEZONES, MarketDataStore
 from cairn.data.syncer import SyncReport
@@ -55,6 +55,61 @@ EXTRA_FLAGSHIP_ETFS: list[str] = [
     "159915.SZ",  # 创业板ETF
     "588000.SH",  # 科创50ETF
 ]
+
+# 11 SPDR Select Sector ETFs (US GICS Level-1 Sectors)
+US_SECTOR_ETFS: list[tuple[str, str]] = [
+    ("XLK.US", "美国科技 (XLK)"),
+    ("XLF.US", "美国金融 (XLF)"),
+    ("XLV.US", "美国医疗 (XLV)"),
+    ("XLE.US", "美国能源 (XLE)"),
+    ("XLI.US", "美国工业 (XLI)"),
+    ("XLY.US", "可选消费 (XLY)"),
+    ("XLP.US", "必需消费 (XLP)"),
+    ("XLU.US", "公用事业 (XLU)"),
+    ("XLB.US", "基础材料 (XLB)"),
+    ("XLRE.US", "房地产 (XLRE)"),
+    ("XLC.US", "通信服务 (XLC)"),
+]
+
+# US Broad Equity, Bond, Credit, Gold, Commodity, Dollar & EM ETFs
+US_CROSS_ASSET_ETFS: list[tuple[str, str]] = [
+    ("SPY.US", "标普500 ETF"),
+    ("QQQ.US", "纳指100 ETF"),
+    ("DIA.US", "道琼斯 ETF"),
+    ("IWM.US", "罗素2000 ETF"),
+    ("SOXX.US", "半导体 ETF"),
+    ("SHY.US", "1-3年短美债 ETF"),
+    ("IEF.US", "7-10年中美债 ETF"),
+    ("TLT.US", "20年+长美债 ETF"),
+    ("HYG.US", "高收益信用债 ETF"),
+    ("LQD.US", "投资级企业债 ETF"),
+    ("GLD.US", "黄金 ETF"),
+    ("USO.US", "原油 ETF"),
+    ("UUP.US", "美元指数 ETF"),
+    ("EEM.US", "新兴市场 ETF"),
+]
+
+# High-signal US 3-statement line items (each fetches 10+ years in 1 API call via ind_name filter)
+US_STATEMENT_ITEMS: dict[str, list[tuple[str, str]]] = {
+    "us_income": [
+        ("rd_exp", "研发费用"),
+        ("gross_profit_is", "毛利"),
+        ("oper_profit", "营业利润"),
+        ("diluted_shares", "摊薄加权平均股数-普通股"),
+    ],
+    "us_balancesheet": [
+        ("total_assets", "总资产"),
+        ("total_liab", "总负债"),
+        ("total_equity", "归属于母公司股东权益"),
+        ("cash_equiv", "现金及现金等价物"),
+    ],
+    "us_cashflow": [
+        ("buyback", "回购股份"),
+        ("sbc", "基于股票的补偿费"),
+        ("ocf", "经营活动产生的现金流量净额"),
+        ("icf", "投资活动产生的现金流量净额"),
+    ],
+}
 
 
 class TushareError(RuntimeError):
@@ -449,6 +504,214 @@ def adj_factors_to_corp_actions(
         prev_date = cur_date
 
     return actions
+
+
+def _snap_split_ratio(raw_ratio: float) -> float:
+    """Snap noisy price-ratio estimates to exact common corporate split ratios when within 1.5%."""
+    if raw_ratio <= 0:
+        return 1.0
+    candidates = [float(n) for n in range(2, 51)] + [1.0 / n for n in range(2, 51)] + [1.2, 1.25, 1.5, 2.5, 3.5]
+    for cand in candidates:
+        if abs(raw_ratio - cand) / cand <= 0.015:
+            return round(cand, 6)
+    return round(raw_ratio, 6)
+
+
+def unadjust_bars_with_splits(bars: list[Bar], splits: list[CorpAction]) -> list[Bar]:
+    """Convert split-adjusted bars back to raw NoAdjust scale given known future split CorpActions."""
+    valid_splits = sorted(
+        [a for a in splits if a.split_ratio > 0 and abs(a.split_ratio - 1.0) > 1e-4],
+        key=lambda a: a.ex_date,
+    )
+    if not bars or not valid_splits:
+        return bars
+
+    tz = MARKET_TIMEZONES[bars[0].market]
+    out: list[Bar] = []
+    for b in bars:
+        d_iso = b.timestamp.astimezone(tz).strftime("%Y-%m-%d")
+        mult = 1.0
+        for sp in valid_splits:
+            if d_iso < sp.ex_date:
+                mult *= sp.split_ratio
+        if abs(mult - 1.0) <= 1e-6:
+            out.append(b)
+        else:
+            out.append(
+                Bar(
+                    symbol=b.symbol,
+                    market=b.market,
+                    period=b.period,
+                    timestamp=b.timestamp,
+                    open=round(b.open * mult, 6),
+                    high=round(b.high * mult, 6),
+                    low=round(b.low * mult, 6),
+                    close=round(b.close * mult, 6),
+                    volume=max(0, int(round(b.volume / mult))),
+                    raw_volume=max(0, int(round(b.raw_volume / mult))),
+                    turnover=b.turnover,
+                    session=b.session,
+                )
+            )
+    return out
+
+
+def reconcile_split_and_splice_bars(
+    symbol: str,
+    market: Market,
+    local_bars: list[Bar],
+    ts_daily_rows: list[dict[str, Any]],
+    ts_adj_rows: list[dict[str, Any]] | None = None,
+) -> tuple[list[Bar], list[CorpAction], dict[str, Any]]:
+    """Reconcile split-adjusted Tushare daily bars spliced against Longbridge NoAdjust bars.
+
+    Detects:
+    1. Splice boundaries where pre-splice Tushare split-adjusted bars (`local/ts ≈ 1.0`) meet
+       post-splice Longbridge raw bars (`local/ts = S > 1.15` or `< 0.85`), scaling pre-splice
+       bars by `S` so the entire `MarketDataStore` series is continuous `NoAdjust`.
+    2. True corporate split ex-dates where raw Longbridge bars drop/jump by `split_ratio` while
+       Tushare `us_daily`/`hk_daily` stays smooth, emitting exact `CorpAction(split_ratio=...)`.
+    3. Optional cash dividends from `us_daily_adj / us_daily` ratio steps.
+    """
+    sym = symbol.upper().strip()
+    if not local_bars or not ts_daily_rows:
+        return list(local_bars), [], {"splice_fixes": [], "splits": [], "dividends": 0}
+
+    tz = MARKET_TIMEZONES[market]
+    ts_close: dict[str, float] = {}
+    for r in ts_daily_rows:
+        td = str(r.get("trade_date") or "").strip()[:8]
+        c = r.get("close")
+        if len(td) == 8 and c is not None and float(c) > 0:
+            ts_close[f"{td[:4]}-{td[4:6]}-{td[6:8]}"] = float(c)
+
+    ordered = sorted(local_bars, key=lambda b: b.timestamp)
+    local_dates = [b.timestamp.astimezone(tz).strftime("%Y-%m-%d") for b in ordered]
+
+    # Collect (index, date_iso, local_close, ts_close, ratio) for overlapping trade dates
+    overlap: list[tuple[int, str, float, float, float]] = []
+    for idx, (b, d_iso) in enumerate(zip(ordered, local_dates)):
+        tc = ts_close.get(d_iso)
+        if tc is not None and tc > 0 and b.close > 0:
+            overlap.append((idx, d_iso, b.close, tc, b.close / tc))
+
+    if len(overlap) < 2:
+        return ordered, [], {"splice_fixes": [], "splits": [], "dividends": 0}
+
+    splice_events: list[tuple[int, str, float]] = []  # (bar_idx, date_iso, scale_pre)
+    split_actions: list[CorpAction] = []
+    seen_split_dates: set[str] = set()
+
+    for j in range(1, len(overlap)):
+        prev_idx, _prev_d, prev_lc, prev_tc, r_prev = overlap[j - 1]
+        cur_idx, cur_d, cur_lc, cur_tc, r_cur = overlap[j]
+        if prev_lc <= 0 or prev_tc <= 0 or r_prev <= 0 or r_cur <= 0:
+            continue
+
+        ts_ret = cur_tc / prev_tc
+        loc_ret = cur_lc / prev_lc
+        rel_jump = loc_ret / ts_ret  # == r_cur / r_prev
+
+        # Ignore days where Tushare itself had a partial-batch split jump while local was smooth
+        if not (0.70 <= ts_ret <= 1.35):
+            continue
+        if 0.85 <= rel_jump <= 1.18:
+            continue
+
+        # Branch 1: Splice cliff (pre-bar matched split-adjusted Tushare ~1.0, post-bar jumped to raw NoAdjust)
+        if abs(r_prev - 1.0) < 0.05 and abs(r_cur - 1.0) >= 0.15:
+            scale_pre = _snap_split_ratio(r_cur / r_prev)
+            splice_events.append((cur_idx, cur_d, scale_pre))
+        else:
+            # Branch 2: True corporate split on cur_d (raw local price split while Tushare stayed smooth)
+            split_ratio = _snap_split_ratio(r_prev / r_cur)
+            if abs(split_ratio - 1.0) > 0.05 and cur_d not in seen_split_dates:
+                seen_split_dates.add(cur_d)
+                split_actions.append(
+                    CorpAction(
+                        symbol=sym,
+                        ex_date=cur_d,
+                        cash_dividend=0.0,
+                        split_ratio=split_ratio,
+                        source="tushare_split_reconcile",
+                    )
+                )
+
+    # Apply splice pre-bar scaling so cached bars are continuous NoAdjust
+    repaired = list(ordered)
+    if splice_events:
+        bar_mults = [1.0] * len(repaired)
+        for cur_idx, _cur_d, scale_pre in splice_events:
+            for k in range(cur_idx):
+                bar_mults[k] *= scale_pre
+        new_bars: list[Bar] = []
+        for b, m in zip(repaired, bar_mults):
+            if abs(m - 1.0) <= 1e-6:
+                new_bars.append(b)
+            else:
+                new_bars.append(
+                    Bar(
+                        symbol=b.symbol,
+                        market=b.market,
+                        period=b.period,
+                        timestamp=b.timestamp,
+                        open=round(b.open * m, 6),
+                        high=round(b.high * m, 6),
+                        low=round(b.low * m, 6),
+                        close=round(b.close * m, 6),
+                        volume=max(0, int(round(b.volume / m))),
+                        raw_volume=max(0, int(round(b.raw_volume / m))),
+                        turnover=b.turnover,
+                        session=b.session,
+                    )
+                )
+        repaired = new_bars
+
+    # Optional: extract cash dividends from us_daily_adj / us_daily ratio jumps
+    div_actions: list[CorpAction] = []
+    if ts_adj_rows:
+        repaired_close_by_d = {
+            b.timestamp.astimezone(tz).strftime("%Y-%m-%d"): b.close for b in repaired
+        }
+        adj_close: dict[str, float] = {}
+        for r in ts_adj_rows:
+            td = str(r.get("trade_date") or "").strip()[:8]
+            c = r.get("close")
+            if len(td) == 8 and c is not None and float(c) > 0:
+                adj_close[f"{td[:4]}-{td[4:6]}-{td[6:8]}"] = float(c)
+        common_dates = sorted(set(ts_close.keys()) & set(adj_close.keys()))
+        prev_af: float | None = None
+        prev_d_iso: str | None = None
+        for d_iso in common_dates:
+            af = adj_close[d_iso] / ts_close[d_iso]
+            if prev_af is not None and prev_af > 0 and prev_d_iso is not None:
+                step = af / prev_af
+                # Dividend ex-date increases forward-adj/raw ratio by >0.05% (and <25%)
+                if 1.0005 < step < 1.25 and d_iso not in seen_split_dates:
+                    pre_raw = repaired_close_by_d.get(prev_d_iso)
+                    if pre_raw is not None and pre_raw > 0:
+                        cash_div = round(pre_raw * (1.0 - 1.0 / step), 6)
+                        if cash_div > 0:
+                            div_actions.append(
+                                CorpAction(
+                                    symbol=sym,
+                                    ex_date=d_iso,
+                                    cash_dividend=cash_div,
+                                    split_ratio=1.0,
+                                    source="tushare_us_div",
+                                )
+                            )
+            prev_af = af
+            prev_d_iso = d_iso
+
+    all_actions = split_actions + div_actions
+    summary = {
+        "symbol": sym,
+        "splice_fixes": [(d, sc) for _, d, sc in splice_events],
+        "splits": [(a.ex_date, a.split_ratio) for a in split_actions],
+        "dividends": len(div_actions),
+    }
+    return repaired, all_actions, summary
 
 
 # ---------------------------------------------------------------------------
@@ -982,6 +1245,191 @@ class MacroDataStore:
             )
         return bars
 
+    def load_us_adj_day_bars(
+        self,
+        symbol: str,
+        *,
+        start_dt: datetime | None = None,
+        end_dt: datetime | None = None,
+    ) -> list[Bar]:
+        """Load total-return forward-adjusted US daily Bars from local `macro/us_daily_adj/` (0 API calls)."""
+        sym = symbol.upper().strip()
+        if not sym.endswith(".US"):
+            sym = f"{sym}.US"
+        ts_code = sym[:-3]
+        df = self.read_table("us_daily_adj", sym)
+        if df is None or df.is_empty():
+            df = self.read_table("us_daily_adj", ts_code)
+        if df is None or df.is_empty():
+            return []
+
+        tz = MARKET_TIMEZONES[Market.US]
+        raw_rows: list[tuple[str, datetime, float, float, float, float, float | None, int, float]] = []
+        for r in df.sort("trade_date").iter_rows(named=True):
+            d8 = str(r.get("trade_date") or "")[:8]
+            if len(d8) != 8 or not d8.isdigit():
+                continue
+            o, h, lo, c = r.get("open"), r.get("high"), r.get("low"), r.get("close")
+            if o is None or h is None or lo is None or c is None:
+                continue
+            try:
+                o_f, h_f, lo_f, c_f = float(o), float(h), float(lo), float(c)
+            except (TypeError, ValueError):
+                continue
+            if c_f <= 0 or o_f <= 0:
+                continue
+            try:
+                local_dt = datetime(int(d8[:4]), int(d8[4:6]), int(d8[6:8]), 0, 0, tzinfo=tz)
+            except ValueError:
+                continue
+            ts_utc = local_dt.astimezone(timezone.utc)
+            pc_raw = r.get("pre_close")
+            pc_f = float(pc_raw) if (pc_raw is not None and float(pc_raw) > 0) else None
+            vol_sh = max(0, int(round(float(r.get("vol") or 0.0))))
+            amt = max(0.0, float(r.get("amount") or 0.0))
+            raw_rows.append((d8, ts_utc, o_f, h_f, lo_f, c_f, pc_f, vol_sh, amt))
+
+        # Guard against Tushare upstream partial-batch split glitches (where a recent split is applied
+        # to newer rows so `row.pre_close != prev_row.close` by a clean split factor, e.g. SOXX 2026-11-02).
+        n = len(raw_rows)
+        scales = [1.0] * n
+        for i in range(1, n):
+            prev_c = raw_rows[i - 1][5]
+            cur_c = raw_rows[i][5]
+            cur_pc = raw_rows[i][6]
+            if cur_pc is not None and prev_c > 0 and cur_c > 0:
+                # Only trust `pre_close` when it is consistent with the current bar's close
+                if 0.70 <= (cur_c / cur_pc) <= 1.35:
+                    ratio = cur_pc / prev_c
+                    if ratio < 0.85 or ratio > 1.18:
+                        for k in range(i):
+                            scales[k] *= ratio
+
+        bars: list[Bar] = []
+        for (_d8, ts_utc, o_f, h_f, lo_f, c_f, _pc_f, vol_sh, amt), sc in zip(raw_rows, scales):
+            if start_dt is not None and ts_utc < start_dt:
+                continue
+            if end_dt is not None and ts_utc > end_dt:
+                continue
+            adj_vol = max(0, int(round(vol_sh / sc))) if sc > 0 else vol_sh
+            bars.append(
+                Bar(
+                    symbol=sym,
+                    market=Market.US,
+                    period=Period.DAY,
+                    timestamp=ts_utc,
+                    open=round(o_f * sc, 4),
+                    high=round(h_f * sc, 4),
+                    low=round(lo_f * sc, 4),
+                    close=round(c_f * sc, 4),
+                    volume=adj_vol,
+                    raw_volume=adj_vol,
+                    turnover=round(amt, 2),
+                    session="normal",
+                )
+            )
+        return bars
+
+    def get_us_macro_bundle(self) -> dict[str, dict[str, float]]:
+        """Build strictly point-in-time US macro factor bundle from local `macro/` archive (0 API calls).
+
+        Daily zero-lookahead series (keyed by `YYYY-MM-DD`):
+        - `dy2_60d_by_date`: 2Y US Treasury nominal yield 60-trading-day change (pp)
+        - `dy10_60d_by_date`: 10Y US Treasury nominal yield 60-trading-day change (pp)
+        - `dreal10_60d_by_date`: 10Y TIPS real yield 60-trading-day change (pp)
+        - `breakeven10_by_date`: 10Y Breakeven Inflation = Nominal 10Y - TIPS 10Y (%)
+        - `dslope_10_2_60d_by_date`: 10Y-2Y curve slope 60-trading-day change (pp)
+        - `tbr_slope_by_date`: 52W T-Bill - 4W T-Bill curve slope (Fed pivot proxy, pp)
+        - `credit_ratio_mom60_by_date`: HYG/IEF 60-trading-day momentum (credit risk appetite)
+        """
+        tycr = self.read_table("macro", "US_TYCR")
+        trycr = self.read_table("macro", "US_TRYCR")
+        tbr = self.read_table("macro", "US_TBR")
+
+        def _fmt8(d8: str) -> str:
+            return f"{d8[:4]}-{d8[4:6]}-{d8[6:8]}"
+
+        dy2_60d: dict[str, float] = {}
+        dy10_60d: dict[str, float] = {}
+        dslope_10_2_60d: dict[str, float] = {}
+        y10_by_d: dict[str, float] = {}
+        if tycr is not None and not tycr.is_empty():
+            d_col = "date" if "date" in tycr.columns else "trade_date"
+            rows = list(tycr.sort(d_col).iter_rows(named=True))
+            y2_hist: list[tuple[str, float]] = []
+            y10_hist: list[tuple[str, float]] = []
+            s_hist: list[tuple[str, float]] = []
+            for r in rows:
+                d8 = str(r.get(d_col) or "")[:8]
+                if len(d8) != 8:
+                    continue
+                d_iso = _fmt8(d8)
+                v2, v10 = r.get("y2"), r.get("y10")
+                if v2 is not None:
+                    y2_hist.append((d_iso, float(v2)))
+                    if len(y2_hist) > 60:
+                        dy2_60d[d_iso] = round(y2_hist[-1][1] - y2_hist[-61][1], 4)
+                if v10 is not None:
+                    f10 = float(v10)
+                    y10_by_d[d_iso] = f10
+                    y10_hist.append((d_iso, f10))
+                    if len(y10_hist) > 60:
+                        dy10_60d[d_iso] = round(y10_hist[-1][1] - y10_hist[-61][1], 4)
+                if v2 is not None and v10 is not None:
+                    s_hist.append((d_iso, float(v10) - float(v2)))
+                    if len(s_hist) > 60:
+                        dslope_10_2_60d[d_iso] = round(s_hist[-1][1] - s_hist[-61][1], 4)
+
+        dreal10_60d: dict[str, float] = {}
+        breakeven10: dict[str, float] = {}
+        if trycr is not None and not trycr.is_empty():
+            d_col = "date" if "date" in trycr.columns else "trade_date"
+            r10_hist: list[tuple[str, float]] = []
+            for r in trycr.sort(d_col).iter_rows(named=True):
+                d8 = str(r.get(d_col) or "")[:8]
+                v10 = r.get("y10")
+                if len(d8) != 8 or v10 is None:
+                    continue
+                d_iso = _fmt8(d8)
+                fr10 = float(v10)
+                r10_hist.append((d_iso, fr10))
+                if len(r10_hist) > 60:
+                    dreal10_60d[d_iso] = round(r10_hist[-1][1] - r10_hist[-61][1], 4)
+                if d_iso in y10_by_d:
+                    breakeven10[d_iso] = round(y10_by_d[d_iso] - fr10, 4)
+
+        tbr_slope: dict[str, float] = {}
+        if tbr is not None and not tbr.is_empty():
+            d_col = "date" if "date" in tbr.columns else "trade_date"
+            for r in tbr.sort(d_col).iter_rows(named=True):
+                d8 = str(r.get(d_col) or "")[:8]
+                w4, w52 = r.get("w4_ce"), r.get("w52_ce")
+                if len(d8) == 8 and w4 is not None and w52 is not None:
+                    tbr_slope[_fmt8(d8)] = round(float(w52) - float(w4), 4)
+
+        credit_mom60: dict[str, float] = {}
+        hyg_bars = self.load_us_adj_day_bars("HYG.US")
+        ief_bars = self.load_us_adj_day_bars("IEF.US")
+        if hyg_bars and ief_bars:
+            tz_us = MARKET_TIMEZONES[Market.US]
+            hyg_map = {b.timestamp.astimezone(tz_us).strftime("%Y-%m-%d"): b.close for b in hyg_bars if b.close > 0}
+            ief_map = {b.timestamp.astimezone(tz_us).strftime("%Y-%m-%d"): b.close for b in ief_bars if b.close > 0}
+            common_d = sorted(set(hyg_map.keys()) & set(ief_map.keys()))
+            ratios = [hyg_map[d] / ief_map[d] for d in common_d]
+            for i in range(60, len(common_d)):
+                if ratios[i - 60] > 0:
+                    credit_mom60[common_d[i]] = round((ratios[i] / ratios[i - 60] - 1.0) * 100.0, 4)
+
+        return {
+            "dy2_60d_by_date": dy2_60d,
+            "dy10_60d_by_date": dy10_60d,
+            "dreal10_60d_by_date": dreal10_60d,
+            "breakeven10_by_date": breakeven10,
+            "dslope_10_2_60d_by_date": dslope_10_2_60d,
+            "tbr_slope_by_date": tbr_slope,
+            "credit_ratio_mom60_by_date": credit_mom60,
+        }
+
 
 # ---------------------------------------------------------------------------
 # Cache-First Tushare Single-Symbol Syncer & Resumable Archive Engine
@@ -1181,6 +1629,11 @@ class TushareSyncer:
                     page_size_hint=3900,
                 )
                 bars = tushare_daily_to_bars(sym, market, rows, is_cn_lot_vol=False)
+                # Preserve Cairn's NoAdjust invariant: Tushare us_daily/hk_daily are split-adjusted,
+                # so un-adjust against known future splits before writing into MarketDataStore.
+                existing_splits = [a for a in self.state_db.get_corp_actions(sym) if abs(a.split_ratio - 1.0) > 1e-4]
+                if existing_splits:
+                    bars = unadjust_bars_with_splits(bars, existing_splits)
                 total_cached = self.store.save_bars(bars, session=session) if bars else cached_count
 
             api_calls = self.client.total_requests - req_before
@@ -1536,6 +1989,11 @@ class TushareSyncer:
                         api_name, {"ts_code": ts_code}, start_date=start_ny, end_date=today_str, page_size_hint=3900
                     )
                     bars = tushare_daily_to_bars(sym, market, rows, is_cn_lot_vol=False)
+                    existing_splits = [
+                        a for a in self.state_db.get_corp_actions(sym) if abs(a.split_ratio - 1.0) > 1e-4
+                    ]
+                    if existing_splits:
+                        bars = unadjust_bars_with_splits(bars, existing_splits)
                     if bars:
                         self.store.save_bars(bars, session=TradeSessionFilter.INTRADAY)
                     if idx % 20 == 0 or idx == len(hk_us_symbols):
@@ -1642,6 +2100,330 @@ class TushareSyncer:
         elapsed = time.monotonic() - t0
         log(
             f"All requested phases completed in {elapsed/60:.1f} min | "
+            f"requests={self.client.total_requests} | rate_limit_hits={self.client.rate_limit_hits}"
+        )
+        return {
+            "elapsed_seconds": round(elapsed, 2),
+            "requests": self.client.total_requests,
+            "rate_limit_hits": self.client.rate_limit_hits,
+            "state": state.data,
+        }
+
+    def repair_split_cliffs(
+        self,
+        *,
+        symbols: list[str] | None = None,
+        markets: tuple[Market, ...] = (Market.US, Market.HK),
+        include_dividends: bool = False,
+        log_cb: Callable[[str], None] | None = None,
+    ) -> dict[str, Any]:
+        """Scan local `MarketDataStore` daily caches for split/splice cliffs and repair them via Tushare.
+
+        Preserves Cairn's `NoAdjust` raw cache invariant by un-adjusting pre-splice Tushare bars
+        and persisting exact corporate split `CorpAction` events into `StateDatabase` so BOTH
+        `day` and `1m` forward-adjusted queries become completely seamless.
+        """
+        log = log_cb or (lambda msg: print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] {msg}", flush=True))
+        candidates: list[tuple[str, Market]] = []
+
+        if symbols:
+            for raw in symbols:
+                sym = raw.upper().strip()
+                if sym:
+                    candidates.append((sym, Market.from_symbol(sym)))
+        else:
+            for mkt in markets:
+                root = self.store.bars_root / mkt.value / Period.DAY.value / TradeSessionFilter.INTRADAY.value
+                if not root.exists():
+                    continue
+                for sym_dir in sorted(root.iterdir()):
+                    if not sym_dir.is_dir() or sym_dir.name.startswith("."):
+                        continue
+                    sym = sym_dir.name.upper()
+                    bars = self.store.load_bars(sym, Period.DAY, adjust=AdjustMode.FORWARD)
+                    has_jump = False
+                    for i in range(1, len(bars)):
+                        p0, p1 = bars[i - 1].close, bars[i].close
+                        if p0 > 0 and p1 > 0 and (p1 / p0 < 0.65 or p1 / p0 > 1.55):
+                            has_jump = True
+                            break
+                    if has_jump:
+                        candidates.append((sym, mkt))
+
+        repaired_reports: list[dict[str, Any]] = []
+        skipped: list[str] = []
+        errors: dict[str, str] = {}
+
+        log(f"Repair split/splice cliffs: {len(candidates)} candidate symbol(s) to verify against Tushare")
+        for idx, (sym, mkt) in enumerate(candidates, start=1):
+            ts_code, mapped_mkt = cairn_to_tushare_code(sym)
+            if ts_code is None or mapped_mkt not in (Market.US, Market.HK):
+                skipped.append(sym)
+                continue
+            local_raw = self.store.load_bars(sym, Period.DAY, adjust=AdjustMode.NONE)
+            if len(local_raw) < 2:
+                skipped.append(sym)
+                continue
+            tz = MARKET_TIMEZONES[mapped_mkt]
+            start_str = local_raw[0].timestamp.astimezone(tz).strftime("%Y%m%d")
+            end_str = local_raw[-1].timestamp.astimezone(tz).strftime("%Y%m%d")
+            api_name = "us_daily" if mapped_mkt == Market.US else "hk_daily"
+            try:
+                ts_rows = self.client.query_date_paginated(
+                    api_name,
+                    {"ts_code": ts_code},
+                    start_date=start_str,
+                    end_date=end_str,
+                    page_size_hint=3900,
+                )
+                ts_adj_rows: list[dict[str, Any]] | None = None
+                if include_dividends and mapped_mkt == Market.US:
+                    ts_adj_rows = self.client.query_date_paginated(
+                        "us_daily_adj",
+                        {"ts_code": ts_code},
+                        start_date=start_str,
+                        end_date=end_str,
+                        page_size_hint=3900,
+                    )
+                repaired_bars, actions, summary = reconcile_split_and_splice_bars(
+                    sym, mapped_mkt, local_raw, ts_rows, ts_adj_rows
+                )
+                if summary["splice_fixes"]:
+                    self.store.save_bars(repaired_bars, session=TradeSessionFilter.INTRADAY)
+                if actions:
+                    self.state_db.upsert_corp_actions(actions)
+                if summary["splice_fixes"] or summary["splits"] or summary["dividends"]:
+                    repaired_reports.append(summary)
+                    log(
+                        f"  [{idx}/{len(candidates)}] REPAIRED {sym}: "
+                        f"splices={summary['splice_fixes']} splits={summary['splits']} divs={summary['dividends']}"
+                    )
+                else:
+                    log(f"  [{idx}/{len(candidates)}] CLEAN {sym} (real market move, no split/splice)")
+            except Exception as exc:
+                errors[sym] = str(exc)
+                log(f"  [{idx}/{len(candidates)}] ERROR {sym}: {exc}")
+
+        return {
+            "checked": len(candidates),
+            "repaired_count": len(repaired_reports),
+            "repaired": repaired_reports,
+            "skipped": skipped,
+            "errors": errors,
+            "requests": self.client.total_requests,
+        }
+
+    def sync_us_research_archive(
+        self,
+        *,
+        scopes: set[str] | None = None,
+        stock_symbols: list[str] | None = None,
+        start_date: str = "20150101",
+        force_refresh: bool = False,
+        log_cb: Callable[[str], None] | None = None,
+    ) -> dict[str, Any]:
+        """Resumable checkpointed sync for US macro yields, sector/cross-asset ETFs, and US fundamentals.
+
+        Scopes:
+        - `macro`: US_TYCR, US_TRYCR, US_TBR, US_TLTR, US_TRLTR
+        - `etfs`: `us_daily_adj` for 11 SPDR Sector ETFs + 14 US Cross-Asset ETFs (25 ETFs)
+        - `stocks_adj`: `us_daily_adj` for `stock_symbols` (dividend+split adjusted total-return archive)
+        - `fina_indicator`: `us_fina_indicator` (69 PIT fields with `notice_date`) for `stock_symbols`
+        - `statements`: targeted `US_STATEMENT_ITEMS` (R&D, Gross Profit, Diluted Shares, Assets, Buybacks, SBC, OCF)
+        """
+        log = log_cb or (lambda msg: print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] {msg}", flush=True))
+        eff_scopes = scopes or {"macro", "etfs", "stocks_adj", "fina_indicator"}
+        state = TushareArchiveState(self.macro.root / "us_research_sync_state.json")
+        today_str = date.today().strftime("%Y%m%d")
+        t0 = time.monotonic()
+
+        def _should_skip(key: str) -> bool:
+            return (not force_refresh) and state.is_done(key)
+
+        # 1. US Treasury Yield Curves & Short-Term Bills
+        if "macro" in eff_scopes:
+            state.set_phase("us_macro")
+            log("=== US Research Sync [macro]: US_TYCR / US_TRYCR / US_TBR / US_TLTR / US_TRLTR ===")
+            macro_specs = [
+                ("us_tycr", "US_TYCR"),
+                ("us_trycr", "US_TRYCR"),
+                ("us_tbr", "US_TBR"),
+                ("us_tltr", "US_TLTR"),
+                ("us_trltr", "US_TRLTR"),
+            ]
+            for api_name, table_name in macro_specs:
+                key = f"us:macro:{table_name}"
+                if _should_skip(key):
+                    continue
+                try:
+                    rows = self.client.query_date_paginated(
+                        api_name,
+                        {},
+                        date_field="date",
+                        start_date=start_date,
+                        end_date=today_str,
+                        page_size_hint=1900,
+                    )
+                    cnt = self.macro.upsert_rows("macro", table_name, rows, unique_cols=["date"], sort_col="date")
+                    log(f"  {table_name} ({api_name}): {cnt} rows cached")
+                    state.mark_done(key, self.client)
+                except Exception as exc:
+                    log(f"  WARN {table_name}: {exc}")
+                    state.mark_failed(key, str(exc), self.client)
+
+        # 2. US Sector & Cross-Asset ETFs (us_daily_adj -> dividend + split forward adjusted)
+        if "etfs" in eff_scopes:
+            state.set_phase("us_etfs")
+            etf_pool = list(dict.fromkeys([s for s, _ in US_SECTOR_ETFS + US_CROSS_ASSET_ETFS]))
+            log(f"=== US Research Sync [etfs]: {len(etf_pool)} US ETFs (us_daily_adj, {start_date}~{today_str}) ===")
+            for idx, sym in enumerate(etf_pool, start=1):
+                key = f"us:etf_adj:{sym}"
+                if _should_skip(key):
+                    continue
+                ts_code = sym[:-3] if sym.endswith(".US") else sym
+                try:
+                    rows = self.client.query_date_paginated(
+                        "us_daily_adj",
+                        {"ts_code": ts_code},
+                        start_date=start_date,
+                        end_date=today_str,
+                        page_size_hint=5500,
+                    )
+                    cnt = self.macro.upsert_rows(
+                        "us_daily_adj", sym, rows, unique_cols=["ts_code", "trade_date"], sort_col="trade_date"
+                    )
+                    log(f"  [ETF {idx}/{len(etf_pool)}] {sym}: {cnt} rows")
+                    state.mark_done(key, self.client)
+                except Exception as exc:
+                    log(f"  WARN ETF {sym}: {exc}")
+                    state.mark_failed(key, str(exc), self.client)
+
+        # Resolve target US stocks (explicit list or discovered from local US/day cache excluding ETFs/indices)
+        etf_set = {s.upper() for s, _ in US_SECTOR_ETFS + US_CROSS_ASSET_ETFS}
+        if stock_symbols is not None:
+            target_stocks = [s.upper().strip() for s in stock_symbols if s.strip()]
+        else:
+            us_day_root = self.store.bars_root / Market.US.value / Period.DAY.value / TradeSessionFilter.INTRADAY.value
+            target_stocks = sorted(
+                d.name.upper()
+                for d in (us_day_root.iterdir() if us_day_root.exists() else [])
+                if d.is_dir() and not d.name.startswith(".") and d.name.upper() not in etf_set
+            )
+
+        # 3. US Stocks dividend+split adjusted daily archive (us_daily_adj)
+        if "stocks_adj" in eff_scopes and target_stocks:
+            state.set_phase("us_stocks_adj")
+            log(f"=== US Research Sync [stocks_adj]: {len(target_stocks)} US stocks (us_daily_adj) ===")
+            for idx, sym in enumerate(target_stocks, start=1):
+                key = f"us:stock_adj:{sym}"
+                if _should_skip(key):
+                    continue
+                ts_code, _ = cairn_to_tushare_code(sym)
+                if not ts_code:
+                    state.mark_done(key, self.client)
+                    continue
+                try:
+                    rows = self.client.query_date_paginated(
+                        "us_daily_adj",
+                        {"ts_code": ts_code},
+                        start_date=start_date,
+                        end_date=today_str,
+                        page_size_hint=5500,
+                    )
+                    cnt = self.macro.upsert_rows(
+                        "us_daily_adj", sym, rows, unique_cols=["ts_code", "trade_date"], sort_col="trade_date"
+                    )
+                    if idx % 10 == 0 or idx == len(target_stocks):
+                        log(f"  [StockAdj {idx}/{len(target_stocks)}] {sym}: {cnt} rows")
+                    state.mark_done(key, self.client)
+                except Exception as exc:
+                    log(f"  WARN StockAdj {sym}: {exc}")
+                    state.mark_failed(key, str(exc), self.client)
+
+        # 4. US Financial Indicators (69 PIT fields with notice_date, 1 API call/stock)
+        if "fina_indicator" in eff_scopes and target_stocks:
+            state.set_phase("us_fina_indicator")
+            log(f"=== US Research Sync [fina_indicator]: {len(target_stocks)} US stocks ===")
+            for idx, sym in enumerate(target_stocks, start=1):
+                key = f"us:fina:{sym}"
+                if _should_skip(key):
+                    continue
+                ts_code, _ = cairn_to_tushare_code(sym)
+                if not ts_code:
+                    state.mark_done(key, self.client)
+                    continue
+                try:
+                    rows = self.client.query(
+                        "us_fina_indicator",
+                        {"ts_code": ts_code, "start_date": start_date, "end_date": today_str},
+                    )
+                    cnt = self.macro.upsert_rows(
+                        "us_fina_indicator",
+                        sym,
+                        rows,
+                        unique_cols=["ts_code", "end_date", "ind_type", "report_type"],
+                        sort_col="end_date",
+                    )
+                    if idx % 10 == 0 or idx == len(target_stocks):
+                        log(f"  [FinaInd {idx}/{len(target_stocks)}] {sym}: {cnt} rows")
+                    state.mark_done(key, self.client)
+                except Exception as exc:
+                    log(f"  WARN FinaInd {sym}: {exc}")
+                    state.mark_failed(key, str(exc), self.client)
+
+        # 5. US Targeted 3-Statement Items (Buybacks, SBC, R&D, Gross Profit, Diluted Shares, Assets, OCF)
+        if "statements" in eff_scopes and target_stocks:
+            state.set_phase("us_statements")
+            log(f"=== US Research Sync [statements]: {len(target_stocks)} US stocks x targeted items ===")
+            for idx, sym in enumerate(target_stocks, start=1):
+                sym_key = f"us:stmt_done:{sym}"
+                if _should_skip(sym_key):
+                    continue
+                ts_code, _ = cairn_to_tushare_code(sym)
+                if not ts_code:
+                    state.mark_done(sym_key, self.client)
+                    continue
+                collected_rows: list[dict[str, Any]] = []
+                had_error = False
+                for api_name, items in US_STATEMENT_ITEMS.items():
+                    for alias, ind_name in items:
+                        item_key = f"us:stmt:{sym}:{alias}"
+                        if _should_skip(item_key):
+                            continue
+                        try:
+                            rows = self.client.query(
+                                api_name,
+                                {
+                                    "ts_code": ts_code,
+                                    "ind_name": ind_name,
+                                    "start_date": start_date,
+                                    "end_date": today_str,
+                                },
+                            )
+                            for r in rows:
+                                collected_rows.append({**r, "statement_api": api_name, "item_alias": alias})
+                            state.mark_done(item_key, self.client)
+                        except Exception as exc:
+                            had_error = True
+                            log(f"  WARN stmt {sym}.{alias}: {exc}")
+                            state.mark_failed(item_key, str(exc), self.client)
+                if collected_rows:
+                    self.macro.upsert_rows(
+                        "us_statements",
+                        sym,
+                        collected_rows,
+                        unique_cols=["ts_code", "end_date", "ind_type", "report_type", "item_alias"],
+                        sort_col="end_date",
+                    )
+                if not had_error:
+                    state.mark_done(sym_key, self.client)
+                if idx % 5 == 0 or idx == len(target_stocks):
+                    log(f"  [Statements {idx}/{len(target_stocks)}] {sym}: +{len(collected_rows)} rows")
+
+        state.set_phase("completed")
+        elapsed = time.monotonic() - t0
+        log(
+            f"US Research Sync finished in {elapsed/60:.1f} min | "
             f"requests={self.client.total_requests} | rate_limit_hits={self.client.rate_limit_hits}"
         )
         return {

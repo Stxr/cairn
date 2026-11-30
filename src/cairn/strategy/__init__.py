@@ -13,12 +13,14 @@ from cairn.strategy.builtins.macro_all_weather import MacroAllWeatherStrategy
 from cairn.strategy.builtins.mfi_flow import MfiFlowStrategy
 from cairn.strategy.builtins.orb_breakout import OrbBreakoutStrategy
 from cairn.strategy.builtins.rsi_reversion import RsiReversionStrategy
+from cairn.strategy.builtins.us_macro_all_weather import UsMacroAllWeatherStrategy
 from cairn.strategy.builtins.vpa_breakout import VpaBreakoutStrategy
 from cairn.strategy.builtins.vwap_reversion import VwapReversionStrategy
 
 STRATEGY_REGISTRY: dict[str, type[BaseStrategy]] = {
     # Macro Flow & Economic Cycle (宏观资金流与经济周期)
     "macro_all_weather": MacroAllWeatherStrategy,
+    "us_macro_all_weather": UsMacroAllWeatherStrategy,
     "cross_asset_rotation": CrossAssetEtfRotationStrategy,
     "etf_flow_regime": EtfFlowRegimeStrategy,
     # Volume-Price (量价结合)
@@ -36,6 +38,7 @@ STRATEGY_REGISTRY: dict[str, type[BaseStrategy]] = {
 # Preserve meaningful display order: macro -> volume_price -> ai -> classic
 _DISPLAY_ORDER = [
     "macro_all_weather",
+    "us_macro_all_weather",
     "cross_asset_rotation",
     "etf_flow_regime",
     "vwap_reversion",

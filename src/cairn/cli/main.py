@@ -2367,6 +2367,47 @@ def ops_repair_gaps_cmd(
         raise typer.Exit(code=1)
 
 
+@ops_app.command("repair-splits")
+def ops_repair_splits_cmd(
+    markets: str = typer.Option("US,HK", "--markets", "-m", help="逗号分隔市场（默认 US,HK）"),
+    symbols: Optional[str] = typer.Option(None, "--symbols", help="可选：仅修复指定逗号分隔标的"),
+    include_dividends: bool = typer.Option(False, "--dividends", help="同时从 us_daily_adj 提取美股现金分红写入 corp_actions"),
+    interval: float = typer.Option(2.0, "--interval", help="Tushare 请求最小间隔秒数（默认 2.0）"),
+) -> None:
+    """扫描本地 US/HK 日线缓存中的拆股/拼接断层，自动对照 Tushare 校准 NoAdjust 缓存并补齐 corp_actions。"""
+    from cairn.data.tushare import MacroDataStore
+
+    settings, state_db, store, auth_svc, _ = _load_runtime()
+    macro = MacroDataStore(settings.cairn_data_dir)
+    sync_svc = DataSyncService(
+        auth_service=auth_svc,
+        state_db=state_db,
+        store=store,
+        macro_store=macro,
+        universe_path=settings.universe_file,
+    )
+    if not sync_svc.is_tushare_configured:
+        console.print("[bold red]✗ 未配置 TUSHARE_TOKEN，无法对照 Tushare 修复拆股断层。[/bold red]")
+        raise typer.Exit(code=1)
+
+    mkt_tuple = tuple(Market(m.strip().upper()) for m in markets.split(",") if m.strip())
+    sym_list = [s.strip().upper() for s in symbols.split(",") if s.strip()] if symbols else None
+    rep = sync_svc.repair_split_cliffs(
+        symbols=sym_list,
+        markets=mkt_tuple,
+        include_dividends=include_dividends,
+        interval=interval,
+    )
+    console.print(
+        f"[bold green]✓ 拆股/拼接断层校准完成[/bold green] · 核验 {rep['checked']} 只，"
+        f"修复 {rep['repaired_count']} 只，错误 {len(rep['errors'])}，请求 {rep['requests']} 次"
+    )
+    for item in rep["repaired"]:
+        console.print(f"  • {item['symbol']}: 拼接校准={item['splice_fixes']} | 拆股={item['splits']} | 分红={item['dividends']}")
+    for sym, err in rep["errors"].items():
+        console.print(f"  [red]✗ {sym}: {err}[/red]")
+
+
 @ops_app.command("alert-test")
 def ops_alert_test_cmd() -> None:
     """发送一条测试运维告警卡片到飞书与 macOS 通知，验证失败告警通道。"""
@@ -2529,6 +2570,229 @@ def factor_etf_cmd(
     console.print(t)
     alloc_txt = ", ".join(f"{k}: {v:.1f}%" for k, v in snap.target_allocations.items()) or "100% 现金"
     console.print(f"[bold]最新目标配置：[/bold]{alloc_txt}")
+
+
+@factor_app.command("us-macro")
+def factor_us_macro_cmd(
+    symbol: str = typer.Option("SPY.US", "--symbol", "-s", help="参考趋势均线的美股标的（默认 SPY.US，可切 QQQ.US）"),
+    as_of: str | None = typer.Option(None, "--date", help="指定截止日期（YYYYMMDD 或 YYYY-MM-DD）"),
+    ma_period: int = typer.Option(60, "--ma", min=0, max=250, help="右侧均线周期（默认 60；0 表示纯美债四维模型）"),
+    as_json: bool = typer.Option(False, "--json", help="以 JSON 格式输出"),
+) -> None:
+    """输出美股五维利率全天候打分卡实时状态（52W-4W 国库券斜率 / 2Y冲击 / TIPS实际利率 / 10Y-2Y利差 / MA趋势）。"""
+    from cairn.data.tushare import MacroDataStore
+    from cairn.research.rotation_scores import score_us_macro_regime
+
+    settings = load_settings()
+    macro = MacroDataStore(settings.cairn_data_dir)
+    try:
+        snap = score_us_macro_regime(macro, as_of_date=as_of, target_symbol=symbol, trend_ma_period=ma_period)
+    except ValueError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=1) from exc
+
+    if as_json:
+        typer.echo(json.dumps(snap.to_dict(), ensure_ascii=False, indent=2))
+        return
+
+    t = Table(
+        title=f"美股五维利率全天候打分卡 ({snap.as_of_date} · {snap.target_symbol})",
+        show_lines=False,
+    )
+    t.add_column("宏观支柱", style="bold")
+    t.add_column("当前值", justify="right")
+    t.add_column("亮灯门槛", justify="center")
+    t.add_column("状态", justify="center")
+    t.add_column("解读")
+    for p in snap.pillars:
+        val_s = f"{p.value:+.3f}%" if ("MA" not in p.name and p.value is not None) else (f"{p.value:.2f}" if p.value is not None else "N/A")
+        st_s = "[bold green]● 亮灯[/bold green]" if p.lit else "[bold red]○ 熄灯[/bold red]"
+        t.add_row(p.name, val_s, p.threshold, st_s, p.note)
+    console.print(t)
+    extras = []
+    if snap.breakeven10_pct is not None:
+        extras.append(f"10Y盈亏平衡通胀 {snap.breakeven10_pct:.2f}%")
+    if snap.credit_mom60_pct is not None:
+        extras.append(f"HYG/IEF 60日信用动量 {snap.credit_mom60_pct:+.2f}%")
+    extra_s = f" · {' | '.join(extras)}" if extras else ""
+    console.print(
+        f"[bold]综合信号：[/bold]{snap.votes}/{snap.total_pillars} 亮灯 · "
+        f"[bold cyan]{snap.regime_tag}[/bold cyan] · 建议美股目标仓位 [bold green]{snap.target_weight_pct:.1f}%[/bold green]{extra_s}"
+    )
+
+
+@factor_app.command("us-etf")
+def factor_us_etf_cmd(
+    top_k: int = typer.Option(2, "--top", "-k", min=1, max=5, help="精选持仓 ETF 数量（默认 2）"),
+    as_of: str | None = typer.Option(None, "--date", help="指定截止交易日（YYYYMMDD 或 YYYY-MM-DD）"),
+    ma_period: int = typer.Option(60, "--ma", min=0, max=250, help="绝对趋势均线避险门槛（默认 60）"),
+    safe_haven: str = typer.Option("SHY.US", "--safe-haven", help="跌破均线切入的避险短债 ETF（默认 SHY.US）"),
+    equal_weight: bool = typer.Option(False, "--equal-weight", help="使用等权分配（默认 20 日逆波动率加权）"),
+    as_json: bool = typer.Option(False, "--json", help="以 JSON 格式输出"),
+) -> None:
+    """输出美股跨资产主力 ETF（SPY/QQQ/SOXX/GLD/EEM/美债）动量趋势排名与 SHY 避险配置。"""
+    from cairn.data.tushare import MacroDataStore
+    from cairn.research.rotation_scores import score_us_cross_asset_etfs
+
+    settings = load_settings()
+    macro = MacroDataStore(settings.cairn_data_dir)
+    try:
+        snap = score_us_cross_asset_etfs(
+            macro,
+            as_of_date=as_of,
+            top_k=top_k,
+            trend_ma_period=ma_period,
+            inv_vol_weight=not equal_weight,
+            safe_haven_symbol=safe_haven,
+        )
+    except ValueError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=1) from exc
+
+    if as_json:
+        typer.echo(json.dumps(snap.to_dict(), ensure_ascii=False, indent=2))
+        return
+
+    t = Table(
+        title=f"美股跨资产 ETF 动量轮动排名 ({snap.as_of_date} · Top-{snap.top_k} · MA{ma_period}→{snap.safe_haven_symbol})",
+        show_lines=False,
+    )
+    t.add_column("#", justify="right", style="bold")
+    t.add_column("代码", style="cyan")
+    t.add_column("资产名称", style="bold")
+    t.add_column("综合得分", justify="right")
+    t.add_column("建议仓位", justify="right")
+    t.add_column("R²斜率(25d)", justify="right")
+    t.add_column("20日日波", justify="right")
+    t.add_column("MA60状态", justify="center")
+    t.add_column("说明")
+    for r in snap.rows:
+        w_style = "bold green" if r.target_weight_pct > 0 else "dim"
+        vol_s = f"{r.vol_20d_pct:.2f}%" if r.vol_20d_pct is not None else "N/A"
+        t.add_row(
+            str(r.rank),
+            r.symbol,
+            r.name,
+            f"{r.score:+.3f}",
+            f"[{w_style}]{r.target_weight_pct:5.1f}%[/{w_style}]",
+            f"{r.r2_slope_25d:+.3f}",
+            vol_s,
+            "[green]↑ 站上[/green]" if r.above_ma60 else "[yellow]↓ 跌破[/yellow]",
+            r.status_note,
+        )
+    console.print(t)
+    alloc_txt = ", ".join(f"{k}: {v:.1f}%" for k, v in snap.target_allocations.items()) or "100% 现金"
+    console.print(f"[bold]最新目标配置：[/bold]{alloc_txt}")
+
+
+@factor_app.command("us-stocks")
+def factor_us_stocks_cmd(
+    top: int = typer.Option(10, "--top", "-n", min=1, max=30, help="展示前 N 只四维共振精选美股与后 N 只弱势回避美股"),
+    show_all: bool = typer.Option(False, "--all", help="展示全部已同步美股完整排名"),
+    as_of: str | None = typer.Option(None, "--date", help="指定截止交易日（YYYYMMDD 或 YYYY-MM-DD）"),
+    as_json: bool = typer.Option(False, "--json", help="以 JSON 格式输出"),
+) -> None:
+    """输出美股四维正交多因子打分（12-1m动量 + 盈利超预期SUE + TTM毛利率 + 日内机构承接，严格按 notice_date 零未来函数）。"""
+    from cairn.data.tushare import MacroDataStore
+    from cairn.research.rotation_scores import score_us_stocks
+
+    settings, _, store, _, _ = _load_runtime()
+    macro = MacroDataStore(settings.cairn_data_dir)
+    try:
+        snap = score_us_stocks(macro, store, as_of_date=as_of, top_n=top)
+    except ValueError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=1) from exc
+
+    if as_json:
+        typer.echo(json.dumps(snap.to_dict(), ensure_ascii=False, indent=2))
+        return
+
+    def _render_table(title: str, rows: list[Any]) -> Table:
+        t = Table(title=title, show_lines=False)
+        t.add_column("#", justify="right", style="bold")
+        t.add_column("代码", style="cyan")
+        t.add_column("名称", style="bold")
+        t.add_column("综合得分", justify="right")
+        t.add_column("现价", justify="right")
+        t.add_column("12-1m动量", justify="right")
+        t.add_column("SUE盈利超预期", justify="right")
+        t.add_column("TTM毛利率", justify="right")
+        t.add_column("20d日内均值", justify="right")
+        t.add_column("MA60", justify="center")
+        t.add_column("财报公告日", justify="center")
+        for r in rows:
+            sc_style = "green" if r.score > 0.3 else ("red" if r.score < -0.3 else "white")
+            m_s = f"{r.mom_240_20_pct:+.1f}%" if r.mom_240_20_pct is not None else "N/A"
+            sue_s = f"{r.sue_eps:+.2f}" if r.sue_eps is not None else "N/A"
+            gm_s = f"{r.ttm_gm_pct:.1f}%" if r.ttm_gm_pct is not None else "N/A"
+            in_s = f"{r.intraday_ret_20d_pct:+.2f}%" if r.intraday_ret_20d_pct is not None else "N/A"
+            t.add_row(
+                str(r.rank),
+                r.symbol,
+                r.name,
+                f"[{sc_style}]{r.score:+.3f}[/{sc_style}]",
+                f"${r.close:.2f}",
+                m_s,
+                sue_s,
+                gm_s,
+                in_s,
+                "[green]↑[/green]" if r.above_ma60 else "[yellow]↓[/yellow]",
+                r.pit_date or "-",
+            )
+        return t
+
+    console.print(
+        f"\n[bold cyan]美股四维正交多因子打分面板 (us_comp4_mqsi)[/bold cyan] · 截止 [bold]{snap.as_of_date}[/bold] · 共 {snap.total_stocks} 只美股"
+    )
+    if show_all:
+        console.print(_render_table("全部美股排名", snap.all_stocks))
+    else:
+        console.print(_render_table(f"四维共振精选 Top-{snap.top_n}（12-1m动量 + SUE + TTM毛利 + 日内承接）", snap.top_stocks))
+        console.print(_render_table(f"弱势回避 Bottom-{snap.top_n}", snap.bottom_stocks))
+
+
+@factor_app.command("sync-us")
+def factor_sync_us_cmd(
+    scopes: str = typer.Option(
+        "macro,etfs,fina_indicator",
+        "--scopes",
+        help="逗号分隔同步范围：macro,etfs,stocks_adj,fina_indicator,statements",
+    ),
+    symbols: Optional[str] = typer.Option(None, "--symbols", help="可选：指定美股个股列表（逗号分隔）"),
+    start_date: str = typer.Option("20150101", "--start", help="起始日期 YYYYMMDD（默认 20150101）"),
+    interval: float = typer.Option(2.0, "--interval", help="Tushare 请求最小间隔秒数（默认 2.0）"),
+    force: bool = typer.Option(False, "--force", help="忽略断点续传状态强制全量刷新"),
+) -> None:
+    """断点续传拉取 Tushare 美股研究归档（美债/TIPS/国库券、25只美股行业与跨资产ETF、美股财务指标与三大表科目）。"""
+    from cairn.data.tushare import MacroDataStore
+
+    settings, state_db, store, auth_svc, _ = _load_runtime()
+    macro = MacroDataStore(settings.cairn_data_dir)
+    sync_svc = DataSyncService(
+        auth_service=auth_svc,
+        state_db=state_db,
+        store=store,
+        macro_store=macro,
+        universe_path=settings.universe_file,
+    )
+    if not sync_svc.is_tushare_configured:
+        console.print("[bold red]✗ 未配置 TUSHARE_TOKEN，无法同步美股研究归档。[/bold red]")
+        raise typer.Exit(code=1)
+
+    scope_set = {x.strip().lower() for x in scopes.split(",") if x.strip()}
+    sym_list = [s.strip().upper() for s in symbols.split(",") if s.strip()] if symbols else None
+    res = sync_svc.sync_us_research_archive(
+        scopes=scope_set,
+        stock_symbols=sym_list,
+        start_date=start_date,
+        force_refresh=force,
+        interval=interval,
+    )
+    console.print(
+        f"[bold green]✓ 美股研究归档同步完成[/bold green] · 耗时 {res['elapsed_seconds']}s · "
+        f"请求 {res['requests']} 次 · 限频退避 {res['rate_limit_hits']} 次"
+    )
 
 
 if __name__ == "__main__":

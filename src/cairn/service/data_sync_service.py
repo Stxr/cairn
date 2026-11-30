@@ -282,6 +282,46 @@ class DataSyncService:
             log_cb=log_cb,
         )
 
+    def repair_split_cliffs(
+        self,
+        *,
+        symbols: list[str] | None = None,
+        markets: tuple[Market, ...] = (Market.US, Market.HK),
+        include_dividends: bool = False,
+        interval: float = 2.0,
+        backoff: float = 65.0,
+        log_cb: Callable[[str], None] | None = None,
+    ) -> dict[str, Any]:
+        """Reconcile US/HK split-splice cliffs in local cache and persist exact CorpActions."""
+        ts_syncer = self.build_tushare_syncer(interval=interval, backoff=backoff)
+        return ts_syncer.repair_split_cliffs(
+            symbols=symbols,
+            markets=markets,
+            include_dividends=include_dividends,
+            log_cb=log_cb,
+        )
+
+    def sync_us_research_archive(
+        self,
+        *,
+        scopes: set[str] | None = None,
+        stock_symbols: list[str] | None = None,
+        start_date: str = "20150101",
+        force_refresh: bool = False,
+        interval: float = 2.0,
+        backoff: float = 65.0,
+        log_cb: Callable[[str], None] | None = None,
+    ) -> dict[str, Any]:
+        """Run resumable US macro, sector/cross-asset ETF, and US fundamental Tushare archive sync."""
+        ts_syncer = self.build_tushare_syncer(interval=interval, backoff=backoff)
+        return ts_syncer.sync_us_research_archive(
+            scopes=scopes,
+            stock_symbols=stock_symbols,
+            start_date=start_date,
+            force_refresh=force_refresh,
+            log_cb=log_cb,
+        )
+
     async def sync_catalog(
         self,
         *,

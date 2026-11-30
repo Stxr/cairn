@@ -1775,7 +1775,7 @@ def create_app(
             end_date=end,
         )
 
-    _MACRO_STRATEGY_KEYS = {"etf_flow_regime", "macro_all_weather"}
+    _MACRO_STRATEGY_KEYS = {"etf_flow_regime", "macro_all_weather", "us_macro_all_weather"}
 
     def _build_macro_initial_state(strategy_key: str) -> dict[str, Any] | None:
         if strategy_key == "etf_flow_regime":
@@ -1792,6 +1792,15 @@ def create_app(
             ):
                 return None
             return {"macro_all_weather": bundle}
+        if strategy_key == "us_macro_all_weather":
+            bundle = macro_store.get_us_macro_bundle()
+            if not (
+                bundle.get("dy2_60d_by_date")
+                or bundle.get("dreal10_60d_by_date")
+                or bundle.get("tbr_slope_by_date")
+            ):
+                return None
+            return {"us_macro_all_weather": bundle}
         return None
 
     @app.post("/api/backtest/run")

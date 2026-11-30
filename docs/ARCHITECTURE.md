@@ -88,10 +88,10 @@ cairn/
 ├── src/cairn/
 │   ├── core/                   # models.py (Bar/Signal/OrderIntent), config.py, errors.py (领域异常)
 │   ├── broker/                 # auth.py (OAuth/Token, 双向时区转换, 模拟盘守卫)
-│   ├── data/                   # quota.py (SQLite WAL + 双限流 + symbol_catalog), catalog.py (三地目录同步/在线兜底), storage.py (Parquet+DuckDB), syncer.py, tushare.py (零依赖 HTTP 客户端 + MacroDataStore)
-│   ├── strategy/               # base.py + builtins/{macro_all_weather(五维全天候), cross_asset_rotation(跨资产ETF抗溢价轮动), etf_flow_regime, vwap_reversion, vpa_breakout, mfi_flow, ai_fusion, ema_cross, rsi_reversion, orb_breakout}.py
+│   ├── data/                   # quota.py (SQLite WAL + 双限流 + symbol_catalog), catalog.py (三地目录同步/在线兜底), storage.py (Parquet+DuckDB), syncer.py, tushare.py (零依赖 HTTP 客户端 + MacroDataStore + US/HK 拆股拼接校准与美股研究归档)
+│   ├── strategy/               # base.py + builtins/{macro_all_weather(中国五维全天候), us_macro_all_weather(美股五维利率全天候), cross_asset_rotation(跨资产ETF抗溢价轮动), etf_flow_regime, vwap_reversion, vpa_breakout, mfi_flow, ai_fusion, ema_cross, rsi_reversion, orb_breakout}.py
 │   ├── backtest/               # market_rules.py, engine.py (含 target_weight 分仓), portfolio.py (多标的共享资金池与动态横截面轮动引擎), metrics.py, grid.py (参数网格寻优)
-│   ├── research/               # factor_lab.py (轻量 Polars 因子评估器与 RD-Agent 式量化防火墙), rotation_scores.py (申万 31 行业月频与跨资产 ETF 实时打分)
+│   ├── research/               # factor_lab.py (轻量 Polars 因子评估器与 RD-Agent 式量化防火墙), rotation_scores.py (申万 31 行业、跨资产 ETF、美股五维宏观、美股跨资产 ETF 与美股四维正交多因子离线打分)
 │   ├── notify/                 # cards.py (Card 2.0 卡片/原生表格), slash_commands.py (斜杠命令清单与 v7 同步器), dispatcher.py, lark_bot.py (lark-oapi + WS)
 │   ├── execution/              # risk.py (A股硬禁/美股合规), oms.py (幂等下单/TradePush)
 │   ├── live/                   # quote_hub.py (单 WS 预热/实盘落盘/A股延迟告警), daemon.py (后台 start/stop/restart)
