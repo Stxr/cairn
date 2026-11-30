@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useDebounce } from "ahooks";
-import { Database, RefreshCw, Search, X } from "lucide-react";
+import { Check, Database, RefreshCw, Search, X } from "lucide-react";
 import { api, marketBadgeStyle } from "../../lib/api";
 import { toast } from "./Toast";
 import type { SymbolSearchItem } from "../../types/api";
@@ -187,6 +187,7 @@ interface AutocompleteMenuProps {
   hasMore: boolean;
   query: string;
   activeIdx: number;
+  selectedSet?: Set<string>;
   catalogTotal: number | null;
   syncingCatalog: boolean;
   onHoverIdx: (idx: number) => void;
@@ -205,6 +206,7 @@ function AutocompleteMenu({
   hasMore,
   query,
   activeIdx,
+  selectedSet,
   catalogTotal,
   syncingCatalog,
   onHoverIdx,
@@ -323,12 +325,13 @@ function AutocompleteMenu({
               {visibleItems.map((item, relIdx) => {
                 const idx = startIdx + relIdx;
                 const isActive = idx === activeIdx;
+                const isPicked = selectedSet?.has(item.symbol.toUpperCase()) ?? false;
                 return (
                   <button
                     key={item.symbol}
                     type="button"
                     role="option"
-                    aria-selected={isActive}
+                    aria-selected={isPicked || isActive}
                     data-option-idx={idx}
                     style={{ height: ROW_HEIGHT }}
                     onMouseEnter={() => onHoverIdx(idx)}
@@ -340,6 +343,8 @@ function AutocompleteMenu({
                     className={`flex w-full items-center justify-between gap-2.5 rounded-lg px-2.5 text-left text-xs transition cursor-pointer ${
                       isActive
                         ? "bg-cyan-500/15 text-slate-100"
+                        : isPicked
+                        ? "bg-cyan-500/8 text-cyan-100 hover:bg-cyan-500/15"
                         : "text-slate-200 hover:bg-slate-800/80"
                     }`}
                   >
@@ -359,6 +364,12 @@ function AutocompleteMenu({
                       )}
                     </div>
                     <div className="flex items-center gap-1 shrink-0">
+                      {isPicked && (
+                        <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-full bg-cyan-500/20 text-cyan-200 border border-cyan-500/40 text-[10px]">
+                          <Check className="w-2.5 h-2.5" />
+                          已选
+                        </span>
+                      )}
                       {item.cached && (
                         <span className="px-1.5 py-0.5 rounded bg-emerald-500/12 text-emerald-300 border border-emerald-500/25 text-[10px]">
                           已缓存
@@ -703,9 +714,17 @@ export function SymbolMultiInput({
   };
 
   const handlePick = (item: SymbolSearchItem) => {
-    addSymbol(item.symbol, item.name);
+    const clean = item.symbol.trim().toUpperCase();
+    if (symbols.some((s) => s.toUpperCase() === clean)) {
+      removeSymbol(clean);
+      setQuery("");
+    } else {
+      addSymbol(clean, item.name);
+    }
     inputRef.current?.focus();
   };
+
+  const selectedSet = new Set(symbols.map((s) => s.toUpperCase()));
 
   const handleSyncCatalog = async () => {
     setSyncingCatalog(true);
@@ -744,17 +763,17 @@ export function SymbolMultiInput({
           return (
             <span
               key={sym}
-              className="inline-flex items-center gap-1 rounded-md bg-slate-800/90 border border-slate-700/70 px-2 py-0.5 text-xs"
+              className="inline-flex items-center gap-1.5 rounded-full bg-cyan-500/10 border border-cyan-500/30 px-2.5 py-0.5 text-xs"
             >
-              <span className="font-mono-num font-medium text-slate-100">{sym}</span>
-              {name && <span className="text-slate-400 text-[11px] font-sans">{name}</span>}
+              <span className="font-mono-num font-medium text-cyan-100">{sym}</span>
+              {name && <span className="text-slate-300/90 text-[11px] font-sans">{name}</span>}
               <button
                 type="button"
                 onClick={(e) => {
                   e.stopPropagation();
                   removeSymbol(sym);
                 }}
-                className="text-slate-500 hover:text-slate-200 ml-0.5 cursor-pointer"
+                className="text-slate-400 hover:text-rose-300 transition cursor-pointer"
                 aria-label={`移除 ${sym}`}
               >
                 <X className="w-3 h-3" />
@@ -840,6 +859,7 @@ export function SymbolMultiInput({
           hasMore={hasMore}
           query={query}
           activeIdx={activeIdx}
+          selectedSet={selectedSet}
           catalogTotal={catalogTotal}
           syncingCatalog={syncingCatalog}
           onHoverIdx={setActiveIdx}

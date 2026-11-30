@@ -19,16 +19,19 @@ import {
   Search,
   Send,
   ShieldCheck,
+  Sparkles,
   Square,
   Terminal,
   Trash2,
   X,
 } from "lucide-react";
 import { Alert } from "../components/ui/Alert";
+import { Select, type SelectOption } from "../components/ui/Select";
 import { SymbolMultiInput } from "../components/ui/SymbolInput";
 import { toast } from "../components/ui/Toast";
 import { api, formatIsoShort, marketBadgeStyle } from "../lib/api";
 import { toUnixSeconds } from "../lib/date";
+import { getStrategyHelp } from "../lib/glossary";
 import { getInitialTabParams, readEnumParam, useTabQuerySync } from "../lib/router";
 import type {
   ConfiguredStrategy,
@@ -53,12 +56,12 @@ const CHANNEL_LABELS: Record<string, string> = {
   macos: "macOS",
 };
 
-const STRATEGY_PERIOD_OPTIONS: { value: Period; label: string }[] = [
-  { value: "day", label: "day (D1 盘后)" },
-  { value: "1m", label: "1m (盘中)" },
-  { value: "5m", label: "5m (盘中)" },
-  { value: "15m", label: "15m (盘中)" },
-  { value: "1h", label: "1h (盘中)" },
+const STRATEGY_PERIOD_OPTIONS: SelectOption<Period>[] = [
+  { value: "day", label: "day", hint: "D1 盘后" },
+  { value: "1m", label: "1m", hint: "盘中分钟" },
+  { value: "5m", label: "5m", hint: "盘中分钟" },
+  { value: "15m", label: "15m", hint: "盘中分钟" },
+  { value: "1h", label: "1h", hint: "盘中小时" },
 ];
 
 export function LiveMonitorView({
@@ -113,7 +116,7 @@ export function LiveMonitorView({
     name: string;
     type: string;
     period: Period;
-    symbolsText: string;
+    symbols: string[];
     channels: string[];
     buyOnly: boolean;
     enabled: boolean;
@@ -123,6 +126,37 @@ export function LiveMonitorView({
   const [channelBusyKey, setChannelBusyKey] = useState<string | null>(null);
   const [macroBusy, setMacroBusy] = useState(false);
   const [macroSchedBusy, setMacroSchedBusy] = useState(false);
+
+  const strategyTypeOptions = useMemo<SelectOption<string>[]>(() => {
+    const source: Pick<StrategyMeta, "type" | "display_name" | "category" | "description">[] =
+      strategyBuiltins.length > 0
+        ? strategyBuiltins
+        : [
+            { type: "macro_all_weather", display_name: "五维宏观全天候打分卡", category: "macro", description: "" },
+            { type: "ema_cross", display_name: "EMA 双均线交叉", category: "classic", description: "" },
+            { type: "rsi_reversion", display_name: "RSI + 布林带均值回归", category: "classic", description: "" },
+            { type: "orb_breakout", display_name: "ORB 开盘区间突破", category: "classic", description: "" },
+          ];
+    const order: Record<string, number> = { macro: 0, volume_price: 1, ai: 2, classic: 3 };
+    const hintLabel: Record<string, string> = {
+      macro: "宏观",
+      volume_price: "量价",
+      ai: "AI",
+      classic: "经典",
+    };
+    return [...source]
+      .sort((a, b) => (order[a.category ?? "classic"] ?? 9) - (order[b.category ?? "classic"] ?? 9))
+      .map((s) => ({
+        value: s.type,
+        label: s.display_name,
+        icon:
+          s.category === "ai" ? (
+            <Sparkles className="w-3.5 h-3.5 text-indigo-300 shrink-0" />
+          ) : undefined,
+        hint: hintLabel[s.category ?? "classic"] ?? "经典",
+        help: getStrategyHelp(s.type, s.display_name, s.description),
+      }));
+  }, [strategyBuiltins]);
 
   const openNewStrategyEditor = () => {
     const defaultType = strategyBuiltins[0]?.type ?? "macro_all_weather";
@@ -136,7 +170,7 @@ export function LiveMonitorView({
       name: `${defaultType}_custom`,
       type: defaultType,
       period: defaultType.includes("macro") || defaultType === "etf_flow_regime" ? "day" : "1m",
-      symbolsText: "159915.SZ",
+      symbols: ["159915.SZ"],
       channels: [],
       buyOnly: false,
       enabled: true,
@@ -150,7 +184,7 @@ export function LiveMonitorView({
       name: st.name,
       type: st.type,
       period: st.period,
-      symbolsText: st.symbols.join(", "),
+      symbols: [...st.symbols],
       channels: st.channels ?? [],
       buyOnly: Boolean(st.buy_only),
       enabled: st.enabled,
@@ -160,16 +194,15 @@ export function LiveMonitorView({
 
   const handleSaveStrategy = async () => {
     if (!editingStrategy) return;
-    const syms = editingStrategy.symbolsText
-      .split(/[,\s;]+/)
-      .map((s) => s.trim().toUpperCase())
-      .filter(Boolean);
+    const syms = Array.from(
+      new Set(editingStrategy.symbols.map((s) => s.trim().toUpperCase()).filter(Boolean))
+    );
     if (!editingStrategy.name.trim()) {
       toast.warning("请输入策略实例名称");
       return;
     }
     if (syms.length === 0) {
-      toast.warning("请至少输入一个监听标的（如 159915.SZ）");
+      toast.warning("请至少选择一个监听标的（如 159915.SZ）");
       return;
     }
     let parsedParams: Record<string, number> = {};
@@ -981,7 +1014,7 @@ export function LiveMonitorView({
               <div className="space-y-2 max-h-[460px] overflow-y-auto pr-1">
                 {items.length === 0 ? (
                   <p className="text-xs text-slate-500 py-3 text-center">
-                    {q ? "无匹配标的" : "未在 universe.yaml 中配置标的"}
+                    {q ? "无匹配标的" : "暂无观察池标的，可在上方搜索添加"}
                   </p>
                 ) : (
                   items.map((w) => {
@@ -1145,15 +1178,15 @@ export function LiveMonitorView({
                   disabled={!editingStrategy.isNew}
                   value={editingStrategy.name}
                   onChange={(e) => setEditingStrategy({ ...editingStrategy, name: e.target.value })}
-                  className="w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono-num text-slate-100 disabled:opacity-60"
+                  className="w-full min-h-[34px] rounded-lg border border-slate-700/80 bg-slate-900/90 px-2.5 py-1.5 font-mono-num text-slate-100 focus:border-cyan-500/80 focus:outline-none disabled:opacity-60"
                 />
               </div>
               <div>
                 <label className="block text-[11px] text-slate-400 mb-1">策略类型</label>
-                <select
+                <Select
                   value={editingStrategy.type}
-                  onChange={(e) => {
-                    const nextType = e.target.value;
+                  options={strategyTypeOptions}
+                  onChange={(nextType) => {
                     const meta = strategyBuiltins.find((b) => b.type === nextType);
                     const defParams: Record<string, number> = {};
                     for (const spec of meta?.params ?? []) {
@@ -1169,49 +1202,34 @@ export function LiveMonitorView({
                       paramsText: JSON.stringify(defParams),
                     });
                   }}
-                  className="w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-100"
-                >
-                  {(strategyBuiltins.length > 0
-                    ? strategyBuiltins
-                    : [
-                        { type: "macro_all_weather", display_name: "五维宏观全天候打分卡" },
-                        { type: "ema_cross", display_name: "EMA 双均线交叉" },
-                        { type: "rsi_reversion", display_name: "RSI + 布林带均值回归" },
-                        { type: "orb_breakout", display_name: "ORB 开盘区间突破" },
-                      ]
-                  ).map((b) => (
-                    <option key={b.type} value={b.type}>
-                      {b.display_name} ({b.type})
-                    </option>
-                  ))}
-                </select>
+                  buttonClassName="px-2.5 py-1.5"
+                  ariaLabel="策略类型"
+                />
               </div>
               <div>
                 <label className="block text-[11px] text-slate-400 mb-1">运行周期</label>
-                <select
+                <Select
                   value={editingStrategy.period}
-                  onChange={(e) =>
-                    setEditingStrategy({ ...editingStrategy, period: e.target.value as Period })
-                  }
-                  className="w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono-num text-slate-100"
-                >
-                  {STRATEGY_PERIOD_OPTIONS.map((opt) => (
-                    <option key={opt.value} value={opt.value}>
-                      {opt.label}
-                    </option>
-                  ))}
-                </select>
+                  options={STRATEGY_PERIOD_OPTIONS}
+                  onChange={(v) => setEditingStrategy({ ...editingStrategy, period: v })}
+                  buttonClassName="px-2.5 py-1.5 font-mono-num"
+                  ariaLabel="运行周期"
+                />
               </div>
             </div>
             <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 text-xs">
               <div>
-                <label className="block text-[11px] text-slate-400 mb-1">监听标的（逗号/空格分隔）</label>
-                <input
-                  type="text"
-                  value={editingStrategy.symbolsText}
-                  onChange={(e) => setEditingStrategy({ ...editingStrategy, symbolsText: e.target.value })}
-                  placeholder="如 159915.SZ, 399006.SZ"
-                  className="w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono-num text-slate-100"
+                <label className="block text-[11px] text-slate-400 mb-1">
+                  监听标的（支持搜索自动补全与多选）
+                </label>
+                <SymbolMultiInput
+                  symbols={editingStrategy.symbols}
+                  symbolNames={mergedSymbolNames}
+                  onChange={(syms) => setEditingStrategy({ ...editingStrategy, symbols: syms })}
+                  onResolveName={(sym, name) => {
+                    onResolveSymbolName?.(sym, name);
+                  }}
+                  placeholder="搜索代码或名称多选添加，如 创业板ETF / 159915.SZ / NVDA"
                 />
               </div>
               <div>
@@ -1220,7 +1238,7 @@ export function LiveMonitorView({
                   type="text"
                   value={editingStrategy.paramsText}
                   onChange={(e) => setEditingStrategy({ ...editingStrategy, paramsText: e.target.value })}
-                  className="w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono-num text-slate-100"
+                  className="w-full min-h-[34px] rounded-lg border border-slate-700/80 bg-slate-900/90 px-2.5 py-1.5 font-mono-num text-slate-100 focus:border-cyan-500/80 focus:outline-none"
                 />
               </div>
             </div>
