@@ -9,6 +9,7 @@ import {
   Loader2,
   Newspaper,
   Play,
+  RefreshCw,
   ShieldAlert,
   Sparkles,
   TrendingUp,
@@ -21,6 +22,7 @@ import { HelpPopover } from "../components/ui/HelpPopover";
 import { KpiCard } from "../components/ui/KpiCard";
 import { NumberInput } from "../components/ui/NumberInput";
 import { Select, type SelectOption } from "../components/ui/Select";
+import { StrategyParamsFields } from "../components/ui/StrategyParamsFields";
 import { SymbolInput } from "../components/ui/SymbolInput";
 import {
   CustomDateRangeRow,
@@ -258,6 +260,8 @@ export function BacktestWorkbench({
 
   const currentSymbolName = getSymbolName(symbol);
 
+  const [syncingLatest, setSyncingLatest] = useState(false);
+
   const executeBacktest = async (override?: {
     symbol?: string;
     period?: Period;
@@ -273,6 +277,8 @@ export function BacktestWorkbench({
     positionPct?: number;
     cashYield?: number;
     slippageBps?: number;
+    refreshLatest?: boolean;
+    manualRefresh?: boolean;
   }) => {
     const sym = (override?.symbol ?? symbol).trim().toUpperCase();
     const per = override?.period ?? period;
@@ -296,6 +302,7 @@ export function BacktestWorkbench({
     }
     const seq = ++runSeqRef.current;
     setLoading(true);
+    if (override?.refreshLatest) setSyncingLatest(true);
     try {
       const data = await api.runBacktest({
         symbol: sym,
@@ -312,19 +319,27 @@ export function BacktestWorkbench({
         adjust: effAdjust,
         session: effSession,
         auto_sync: autoSync,
+        refresh_latest: Boolean(override?.refreshLatest),
         ai_model: stType === "ai_fusion" && aiModel ? aiModel : null,
         ai_thinking_level: stType === "ai_fusion" && aiThinking ? aiThinking : null,
       });
       if (runSeqRef.current !== seq) return;
       setResult(data);
-      if (data.sync_info?.synced) {
-        toast.success(`已自动同步 ${data.sync_info.fetched_bars.toLocaleString()} 根 K 线`, {
+      if (data.sync_info?.synced && data.sync_info.fetched_bars > 0) {
+        toast.success(`已同步最新 ${data.sync_info.fetched_bars.toLocaleString()} 根 K 线`, {
           description: `${data.sync_info.api_calls} 次 API · ${
             data.sync_info.new_quota_consumed ? "新占 1 个月度标的配额" : "复用本月配额"
           }，已写入本地缓存`,
           duration: 5000,
         });
         onDataChanged?.();
+      } else if (override?.manualRefresh) {
+        const note = data.sync_info?.note ?? "";
+        if (note.includes("失败") || note.includes("未同步") || note.includes("配额")) {
+          toast.warning(note);
+        } else {
+          toast.info("本地已是最新 K 线，无需额外拉取");
+        }
       }
       if (override?.focusTime) {
         setFocusTime(override.focusTime);
@@ -337,6 +352,7 @@ export function BacktestWorkbench({
     } finally {
       if (runSeqRef.current === seq) {
         setLoading(false);
+        setSyncingLatest(false);
       }
     }
   };
@@ -466,6 +482,7 @@ export function BacktestWorkbench({
         strategyType: validStrat,
         params: mergedParams,
         focusTime: initialUrlFocus,
+        refreshLatest: true,
       });
       return;
     }
@@ -490,6 +507,7 @@ export function BacktestWorkbench({
         period: runPeriod,
         strategyType: strat.type,
         params: defParams,
+        refreshLatest: true,
       });
     }
   }, [cacheItems, strategies]);
@@ -745,36 +763,12 @@ export function BacktestWorkbench({
           )}
 
           {activeStrategy && (
-            <div className="grid grid-cols-2 gap-2.5 pt-1">
-              {activeStrategy.params.map((spec) => (
-                <div key={spec.name}>
-                  <label
-                    className="block text-[11px] text-slate-400 mb-1 truncate"
-                    title={spec.description}
-                  >
-                    {spec.label}
-                  </label>
-                  <input
-                    type="number"
-                    min={spec.min}
-                    max={spec.max}
-                    step={spec.step}
-                    value={params[spec.name] ?? spec.default}
-                    onChange={(e) => {
-                      const v =
-                        spec.type === "int"
-                          ? parseInt(e.target.value, 10)
-                          : parseFloat(e.target.value);
-                      setParams((prev) => ({
-                        ...prev,
-                        [spec.name]: Number.isFinite(v) ? v : spec.default,
-                      }));
-                    }}
-                    className="w-full rounded-lg border border-slate-700/80 bg-slate-900/90 px-2.5 py-1.5 text-xs text-slate-100 font-mono-num focus:border-cyan-500 focus:outline-none"
-                  />
-                </div>
-              ))}
-            </div>
+            <StrategyParamsFields
+              specs={activeStrategy.params}
+              values={params}
+              className="pt-1"
+              onChange={(name, val) => setParams((prev) => ({ ...prev, [name]: val }))}
+            />
           )}
         </div>
 
@@ -856,19 +850,31 @@ export function BacktestWorkbench({
 
         {/* Action Buttons */}
         <div className="pt-1 space-y-2">
-          <button
-            type="button"
-            disabled={loading}
-            onClick={() => void executeBacktest()}
-            className="w-full inline-flex items-center justify-center gap-2 rounded-lg bg-gradient-to-r from-cyan-500 to-emerald-500 px-4 py-2.5 text-xs font-semibold text-slate-950 shadow-lg shadow-cyan-500/20 hover:brightness-110 disabled:opacity-60 transition cursor-pointer"
-          >
-            {loading ? (
-              <Loader2 className="w-4 h-4 animate-spin" />
-            ) : (
-              <Play className="w-3.5 h-3.5 fill-current" />
-            )}
-            {loading ? "同步 / 回测计算中..." : "运行单标的回测"}
-          </button>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              disabled={loading}
+              onClick={() => void executeBacktest()}
+              className="flex-1 inline-flex items-center justify-center gap-2 rounded-lg bg-gradient-to-r from-cyan-500 to-emerald-500 px-3.5 py-2.5 text-xs font-semibold text-slate-950 shadow-lg shadow-cyan-500/20 hover:brightness-110 disabled:opacity-60 transition cursor-pointer"
+            >
+              {loading && !syncingLatest ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : (
+                <Play className="w-3.5 h-3.5 fill-current" />
+              )}
+              {loading && !syncingLatest ? "回测计算中..." : "运行单标的回测"}
+            </button>
+            <button
+              type="button"
+              disabled={loading}
+              onClick={() => void executeBacktest({ refreshLatest: true, manualRefresh: true })}
+              title="增量拉取最新 K 线并重新回测"
+              className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-cyan-500/40 bg-cyan-500/12 px-3 py-2.5 text-xs font-medium text-cyan-200 hover:bg-cyan-500/22 disabled:opacity-60 transition cursor-pointer shrink-0"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${syncingLatest ? "animate-spin" : ""}`} />
+              {syncingLatest ? "同步中" : "同步最新"}
+            </button>
+          </div>
 
           <div className="grid grid-cols-2 gap-2">
             {onOpenCompare && (

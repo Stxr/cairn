@@ -19,6 +19,7 @@ import {
   Search,
   Send,
   ShieldCheck,
+  SlidersHorizontal,
   Sparkles,
   Square,
   Terminal,
@@ -27,6 +28,11 @@ import {
 } from "lucide-react";
 import { Alert } from "../components/ui/Alert";
 import { Select, type SelectOption } from "../components/ui/Select";
+import {
+  StrategyParamsModal,
+  buildStrategyParamDefaults,
+  countCustomizedParams,
+} from "../components/ui/StrategyParamsFields";
 import { SymbolMultiInput } from "../components/ui/SymbolInput";
 import { toast } from "../components/ui/Toast";
 import { api, formatIsoShort, marketBadgeStyle } from "../lib/api";
@@ -120,12 +126,18 @@ export function LiveMonitorView({
     channels: string[];
     buyOnly: boolean;
     enabled: boolean;
-    paramsText: string;
+    params: Record<string, number>;
   } | null>(null);
+  const [paramsModalOpen, setParamsModalOpen] = useState(false);
   const [strategySaving, setStrategySaving] = useState(false);
   const [channelBusyKey, setChannelBusyKey] = useState<string | null>(null);
   const [macroBusy, setMacroBusy] = useState(false);
   const [macroSchedBusy, setMacroSchedBusy] = useState(false);
+
+  const editingStrategyMeta = useMemo<StrategyMeta | null>(() => {
+    if (!editingStrategy) return null;
+    return strategyBuiltins.find((b) => b.type === editingStrategy.type) ?? null;
+  }, [editingStrategy, strategyBuiltins]);
 
   const strategyTypeOptions = useMemo<SelectOption<string>[]>(() => {
     const source: Pick<StrategyMeta, "type" | "display_name" | "category" | "description">[] =
@@ -161,10 +173,7 @@ export function LiveMonitorView({
   const openNewStrategyEditor = () => {
     const defaultType = strategyBuiltins[0]?.type ?? "macro_all_weather";
     const meta = strategyBuiltins.find((b) => b.type === defaultType);
-    const defaultParams: Record<string, number> = {};
-    for (const spec of meta?.params ?? []) {
-      defaultParams[spec.name] = spec.default;
-    }
+    const defaultParams = buildStrategyParamDefaults(meta?.params ?? []);
     setEditingStrategy({
       isNew: true,
       name: `${defaultType}_custom`,
@@ -174,11 +183,16 @@ export function LiveMonitorView({
       channels: [],
       buyOnly: false,
       enabled: true,
-      paramsText: Object.keys(defaultParams).length ? JSON.stringify(defaultParams) : "{}",
+      params: defaultParams,
     });
   };
 
   const openEditStrategyEditor = (st: ConfiguredStrategy) => {
+    const meta = strategyBuiltins.find((b) => b.type === st.type);
+    const mergedParams = {
+      ...buildStrategyParamDefaults(meta?.params ?? []),
+      ...(st.params ?? {}),
+    };
     setEditingStrategy({
       isNew: false,
       name: st.name,
@@ -188,7 +202,7 @@ export function LiveMonitorView({
       channels: st.channels ?? [],
       buyOnly: Boolean(st.buy_only),
       enabled: st.enabled,
-      paramsText: JSON.stringify(st.params ?? {}),
+      params: mergedParams,
     });
   };
 
@@ -205,16 +219,6 @@ export function LiveMonitorView({
       toast.warning("请至少选择一个监听标的（如 159915.SZ）");
       return;
     }
-    let parsedParams: Record<string, number> = {};
-    try {
-      const raw = editingStrategy.paramsText.trim() ? JSON.parse(editingStrategy.paramsText) : {};
-      if (raw && typeof raw === "object" && !Array.isArray(raw)) {
-        parsedParams = raw as Record<string, number>;
-      }
-    } catch {
-      toast.error("策略参数需为合法 JSON 对象，例如 {\"fast_period\": 9}");
-      return;
-    }
     setStrategySaving(true);
     try {
       await api.upsertMonitorStrategy({
@@ -223,11 +227,12 @@ export function LiveMonitorView({
         enabled: editingStrategy.enabled,
         period: editingStrategy.period,
         symbols: syms,
-        params: parsedParams,
+        params: editingStrategy.params,
         channels: editingStrategy.channels,
         buy_only: editingStrategy.buyOnly,
       });
       toast.success(editingStrategy.isNew ? "已新增监控策略（已存入数据库）" : "监控策略已更新");
+      setParamsModalOpen(false);
       setEditingStrategy(null);
       await fetchOnce();
       onDataChanged?.();
@@ -1188,10 +1193,6 @@ export function LiveMonitorView({
                   options={strategyTypeOptions}
                   onChange={(nextType) => {
                     const meta = strategyBuiltins.find((b) => b.type === nextType);
-                    const defParams: Record<string, number> = {};
-                    for (const spec of meta?.params ?? []) {
-                      defParams[spec.name] = spec.default;
-                    }
                     setEditingStrategy({
                       ...editingStrategy,
                       type: nextType,
@@ -1199,7 +1200,7 @@ export function LiveMonitorView({
                         nextType.includes("macro") || nextType === "etf_flow_regime"
                           ? "day"
                           : editingStrategy.period,
-                      paramsText: JSON.stringify(defParams),
+                      params: buildStrategyParamDefaults(meta?.params ?? []),
                     });
                   }}
                   buttonClassName="px-2.5 py-1.5"
@@ -1233,15 +1234,60 @@ export function LiveMonitorView({
                 />
               </div>
               <div>
-                <label className="block text-[11px] text-slate-400 mb-1">策略参数 JSON（留空使用默认）</label>
-                <input
-                  type="text"
-                  value={editingStrategy.paramsText}
-                  onChange={(e) => setEditingStrategy({ ...editingStrategy, paramsText: e.target.value })}
-                  className="w-full min-h-[34px] rounded-lg border border-slate-700/80 bg-slate-900/90 px-2.5 py-1.5 font-mono-num text-slate-100 focus:border-cyan-500/80 focus:outline-none"
-                />
+                <label className="block text-[11px] text-slate-400 mb-1">策略参数配置</label>
+                {(() => {
+                  const specs = editingStrategyMeta?.params ?? [];
+                  const customCount = countCustomizedParams(specs, editingStrategy.params);
+                  const previewChips = specs
+                    .filter((sp) => {
+                      if (customCount === 0) return true;
+                      const v = editingStrategy.params[sp.name] ?? sp.default;
+                      return Math.abs(v - sp.default) > 1e-9;
+                    })
+                    .slice(0, 3);
+                  return (
+                    <button
+                      type="button"
+                      onClick={() => setParamsModalOpen(true)}
+                      disabled={!editingStrategyMeta || specs.length === 0}
+                      className="w-full min-h-[34px] flex items-center justify-between gap-2 rounded-lg border border-slate-700/80 bg-slate-900/90 px-2.5 py-1.5 text-left text-xs text-slate-200 hover:border-cyan-500/60 hover:bg-slate-900 disabled:opacity-50 transition cursor-pointer"
+                    >
+                      <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
+                        <SlidersHorizontal className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+                        <span className="font-medium text-slate-100 shrink-0">
+                          {specs.length === 0
+                            ? "无额外参数"
+                            : customCount > 0
+                            ? `已自定义 ${customCount} / ${specs.length} 项`
+                            : `默认参数（共 ${specs.length} 项）`}
+                        </span>
+                        {previewChips.map((sp) => {
+                          const val = editingStrategy.params[sp.name] ?? sp.default;
+                          return (
+                            <span
+                              key={sp.name}
+                              className="hidden sm:inline-flex items-center rounded-full bg-slate-800/90 border border-slate-700/80 px-2 py-0.5 text-[10px] text-slate-300 font-mono-num"
+                            >
+                              {sp.label}: {val}
+                            </span>
+                          );
+                        })}
+                      </div>
+                      <span className="text-[11px] text-cyan-300 shrink-0">配置 ↗</span>
+                    </button>
+                  );
+                })()}
               </div>
             </div>
+            <StrategyParamsModal
+              open={paramsModalOpen}
+              strategy={editingStrategyMeta}
+              values={editingStrategy.params}
+              onClose={() => setParamsModalOpen(false)}
+              onApply={(nextParams) =>
+                setEditingStrategy((prev) => (prev ? { ...prev, params: nextParams } : prev))
+              }
+            />
             <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
               <div className="flex flex-wrap items-center gap-3 text-[11px] text-slate-300">
                 <span className="text-slate-400">指定推送渠道（都不勾则跟随全局）:</span>

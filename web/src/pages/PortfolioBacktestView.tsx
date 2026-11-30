@@ -15,6 +15,7 @@ import { HelpPopover } from "../components/ui/HelpPopover";
 import { KpiCard } from "../components/ui/KpiCard";
 import { NumberInput } from "../components/ui/NumberInput";
 import { Select, type SelectOption } from "../components/ui/Select";
+import { StrategyParamsFields } from "../components/ui/StrategyParamsFields";
 import { SymbolInput } from "../components/ui/SymbolInput";
 import {
   CustomDateRangeRow,
@@ -661,34 +662,15 @@ export function PortfolioBacktestView({
             />
 
             {activeStrategy && (
-              <div className="grid grid-cols-2 gap-2 pt-1">
-                {activeStrategy.params.map((spec) => (
-                  <div key={spec.name}>
-                    <label
-                      className="block text-[11px] text-slate-400 mb-1 truncate"
-                      title={spec.description}
-                    >
-                      {spec.label}
-                    </label>
-                    <input
-                      type="number"
-                      min={spec.min}
-                      max={spec.max}
-                      step={spec.step}
-                      value={params[spec.name] ?? spec.default}
-                      onChange={(e) => {
-                        setActivePresetId("");
-                        const raw = e.target.value;
-                        setParams((prev) => ({
-                          ...prev,
-                          [spec.name]: spec.type === "int" ? parseInt(raw, 10) || 0 : parseFloat(raw) || 0,
-                        }));
-                      }}
-                      className="w-full rounded-md border border-slate-700/80 bg-slate-950/90 px-2.5 py-1.5 text-xs font-mono-num text-slate-100 focus:outline-none focus:border-cyan-500/60"
-                    />
-                  </div>
-                ))}
-              </div>
+              <StrategyParamsFields
+                specs={activeStrategy.params}
+                values={params}
+                className="pt-1"
+                onChange={(name, val) => {
+                  setActivePresetId("");
+                  setParams((prev) => ({ ...prev, [name]: val }));
+                }}
+              />
             )}
           </div>
 

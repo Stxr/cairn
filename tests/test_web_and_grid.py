@@ -323,6 +323,28 @@ def test_web_api_auto_sync_on_cache_miss_and_manual_sync(tmp_path: Path) -> None
     assert "sync_info" not in r2.json()
     assert sync_calls == ["700.HK"]
 
+    # Third call: explicit refresh_latest=True triggers incremental tail sync even with warm cache
+    r3 = client.post(
+        "/api/backtest/run",
+        json={
+            "symbol": "700.HK",
+            "period": "1m",
+            "strategy_type": "ema_cross",
+            "params": {"fast_period": 5, "slow_period": 15},
+            "auto_sync": True,
+            "refresh_latest": True,
+        },
+    )
+    assert r3.status_code == 200
+    assert r3.json()["sync_info"]["synced"] is True
+    assert sync_calls == ["700.HK", "700.HK"]
+
+    # GET /api/bars with refresh_latest=true also triggers incremental tail sync
+    r_bars = client.get("/api/bars", params={"symbol": "700.HK", "period": "1m", "refresh_latest": "true"})
+    assert r_bars.status_code == 200
+    assert r_bars.json()["sync_info"]["synced"] is True
+    assert sync_calls == ["700.HK", "700.HK", "700.HK"]
+
     # Manual /api/sync endpoint
     r_sync = client.post(
         "/api/sync",
@@ -330,7 +352,7 @@ def test_web_api_auto_sync_on_cache_miss_and_manual_sync(tmp_path: Path) -> None
     )
     assert r_sync.status_code == 200
     assert r_sync.json()["total_fetched_bars"] == 120
-    assert sync_calls == ["700.HK", "AAPL.US"]
+    assert sync_calls == ["700.HK", "700.HK", "700.HK", "AAPL.US"]
 
 
 def test_symbol_catalog_normalization_and_search_api(tmp_path: Path) -> None:

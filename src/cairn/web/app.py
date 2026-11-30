@@ -472,6 +472,7 @@ def create_app(
         end: str | None,
         days: int | None,
         auto_sync: bool,
+        refresh_latest: bool = False,
     ) -> tuple[list[Bar], dict[str, Any] | None]:
         cov = db.get_sync_coverage(symbol, period.value, session.value)
         start_dt, end_dt = _parse_date_bounds(
@@ -480,17 +481,31 @@ def create_app(
         bars = await asyncio.to_thread(
             data_store.load_bars, symbol, period, start_dt, end_dt, session, adjust
         )
-        if bars:
+        if bars and not refresh_latest:
             return bars, None
 
-        if not auto_sync:
+        if not bars and not auto_sync and not refresh_latest:
             raise HTTPException(
                 status_code=404,
                 detail=f"本地缓存暂无 {symbol} ({period.value}/{session.value}) 数据，请开启「缓存缺失时自动拉取」或在「缓存与配额」页一键同步。",
             )
 
-        # Cache miss with auto_sync enabled -> pull via HTTP HistorySyncer (quota & rate-limit protected)
-        sync_start, sync_end = _parse_date_bounds(start, end, days, latest_cached_iso=None)
+        # Cache miss or explicit tail refresh -> pull via HTTP DataSyncService (quota & rate-limit protected)
+        now_utc = datetime.now(timezone.utc)
+        if bars and refresh_latest and cov and cov.get("latest_ts"):
+            # Lightweight tail-only sync from slightly before latest_ts up to now (avoids re-backfilling head history)
+            try:
+                cached_latest = datetime.fromisoformat(cov["latest_ts"]).astimezone(timezone.utc)
+            except ValueError:
+                cached_latest = now_utc - timedelta(days=7)
+            overlap = timedelta(days=5) if period == Period.DAY else timedelta(days=2)
+            sync_start: datetime | None = cached_latest - overlap
+            sync_end: datetime | None = now_utc
+        else:
+            sync_start, sync_end = _parse_date_bounds(start, end, days, latest_cached_iso=None)
+            if refresh_latest:
+                sync_end = now_utc
+
         try:
             rep = await _sync_symbol_now(
                 symbol=symbol,
@@ -500,11 +515,41 @@ def create_app(
                 end_dt=sync_end,
                 force_refresh=False,
             )
-        except CairnDomainError:
+        except CairnDomainError as exc:
+            if bars and refresh_latest:
+                return bars, {
+                    "synced": False,
+                    "cache_hit_only": True,
+                    "fetched_bars": 0,
+                    "total_cached_bars": len(bars),
+                    "api_calls": 0,
+                    "new_quota_consumed": False,
+                    "note": f"未同步最新数据（沿用本地缓存）：{exc}",
+                }
             raise
         except QuotaBudgetExceededError as exc:
+            if bars and refresh_latest:
+                return bars, {
+                    "synced": False,
+                    "cache_hit_only": True,
+                    "fetched_bars": 0,
+                    "total_cached_bars": len(bars),
+                    "api_calls": 0,
+                    "new_quota_consumed": False,
+                    "note": f"配额保护已跳过同步（沿用本地缓存）：{exc}",
+                }
             raise HTTPException(status_code=429, detail=str(exc)) from exc
         except Exception as exc:
+            if bars and refresh_latest:
+                return bars, {
+                    "synced": False,
+                    "cache_hit_only": True,
+                    "fetched_bars": 0,
+                    "total_cached_bars": len(bars),
+                    "api_calls": 0,
+                    "new_quota_consumed": False,
+                    "note": f"同步最新失败（沿用本地缓存）：{exc}",
+                }
             raise HTTPException(
                 status_code=503,
                 detail=f"本地缓存暂无 {symbol} ({period.value}/{session.value})，且自动从 Longbridge 同步失败：{exc}",
@@ -515,11 +560,14 @@ def create_app(
         start_after, end_after = _parse_date_bounds(
             start, end, days, latest_cached_iso=cov_after["latest_ts"] if cov_after else None
         )
-        bars = await asyncio.to_thread(
+        bars_after = await asyncio.to_thread(
             data_store.load_bars, symbol, period, start_after, end_after, session, adjust
         )
+        if bars_after:
+            bars = bars_after
         sync_info = {
-            "synced": True,
+            "synced": bool(rep.fetched_bars > 0 or not rep.cache_hit_only),
+            "cache_hit_only": bool(rep.cache_hit_only),
             "fetched_bars": rep.fetched_bars,
             "total_cached_bars": rep.total_cached_bars,
             "api_calls": rep.api_calls,
@@ -1231,6 +1279,7 @@ def create_app(
         limit: int = Query(default=10000, ge=10, le=50000),
         indicators: str | None = Query(default=None),
         auto_sync: bool = Query(default=False),
+        refresh_latest: bool = Query(default=False),
     ) -> dict[str, Any]:
         sym = symbol.upper().strip()
         try:
@@ -1239,7 +1288,7 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
         sync_info: dict[str, Any] | None = None
-        if auto_sync:
+        if auto_sync or refresh_latest:
             bars, sync_info = await _load_or_auto_sync_bars(
                 symbol=sym,
                 period=period,
@@ -1248,7 +1297,8 @@ def create_app(
                 start=start,
                 end=end,
                 days=days,
-                auto_sync=True,
+                auto_sync=auto_sync,
+                refresh_latest=refresh_latest,
             )
         else:
             cov = db.get_sync_coverage(sym, period.value, session.value)
@@ -1955,6 +2005,7 @@ def create_app(
             end=req.end,
             days=req.days,
             auto_sync=req.auto_sync,
+            refresh_latest=req.refresh_latest,
         )
 
         def _exec() -> dict[str, Any]:
@@ -2121,6 +2172,7 @@ def create_app(
             end=req.end,
             days=req.days,
             auto_sync=req.auto_sync,
+            refresh_latest=req.refresh_latest,
         )
 
         # Prepare optional macro / AI state only if requested
@@ -2261,6 +2313,7 @@ def create_app(
             end=req.end,
             days=req.days,
             auto_sync=req.auto_sync,
+            refresh_latest=req.refresh_latest,
         )
 
         grid_initial_state: dict[str, Any] | None = None

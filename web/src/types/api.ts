@@ -280,6 +280,7 @@ export interface CacheResponse {
 
 export interface SyncInfo {
   synced: boolean;
+  cache_hit_only?: boolean;
   fetched_bars: number;
   total_cached_bars: number;
   api_calls: number;

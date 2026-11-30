@@ -21,6 +21,7 @@ import {
   TimeWindowSelect,
   resolveTimeWindowQuery,
 } from "../components/ui/TimeWindowControls";
+import { toast } from "../components/ui/Toast";
 import { usePersistedRecord } from "../hooks/usePersistedState";
 import {
   api,
@@ -270,6 +271,7 @@ export function MarketResearchView({
 
   const [barsResp, setBarsResp] = useState<BarsResponse | null>(null);
   const [loading, setLoading] = useState(false);
+  const [syncingLatest, setSyncingLatest] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const [newsOpen, setNewsOpen] = useState(false);
@@ -279,6 +281,7 @@ export function MarketResearchView({
   const [newsError, setNewsError] = useState<string | null>(null);
 
   const seqRef = useRef(0);
+  const initialRefreshDoneRef = useRef(false);
 
   const normalizedSymbol = symbol.trim().toUpperCase();
   useTabQuerySync(
@@ -346,15 +349,27 @@ export function MarketResearchView({
   }, [cacheItems, universeSymbols, symbolNames]);
 
   const loadBars = useCallback(
-    async (override?: { symbol?: string; period?: Period }) => {
+    async (override?: {
+      symbol?: string;
+      period?: Period;
+      refreshLatest?: boolean;
+      manualRefresh?: boolean;
+    }) => {
       const targetSym = (override?.symbol ?? symbol).trim().toUpperCase();
       const targetPeriod = override?.period ?? period;
       if (!targetSym) return;
       const windowQuery = resolveTimeWindowQuery(daysPreset, startDate, endDate);
       if (!windowQuery.valid) return;
 
+      let shouldRefresh = Boolean(override?.refreshLatest);
+      if (!initialRefreshDoneRef.current) {
+        initialRefreshDoneRef.current = true;
+        shouldRefresh = override?.refreshLatest ?? true;
+      }
+
       const seq = ++seqRef.current;
       setLoading(true);
+      if (shouldRefresh) setSyncingLatest(true);
       setError(null);
       try {
         const res = await api.getBars({
@@ -368,18 +383,32 @@ export function MarketResearchView({
           limit: 12000,
           indicators: selectedIndicators,
           autoSync,
+          refreshLatest: shouldRefresh,
         });
         if (seqRef.current !== seq) return;
         setBarsResp(res);
-        if (res.sync_info?.synced) {
+        if (res.sync_info?.synced && res.sync_info.fetched_bars > 0) {
+          toast.success(`已同步最新 ${res.sync_info.fetched_bars.toLocaleString()} 根 K 线`, {
+            description: `${res.sync_info.api_calls} 次 API，已写入本地缓存`,
+          });
           onDataChanged?.();
+        } else if (override?.manualRefresh) {
+          const note = res.sync_info?.note ?? "";
+          if (note.includes("失败") || note.includes("未同步") || note.includes("配额")) {
+            toast.warning(note);
+          } else {
+            toast.info("本地已是最新 K 线，无需额外拉取");
+          }
         }
       } catch (err) {
         if (seqRef.current !== seq) return;
         setBarsResp(null);
         setError(err instanceof Error ? err.message : String(err));
       } finally {
-        if (seqRef.current === seq) setLoading(false);
+        if (seqRef.current === seq) {
+          setLoading(false);
+          setSyncingLatest(false);
+        }
       }
     },
     [
@@ -479,12 +508,12 @@ export function MarketResearchView({
           <div className="flex items-center gap-2">
             <button
               type="button"
-              onClick={() => void loadBars()}
+              onClick={() => void loadBars({ refreshLatest: true, manualRefresh: true })}
               disabled={loading}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700/80 bg-slate-900/80 px-2.5 py-1.5 text-xs text-slate-300 hover:text-slate-100 hover:border-slate-600 transition cursor-pointer disabled:opacity-50"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-cyan-500/40 bg-cyan-500/12 px-2.5 py-1.5 text-xs font-medium text-cyan-200 hover:bg-cyan-500/22 transition cursor-pointer disabled:opacity-50"
             >
-              <RefreshCw className={`w-3.5 h-3.5 ${loading ? "animate-spin text-cyan-400" : ""}`} />
-              刷新图表
+              <RefreshCw className={`w-3.5 h-3.5 ${syncingLatest || loading ? "animate-spin text-cyan-300" : ""}`} />
+              {syncingLatest ? "同步中..." : "同步最新"}
             </button>
             <button
               type="button"

@@ -328,6 +328,7 @@ export const api = {
     limit?: number;
     indicators?: string[];
     autoSync?: boolean;
+    refreshLatest?: boolean;
   }) => {
     const q = new URLSearchParams({
       symbol: params.symbol,
@@ -343,6 +344,7 @@ export const api = {
       q.set("indicators", params.indicators.join(","));
     }
     if (params.autoSync) q.set("auto_sync", "true");
+    if (params.refreshLatest) q.set("refresh_latest", "true");
     return requestJson<BarsResponse>(`/api/bars?${q.toString()}`);
   },
   runBacktest: (body: {
@@ -360,6 +362,7 @@ export const api = {
     adjust: AdjustMode;
     session: TradeSessionFilter;
     auto_sync?: boolean;
+    refresh_latest?: boolean;
     ai_model?: string | null;
     ai_thinking_level?: string | null;
   }) =>

@@ -27,6 +27,7 @@ class BacktestRunRequest(BaseModel):
     include_bars: bool = True
     include_indicators: bool = True
     auto_sync: bool = Field(default=True, description="本地缓存缺失时自动通过 Longbridge HTTP 增量拉取")
+    refresh_latest: bool = Field(default=False, description="先增量追尾同步本地最新 K 线再回测")
     ai_model: str | None = Field(default=None, description="仅 AI 策略生效：可选覆盖默认 AI 模型 ID")
     ai_thinking_level: str | None = Field(default=None, description="仅 AI 策略生效：可选覆盖推理思考档位 (low|medium|high|off)")
 
@@ -73,6 +74,7 @@ class BacktestCompareStrategiesRequest(BaseModel):
     session: TradeSessionFilter = TradeSessionFilter.INTRADAY
     include_bars: bool = True
     auto_sync: bool = True
+    refresh_latest: bool = False
     ai_model: str | None = None
     ai_thinking_level: str | None = None
 
@@ -98,6 +100,7 @@ class GridSearchRequest(BaseModel):
     session: TradeSessionFilter = TradeSessionFilter.INTRADAY
     include_bars: bool = True
     auto_sync: bool = True
+    refresh_latest: bool = False
 
 
 class PortfolioAllocationItem(BaseModel):
