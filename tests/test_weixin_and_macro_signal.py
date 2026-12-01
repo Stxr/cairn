@@ -415,3 +415,39 @@ def test_notification_channel_render_separates_test_snapshot_and_signal() -> Non
     assert "买入 / 加仓信号" not in wx_test
     assert feishu_test["header"]["template"] == "indigo"
 
+
+def test_weixin_notifier_retries_tokenless_on_stale_context_token(tmp_path: Path) -> None:
+    from cairn.notify.weixin_bot import (
+        WeixinAccountState,
+        WeixinNotifier,
+        load_weixin_account,
+        save_weixin_account,
+    )
+
+    acct_path = tmp_path / "weixin_account.json"
+    save_weixin_account(
+        acct_path,
+        WeixinAccountState(
+            token="tok-1",
+            bot_id="bot-1",
+            user_id="user-1@im.wechat",
+            context_token="stale-ctx-token",
+        ),
+    )
+
+    calls: list[str | None] = []
+
+    class _FallbackClient:
+        async def send_text(self, *, context_token: str | None = None, **kwargs):
+            calls.append(context_token)
+            if context_token is not None:
+                raise RuntimeError("sendmessage ret=-2 errcode=None errmsg=prepare failed")
+            return {"message_id": 123456}
+
+    notifier = WeixinNotifier(acct_path, client=_FallbackClient())  # type: ignore[arg-type]
+    ok = asyncio.run(notifier.send_text_message("hello"))
+    assert ok is True
+    assert calls == ["stale-ctx-token", None]
+    assert load_weixin_account(acct_path).context_token == ""
+
+

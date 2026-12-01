@@ -82,6 +82,184 @@ def resolve_symbol_source(
     return DataSource.LONGBRIDGE
 
 
+def _parse_session_filter(raw: str | None) -> TradeSessionFilter:
+    val = (raw or "").strip().lower()
+    if val == TradeSessionFilter.ALL.value:
+        return TradeSessionFilter.ALL
+    return TradeSessionFilter.INTRADAY
+
+
+def resolve_background_sync_targets(
+    state_db: StateDatabase,
+    universe_path: Path,
+    *,
+    markets: set[Market] | None = None,
+    symbols: list[str] | None = None,
+    include_cached_1m: bool = True,
+    include_strategies: bool = True,
+) -> list[tuple[str, Market, TradeSessionFilter]]:
+    """Resolve background data-warehouse sync targets decoupled from the live-monitor watchlist.
+
+    - If explicit `symbols` are passed, only those symbols are returned.
+    - Otherwise returns the deduplicated union of:
+      1. Watchlist (`universe.yaml`, preserving configured session);
+      2. Enabled strategies in `monitor_strategies` (e.g., D1 macro `GLD.US`);
+      3. Already-cached `1m` research corpus in `sync_coverage` (keeps the ~380-symbol
+         local warehouse fresh in background even when `universe.yaml` is kept minimal
+         for a focused live-monitor dashboard, without consuming Longbridge quota on
+         Tushare-only `day` ETFs).
+    """
+    if symbols:
+        out: list[tuple[str, Market, TradeSessionFilter]] = []
+        seen: set[str] = set()
+        for raw in symbols:
+            sym = raw.strip().upper()
+            if not sym or sym in seen:
+                continue
+            mkt = Market.from_symbol(sym)
+            if markets and mkt not in markets:
+                continue
+            seen.add(sym)
+            out.append((sym, mkt, TradeSessionFilter.INTRADAY))
+        return out
+
+    targets: list[tuple[str, Market, TradeSessionFilter]] = []
+    seen_syms: set[str] = set()
+
+    def _add(sym_raw: str, sess: TradeSessionFilter = TradeSessionFilter.INTRADAY) -> None:
+        sym = sym_raw.strip().upper()
+        if not sym or sym in seen_syms:
+            return
+        try:
+            mkt = Market.from_symbol(sym)
+        except ValueError:
+            return
+        if markets and mkt not in markets:
+            return
+        seen_syms.add(sym)
+        targets.append((sym, mkt, sess))
+
+    # 1. Watchlist (universe.yaml)
+    try:
+        uni = load_universe(universe_path)
+        for sym, _mkt, sess, _ in uni.all_symbols():
+            _add(sym, sess)
+    except Exception:
+        pass
+
+    # 2. Enabled strategies (monitor_strategies — includes D1 macro symbols like GLD.US)
+    if include_strategies:
+        try:
+            for st in state_db.list_monitor_strategies():
+                if not st.get("enabled"):
+                    continue
+                for sym in st.get("symbols") or []:
+                    _add(str(sym), TradeSessionFilter.INTRADAY)
+        except Exception:
+            pass
+
+    # 3. Cached 1m research corpus (sync_coverage where period='1m')
+    if include_cached_1m:
+        try:
+            for row in state_db.list_sync_coverage():
+                if str(row.get("period") or "").lower() != Period.MIN_1.value:
+                    continue
+                _add(str(row.get("symbol") or ""), _parse_session_filter(row.get("session")))
+        except Exception:
+            pass
+
+    return targets
+
+
+def resolve_day_only_cn_targets(
+    state_db: StateDatabase,
+    *,
+    exclude_symbols: set[str] | None = None,
+) -> list[str]:
+    """Return CN symbols cached with `day` bars only (no `1m` coverage — e.g. Tushare ETFs)."""
+    excl = {s.upper() for s in (exclude_symbols or set())}
+    has_1m: set[str] = set()
+    has_day: list[str] = []
+    seen_day: set[str] = set()
+    try:
+        rows = state_db.list_sync_coverage()
+    except Exception:
+        return []
+    for row in rows:
+        sym = str(row.get("symbol") or "").strip().upper()
+        if not sym:
+            continue
+        period = str(row.get("period") or "").lower()
+        if period == Period.MIN_1.value:
+            has_1m.add(sym)
+        elif period == Period.DAY.value and sym not in seen_day:
+            try:
+                if Market.from_symbol(sym) == Market.CN:
+                    seen_day.add(sym)
+                    has_day.append(sym)
+            except ValueError:
+                pass
+    return [s for s in has_day if s not in has_1m and s not in excl]
+
+
+def summarize_background_sync_corpus(
+    state_db: StateDatabase,
+    universe_path: Path,
+    *,
+    quota_budget: int = 390,
+) -> dict[str, Any]:
+    """Summarize the decoupled background sync pool vs. the live-monitor watchlist."""
+    watchlist_syms: set[str] = set()
+    try:
+        uni = load_universe(universe_path)
+        watchlist_syms = {sym.upper() for sym, _, _, _ in uni.all_symbols()}
+    except Exception:
+        pass
+
+    strategy_syms: set[str] = set()
+    try:
+        for st in state_db.list_monitor_strategies():
+            if st.get("enabled"):
+                for sym in st.get("symbols") or []:
+                    clean = str(sym).strip().upper()
+                    if clean:
+                        strategy_syms.add(clean)
+    except Exception:
+        pass
+
+    cached_1m_syms: set[str] = set()
+    try:
+        for row in state_db.list_sync_coverage():
+            if str(row.get("period") or "").lower() == Period.MIN_1.value:
+                clean = str(row.get("symbol") or "").strip().upper()
+                if clean:
+                    cached_1m_syms.add(clean)
+    except Exception:
+        pass
+
+    targets = resolve_background_sync_targets(state_db, universe_path)
+    by_market = {"CN": 0, "HK": 0, "US": 0}
+    for _sym, mkt, _sess in targets:
+        by_market[mkt.value] = by_market.get(mkt.value, 0) + 1
+
+    day_only_cn = resolve_day_only_cn_targets(
+        state_db,
+        exclude_symbols={s for s, _, _ in targets},
+    )
+
+    return {
+        "total_symbols": len(targets),
+        "by_market": by_market,
+        "watchlist_count": len(watchlist_syms),
+        "strategy_count": len(strategy_syms),
+        "cached_1m_count": len(cached_1m_syms),
+        "day_only_tushare_count": len(day_only_cn),
+        "day_only_tushare_symbols": day_only_cn,
+        "monthly_quota_budget": quota_budget,
+        "decoupled_from_watchlist": True,
+    }
+
+
 class DataSyncService:
     """Single inbound data-sync orchestrator shared by CLI (`cairn sync`), Web API, and scripts.
 
@@ -350,23 +528,19 @@ class DataSyncService:
         symbols: list[str] | None = None,
         universe_path: Path | None = None,
     ) -> list[tuple[str, Market, TradeSessionFilter]]:
-        if symbols:
-            out: list[tuple[str, Market, TradeSessionFilter]] = []
-            for raw in symbols:
-                sym = raw.strip().upper()
-                if not sym:
-                    continue
-                mkt = Market.from_symbol(sym)
-                if markets and mkt not in markets:
-                    continue
-                out.append((sym, mkt, TradeSessionFilter.INTRADAY))
-            return out
-        uni = load_universe(universe_path or self.universe_path)
-        return [
-            (sym, mkt, sess)
-            for sym, mkt, sess, _ in uni.all_symbols()
-            if not markets or mkt in markets
-        ]
+        return resolve_background_sync_targets(
+            self.state_db,
+            universe_path or self.universe_path,
+            markets=markets,
+            symbols=symbols,
+        )
+
+    def get_background_sync_corpus_summary(self, *, universe_path: Path | None = None) -> dict[str, Any]:
+        return summarize_background_sync_corpus(
+            self.state_db,
+            universe_path or self.universe_path,
+            quota_budget=self.auth_service.settings.cairn_monthly_quota_budget,
+        )
 
     def audit_gaps(
         self,

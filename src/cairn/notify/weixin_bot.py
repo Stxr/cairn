@@ -254,7 +254,7 @@ def render_weixin_macro_markdown(items: list[dict[str, Any]]) -> str:
                 f"- {ls.get('reason')}"
             )
         blocks.append("\n".join(card_lines))
-    blocks.append("\n---\n📅 工作日 15:35 自动盘后巡检 · 变动时按已勾选渠道推送")
+    blocks.append("\n---\n📅 工作日 16:55 自动盘后巡检 · 变动时按已勾选渠道推送")
     return "\n".join(blocks)
 
 
@@ -472,18 +472,57 @@ class WeixinNotifier(NotificationChannel):
         if not state.token.strip() or not target:
             self.last_error = "微信通道尚未扫码绑定（请前往 Web「系统与连接」或执行 `cairn weixin login` 扫码）"
             return False
+
+        def _is_stale_session_err(err: Exception) -> bool:
+            msg = str(err).lower()
+            if f"ret={SESSION_EXPIRED_ERRCODE}" in msg or f"errcode={SESSION_EXPIRED_ERRCODE}" in msg:
+                return True
+            if ("ret=-2" in msg or "errcode=-2" in msg) and (
+                "prepare failed" in msg or "unknown error" in msg
+            ):
+                return True
+            return False
+
+        ctx = state.context_token.strip() or None
         try:
             await self.client.send_text(
                 base_url=state.base_url or DEFAULT_WEIXIN_BASE_URL,
                 token=state.token,
                 to_user_id=target,
                 text=text,
-                context_token=state.context_token or None,
+                context_token=ctx,
                 timeout=self.timeout,
             )
             return True
         except Exception as exc:
-            self.last_error = str(exc)
+            # Mirror Hermes/OpenClaw degraded fallback: when an older context_token triggers
+            # iLink `-14` or `-2 (prepare failed / unknown error)`, drop the stale token and
+            # retry once without context_token so scheduled pushes keep working if the peer
+            # session is still warm server-side.
+            if ctx is not None and _is_stale_session_err(exc):
+                try:
+                    state.context_token = ""
+                    save_weixin_account(self.account_path, state)
+                except Exception:
+                    pass
+                try:
+                    await self.client.send_text(
+                        base_url=state.base_url or DEFAULT_WEIXIN_BASE_URL,
+                        token=state.token,
+                        to_user_id=target,
+                        text=text,
+                        context_token=None,
+                        timeout=self.timeout,
+                    )
+                    return True
+                except Exception as retry_exc:
+                    exc = retry_exc
+            if _is_stale_session_err(exc):
+                self.last_error = (
+                    f"微信 iLink 会话已失效（{exc}）— 请先在微信给机器人发任意消息（如 /ping）激活后再推送"
+                )
+            else:
+                self.last_error = str(exc)
             return False
 
 

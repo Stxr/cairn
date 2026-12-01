@@ -646,6 +646,21 @@ def create_app(
                     "warning",
                     f"后台自动启动实时监控已跳过（Web 工作台正常可用，可在页面完成授权后启动）: {exc}",
                 )
+        # Ensure Feishu WebSocket command bot starts independently even when QuoteHub
+        # is skipped (e.g., when only D1 macro strategies are enabled).
+        if (
+            cfg.cairn_feishu_ws_enabled
+            and cfg.cairn_feishu_app_id.strip()
+            and cfg.cairn_feishu_app_secret.strip()
+            and runtime_mgr._ws_bot is None
+        ):
+            try:
+                await runtime_mgr.start_feishu_bot(
+                    execution_mode=auto_monitor_mode,
+                    allow_interactive_oauth=False,
+                )
+            except Exception as exc:
+                runtime_mgr._emit_status_event("warning", f"飞书 WebSocket 机器人自启跳过: {exc}")
         try:
             yield
         finally:
@@ -1505,6 +1520,10 @@ def create_app(
         ld_status = await asyncio.to_thread(daemon_mgr.get_launchd_status)
         schedules = await asyncio.to_thread(ops_svc.get_schedules_status)
         backup_st = await asyncio.to_thread(backup_svc.get_status, include_remote=False)
+        sync_corpus = await asyncio.to_thread(
+            data_sync_svc.get_background_sync_corpus_summary,
+            universe_path=eff_universe_path,
+        )
         active_tasks = {
             name: (not task.done())
             for name, task in list(ops_bg_tasks.items())
@@ -1518,6 +1537,7 @@ def create_app(
             },
             "schedules": schedules,
             "backup": backup_st,
+            "sync_corpus": sync_corpus,
             "active_tasks": active_tasks,
         }
 

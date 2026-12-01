@@ -728,4 +728,103 @@ def test_ops_report_cli_treats_launchd_daemon_as_running(tmp_path: Path, monkeyp
     assert payload["daemon"]["launchd"]["pid"] == 43210
 
 
+def test_background_sync_decoupled_from_trimmed_watchlist(tmp_path: Path) -> None:
+    from cairn.service.data_sync_service import (
+        resolve_background_sync_targets,
+        resolve_day_only_cn_targets,
+        summarize_background_sync_corpus,
+    )
+
+    settings, state_db, store, ops_db, auth_svc = _make_ops_env(tmp_path)
+    # Trim universe.yaml to only 2 focused watchlist symbols (as used on LiveMonitorView)
+    settings.universe_file.write_text(
+        "defaults:\n  default_period: 1m\nmarkets:\n  US:\n    symbols:\n      - symbol: ANT.US\n"
+        "  CN:\n    symbols:\n      - symbol: 159915.SZ\n",
+        encoding="utf-8",
+    )
+    # Seed cached 1m corpus + 1 day-only CN ETF + 1 enabled D1 macro strategy (GLD.US)
+    t_early = datetime(2026, 11, 1, 0, 0, tzinfo=timezone.utc)
+    t_late = datetime(2026, 11, 30, 7, 0, tzinfo=timezone.utc)
+    for sym in ("700.HK", "AAPL.US", "600519.SH"):
+        state_db.upsert_sync_coverage(
+            symbol=sym,
+            period="1m",
+            session="intraday",
+            earliest_ts=t_early,
+            latest_ts=t_late,
+            bar_count=1000,
+        )
+    state_db.upsert_sync_coverage(
+        symbol="511010.SH",
+        period="day",
+        session="intraday",
+        earliest_ts=datetime(2020, 1, 2, 0, 0, tzinfo=timezone.utc),
+        latest_ts=datetime(2026, 11, 26, 16, 0, tzinfo=timezone.utc),
+        bar_count=1500,
+    )
+    state_db.upsert_monitor_strategy(
+        name="gold_macro_gld_d1",
+        strategy_type="gold_macro_all_weather",
+        enabled=True,
+        period="day",
+        symbols=["GLD.US"],
+        params={},
+    )
+
+    targets = resolve_background_sync_targets(state_db, settings.universe_file)
+    target_syms = [s for s, _, _ in targets]
+    assert set(target_syms) == {"ANT.US", "159915.SZ", "GLD.US", "700.HK", "AAPL.US", "600519.SH"}
+    assert "511010.SH" not in target_syms
+
+    day_only = resolve_day_only_cn_targets(state_db, exclude_symbols=set(target_syms))
+    assert day_only == ["511010.SH"]
+
+    summary = summarize_background_sync_corpus(state_db, settings.universe_file, quota_budget=390)
+    assert summary["watchlist_count"] == 2
+    assert summary["total_symbols"] == 6
+    assert summary["cached_1m_count"] == 3
+    assert summary["strategy_count"] == 1
+    assert summary["day_only_tushare_count"] == 1
+    assert summary["decoupled_from_watchlist"] is True
+
+    # Run daily_sync for CN,HK with Tushare enabled -> syncs 159915.SZ, 600519.SH, 700.HK (1m+day)
+    # PLUS 511010.SH (day via Tushare, 0 Longbridge quota)!
+    seen_sources: dict[tuple[str, str], DataSource] = {}
+
+    class _RecordingFakeSync(_FakeDataSyncService):
+        is_tushare_configured = True
+
+        async def sync_symbol(self, *, symbol: str, period: Period, source: DataSource = DataSource.AUTO, **kwargs):
+            seen_sources[(symbol, period.value)] = source
+            return await super().sync_symbol(symbol=symbol, period=period, source=source, **kwargs)
+
+    fake_sync = _RecordingFakeSync({})
+    ops_svc = OpsService(
+        settings=settings,
+        auth_service=auth_svc,
+        state_db=state_db,
+        store=store,
+        ops_db=ops_db,
+        data_sync_service=fake_sync,  # type: ignore[arg-type]
+        sleep_fn=_noop_sleep,
+    )
+    res = asyncio.run(
+        ops_svc.run_daily_sync(
+            markets={Market.CN, Market.HK},
+            periods=(Period.MIN_1, Period.DAY),
+            source=DataSource.LONGBRIDGE,
+            trigger_source="launchd",
+            alert_on_failure=False,
+        )
+    )
+    assert res["ok"] is True
+    assert res["total_items"] == 7  # 3 symbols * 2 periods + 1 day-only Tushare ETF
+    assert seen_sources[("600519.SH", "1m")] == DataSource.LONGBRIDGE
+    assert seen_sources[("700.HK", "1m")] == DataSource.LONGBRIDGE
+    assert seen_sources[("159915.SZ", "1m")] == DataSource.LONGBRIDGE
+    assert seen_sources[("511010.SH", "day")] == DataSource.TUSHARE
+    assert ("511010.SH", "1m") not in seen_sources
+
+
+
 

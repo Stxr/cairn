@@ -335,7 +335,43 @@ class MacroSignalService:
                         allow_interactive_oauth=False,
                         sync_metadata=True,
                     )
-                    sync_reports[sym] = f"{rep.source}:+{rep.fetched_bars}"
+                    sync_note = f"{rep.source}:+{rep.fetched_bars}"
+                    # Tushare post-close ETF/stock daily bars can lag until 16:30-18:00 CST.
+                    # If Tushare returned 0 new bars and our latest cached bar is still behind
+                    # today's post-close local date, fall back to Longbridge for today's close.
+                    if rep.source == "tushare" and rep.fetched_bars == 0:
+                        mkt = Market.from_symbol(sym)
+                        tz = MARKET_TIMEZONES[mkt]
+                        now_local = now_utc.astimezone(tz)
+                        if now_local.weekday() < 5 and now_local.hour >= 15:
+                            cov = self.state_db.get_sync_coverage(
+                                sym, Period.DAY.value, TradeSessionFilter.INTRADAY.value
+                            )
+                            latest_cached_date = ""
+                            if cov and cov.get("latest_ts"):
+                                try:
+                                    ts_dt = datetime.fromisoformat(str(cov["latest_ts"]))
+                                    if ts_dt.tzinfo is None:
+                                        ts_dt = ts_dt.replace(tzinfo=timezone.utc)
+                                    latest_cached_date = ts_dt.astimezone(tz).strftime("%Y-%m-%d")
+                                except Exception:
+                                    latest_cached_date = ""
+                            if latest_cached_date < now_local.strftime("%Y-%m-%d"):
+                                try:
+                                    lb_rep = await self.data_sync_service.sync_symbol(
+                                        symbol=sym,
+                                        period=Period.DAY,
+                                        start_dt=now_utc - timedelta(days=10),
+                                        end_dt=now_utc,
+                                        force_refresh=True,
+                                        source=DataSource.LONGBRIDGE,
+                                        allow_interactive_oauth=False,
+                                        sync_metadata=False,
+                                    )
+                                    sync_note = f"{sync_note}->longbridge:+{lb_rep.fetched_bars}"
+                                except Exception:
+                                    pass
+                    sync_reports[sym] = sync_note
                 except Exception as exc:
                     sync_reports[sym] = f"error:{exc}"
 
@@ -494,12 +530,12 @@ class MacroSignalService:
     def get_schedule_status(self) -> dict[str, Any]:
         return self._get_schedule_for_label(
             MACRO_SIGNAL_LAUNCHD_LABEL,
-            default_hour=15,
-            default_minute=35,
+            default_hour=16,
+            default_minute=55,
             log_name="macro-signal.log",
         )
 
-    def install_schedule(self, *, hour: int = 15, minute: int = 35) -> dict[str, Any]:
+    def install_schedule(self, *, hour: int = 16, minute: int = 55) -> dict[str, Any]:
         """Install unified Mon-Fri post-close schedule scanning all enabled D1 macro strategies (CN + US/Gold)."""
         if platform.system() != "Darwin":
             raise RuntimeError("自动安装 launchd 定时任务仅支持 macOS")

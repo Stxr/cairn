@@ -42,7 +42,12 @@ from cairn.notify.cards import build_ops_alert_card
 from cairn.notify.dispatcher import compute_feishu_sign
 from cairn.notify.lark_bot import LarkAppNotifier
 from cairn.service.auth_service import AuthService
-from cairn.service.data_sync_service import DataSource, DataSyncService
+from cairn.service.data_sync_service import (
+    DataSource,
+    DataSyncService,
+    resolve_background_sync_targets,
+    resolve_day_only_cn_targets,
+)
 
 T = TypeVar("T")
 
@@ -370,22 +375,26 @@ class OpsService:
     ) -> dict[str, Any]:
         """Run Longbridge-first incremental daily sync with up to `max_retries` retries and ops alerting."""
         eff_uni = universe_path or self.settings.universe_file
-        target_list: list[tuple[str, Market, TradeSessionFilter]] = []
-        if symbols:
-            for raw in symbols:
-                sym = raw.strip().upper()
-                if not sym:
-                    continue
-                mkt = Market.from_symbol(sym)
-                if markets and mkt not in markets:
-                    continue
-                target_list.append((sym, mkt, TradeSessionFilter.INTRADAY))
-        else:
-            uni = load_universe(eff_uni)
-            for sym, mkt, sess, _ in uni.all_symbols():
-                if markets and mkt not in markets:
-                    continue
-                target_list.append((sym, mkt, sess))
+        target_list = resolve_background_sync_targets(
+            self.state_db,
+            eff_uni,
+            markets=markets,
+            symbols=symbols,
+        )
+
+        # Also refresh day-only CN symbols (e.g. Tushare-synced cross-asset ETFs) via Tushare
+        # with zero Longbridge quota consumption whenever CN daily sync runs.
+        day_only_cn_list: list[str] = []
+        if (
+            not symbols
+            and Period.DAY in periods
+            and (markets is None or Market.CN in markets)
+            and bool(getattr(self.data_sync_service, "is_tushare_configured", False))
+        ):
+            day_only_cn_list = resolve_day_only_cn_targets(
+                self.state_db,
+                exclude_symbols={s for s, _, _ in target_list},
+            )
 
         mkt_tag = (
             ",".join(sorted(m.value for m in markets))
@@ -393,7 +402,7 @@ class OpsService:
             else "ALL"
         )
         eff_job = job_name or f"daily_sync:{mkt_tag.lower()}"
-        total_tasks = len(target_list) * len(periods)
+        total_tasks = len(target_list) * len(periods) + len(day_only_cn_list)
         t0 = time.monotonic()
 
         run_id = self.ops_db.start_job_run(
@@ -406,6 +415,7 @@ class OpsService:
                 "source": source.value,
                 "max_retries": max_retries,
                 "symbol_count": len(target_list),
+                "day_only_tushare_count": len(day_only_cn_list),
             },
         )
 
@@ -567,6 +577,74 @@ class OpsService:
                         if isinstance(exc.last_error, (QuotaBudgetExceededError, AuthRequiredError)):
                             aborted_reason = err_msg
                             break
+
+        # 3) Best-effort refresh of day-only CN symbols (Tushare, 0 Longbridge quota)
+        if not aborted_reason and day_only_cn_list:
+            start_day_dt = now_utc - timedelta(days=days_daily)
+            for d_idx, sym in enumerate(day_only_cn_list, 1):
+                async def _do_ts_day(_sym: str = sym) -> Any:
+                    return await self.data_sync_service.sync_symbol(
+                        symbol=_sym,
+                        period=Period.DAY,
+                        session=TradeSessionFilter.INTRADAY,
+                        start_dt=start_day_dt,
+                        end_dt=now_utc,
+                        source=DataSource.TUSHARE,
+                        allow_interactive_oauth=False,
+                        sync_metadata=True,
+                    )
+
+                t_item = time.monotonic()
+                try:
+                    rep, r_used = await retry_async(
+                        _do_ts_day,
+                        max_retries=min(max_retries, 5),
+                        base_delay=base_delay,
+                        max_delay=max_delay,
+                        sleep_fn=self._sleep_fn,
+                    )
+                    succeeded += 1
+                    retries_total += r_used
+                    if rep.cache_hit_only:
+                        cache_hits += 1
+                    fetched_bars_total += int(rep.fetched_bars)
+                    api_calls_total += int(rep.api_calls)
+                    if d_idx == len(day_only_cn_list) or r_used > 0:
+                        self.console.print(
+                            f"[dim][day-only {d_idx}/{len(day_only_cn_list)}][/dim] [cyan]{sym}[/cyan] (day) "
+                            f"[{rep.source}] + {rep.fetched_bars:,} bars"
+                        )
+                except RetryExhaustedError as exc:
+                    item_ms = (time.monotonic() - t_item) * 1000.0
+                    retries_total += exc.retries_used
+                    err_msg = str(exc.last_error)
+                    self.ops_db.safe_record_api_error(
+                        source="ops_sync",
+                        endpoint=f"{sym}:day:tushare",
+                        error_type=type(exc.last_error).__name__,
+                        message=err_msg,
+                        duration_ms=item_ms,
+                        context={
+                            "job_name": eff_job,
+                            "run_id": run_id,
+                            "symbol": sym,
+                            "period": "day",
+                            "provider": "tushare",
+                            "attempts": exc.attempts,
+                            "retries_used": exc.retries_used,
+                            "trigger": trigger_source,
+                        },
+                    )
+                    failed_items.append(
+                        {
+                            "target": f"{sym} (day · tushare)",
+                            "symbol": sym,
+                            "period": "day",
+                            "attempts": exc.attempts,
+                            "retries_used": exc.retries_used,
+                            "error": err_msg,
+                        }
+                    )
 
         duration = round(time.monotonic() - t0, 2)
         self.ops_db.prune_old_errors()
