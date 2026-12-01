@@ -1457,7 +1457,7 @@ export function LiveMonitorView({
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2 text-xs">
                 <Clock className="w-3.5 h-3.5 text-cyan-400" />
-                <span className="font-semibold text-slate-100">五维宏观全天候 · D1 盘后自动巡检</span>
+                <span className="font-semibold text-slate-100">宏观全天候（A股 / 美股 / 黄金）· D1 盘后自动巡检</span>
                 <span
                   className={`px-2 py-0.5 rounded-full text-[10px] font-semibold border ${
                     snapshot.macro_signal.schedule?.loaded
@@ -1510,7 +1510,7 @@ export function LiveMonitorView({
               <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
                 {snapshot.macro_signal.last_results.map((r) => (
                   <div
-                    key={r.symbol}
+                    key={`${r.strategy ?? "macro"}-${r.symbol}`}
                     className="rounded border border-slate-800/80 bg-slate-900/60 px-2.5 py-1.5 text-[11px] space-y-0.5"
                   >
                     <div className="flex items-center justify-between font-mono-num">

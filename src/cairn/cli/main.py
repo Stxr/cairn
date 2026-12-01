@@ -2618,15 +2618,12 @@ def ops_macro_signal_cmd(
     no_refresh_macro: bool = typer.Option(False, "--no-macro-refresh", help="跳过免费公开源刷新宏观指标"),
     no_notify: bool = typer.Option(False, "--no-notify", help="仅打印巡检结果，不发飞书/微信通知"),
     force_notify: bool = typer.Option(False, "--force-notify", help="即使今日无仓位变动也发送状态快照到飞书+微信"),
-    install_schedule: bool = typer.Option(False, "--install-schedule", help="安装工作日 15:35 A 股盘后巡检 launchd 定时任务"),
-    install_us_schedule: bool = typer.Option(False, "--install-us-schedule", help="安装周二至周六 07:00 美股/黄金盘后巡检 launchd 定时任务"),
-    uninstall_schedule: bool = typer.Option(False, "--uninstall-schedule", help="卸载盘后宏观信号 launchd 定时任务"),
-    hour: int = typer.Option(15, "--hour", min=0, max=23, help="A 股定时任务小时（默认 15）"),
-    minute: int = typer.Option(35, "--minute", min=0, max=59, help="A 股定时任务分钟（默认 35）"),
-    us_hour: int = typer.Option(7, "--us-hour", min=0, max=23, help="美股/黄金定时任务小时（默认 7）"),
-    us_minute: int = typer.Option(0, "--us-minute", min=0, max=59, help="美股/黄金定时任务分钟（默认 0）"),
+    install_schedule: bool = typer.Option(False, "--install-schedule", help="安装工作日 15:35 统一盘后宏观信号巡检定时任务"),
+    uninstall_schedule: bool = typer.Option(False, "--uninstall-schedule", help="卸载盘后宏观信号定时任务"),
+    hour: int = typer.Option(15, "--hour", min=0, max=23, help="定时任务小时（默认 15）"),
+    minute: int = typer.Option(35, "--minute", min=0, max=59, help="定时任务分钟（默认 35）"),
 ) -> None:
-    """运行盘后 D1 宏观全天候信号扫描（支持 CN / US / Gold），触发买卖时双推送飞书 + 微信。"""
+    """运行盘后 D1 宏观全天候信号扫描（统一覆盖 CN / US / Gold），触发买卖时双推送飞书 + 微信。"""
     from cairn.service.data_sync_service import DataSyncService
     from cairn.service.macro_signal_service import MacroSignalService
 
@@ -2647,15 +2644,8 @@ def ops_macro_signal_cmd(
     if install_schedule:
         sched = svc.install_schedule(hour=hour, minute=minute)
         console.print(
-            f"[bold green]✓ 已安装工作日 A 股盘后宏观信号定时任务[/bold green] "
+            f"[bold green]✓ 已安装工作日统一盘后宏观信号定时任务[/bold green] "
             f"({sched['label']} · 周一至周五 {sched['hour']:02d}:{sched['minute']:02d})"
-        )
-        return
-    if install_us_schedule:
-        sched = svc.install_us_schedule(hour=us_hour, minute=us_minute)
-        console.print(
-            f"[bold green]✓ 已安装美股/黄金盘后宏观信号定时任务[/bold green] "
-            f"({sched['label']} · 周二至周六 {sched['hour']:02d}:{sched['minute']:02d} CST)"
         )
         return
     if uninstall_schedule:

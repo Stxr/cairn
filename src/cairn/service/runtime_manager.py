@@ -999,9 +999,13 @@ class RuntimeManager:
         if low in ("/ping", "ping", "hi", "hello", "测试", "绑定"):
             return render_weixin_ping_markdown()
         if low in ("/status", "status", "状态"):
+            from cairn.service.macro_signal_service import SUPPORTED_DAILY_MACRO_STRATEGIES
+
             st = self.get_status()
             macro_strats = [
-                x for x in self.list_monitor_strategies() if x["enabled"] and x["type"] == "macro_all_weather"
+                x
+                for x in self.list_monitor_strategies()
+                if x["enabled"] and str(x.get("type") or "").lower() in SUPPORTED_DAILY_MACRO_STRATEGIES
             ]
             watch_syms = list(
                 dict.fromkeys(sym for ms in macro_strats for sym in ms["symbols"])
@@ -1024,28 +1028,53 @@ class RuntimeManager:
                 watch_labels=watch_labels,
                 buy_only=buy_only_flag,
             )
-        if low.startswith("/macro") or low in ("宏观", "创业板", "信号"):
+        if low.startswith("/macro") or low in ("宏观", "创业板", "黄金", "信号"):
             from cairn.data.tushare import MacroDataStore
             from cairn.service.macro_signal_service import (
-                evaluate_macro_all_weather_symbol,
+                SUPPORTED_DAILY_MACRO_STRATEGIES,
+                evaluate_macro_strategy_symbol,
                 parse_watch_symbols,
             )
 
             macro_strats = [
-                x for x in self.list_monitor_strategies() if x["enabled"] and x["type"] == "macro_all_weather"
+                x
+                for x in self.list_monitor_strategies()
+                if x["enabled"] and str(x.get("type") or "").lower() in SUPPORTED_DAILY_MACRO_STRATEGIES
             ]
-            syms = list(dict.fromkeys(sym for ms in macro_strats for sym in ms["symbols"])) or parse_watch_symbols(
-                self.auth_service.settings.cairn_macro_watch_symbols
-            )
-            macro_store = MacroDataStore(self.store.data_dir)
-            bundle = await asyncio.to_thread(macro_store.get_macro_all_weather_bundle)
+            macro_store = MacroDataStore(self.store.data_dir, market_store=self.store)
+            jobs: list[tuple[str, str, dict[str, Any]]] = []
+            if macro_strats:
+                seen_pairs: set[tuple[str, str]] = set()
+                for ms in macro_strats:
+                    stype = str(ms["type"]).lower()
+                    params = dict(ms.get("params") or {})
+                    for sym in ms["symbols"]:
+                        clean = str(sym).strip().upper()
+                        if clean and (stype, clean) not in seen_pairs:
+                            seen_pairs.add((stype, clean))
+                            jobs.append((stype, clean, params))
+            else:
+                for sym in parse_watch_symbols(self.auth_service.settings.cairn_macro_watch_symbols):
+                    jobs.append(("macro_all_weather", sym, {}))
+
+            bundles: dict[str, dict[str, Any]] = {}
             items: list[dict[str, Any]] = []
-            for sym in syms[:5]:
+            for stype, sym, params in jobs[:6]:
+                if stype not in bundles:
+                    if stype == "macro_all_weather":
+                        bundles[stype] = await asyncio.to_thread(macro_store.get_macro_all_weather_bundle)
+                    elif stype == "us_macro_all_weather":
+                        bundles[stype] = await asyncio.to_thread(macro_store.get_us_macro_bundle)
+                    elif stype == "gold_macro_all_weather":
+                        bundles[stype] = await asyncio.to_thread(macro_store.get_gold_macro_bundle)
                 ev = await asyncio.to_thread(
-                    evaluate_macro_all_weather_symbol,
+                    evaluate_macro_strategy_symbol,
+                    strategy_type=stype,
                     symbol=sym,
                     store=self.store,
-                    macro_bundle=bundle,
+                    macro_bundle=bundles.get(stype) or {},
+                    macro_store=macro_store,
+                    params=params,
                 )
                 ev["symbol_name"] = self._resolve_symbol_display_name(sym)
                 items.append(ev)

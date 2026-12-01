@@ -40,7 +40,6 @@ from cairn.strategy.base import StrategyContext
 from cairn.strategy.builtins.macro_all_weather import MacroAllWeatherStrategy
 
 MACRO_SIGNAL_LAUNCHD_LABEL = "com.cairn.macro-signal"
-US_MACRO_SIGNAL_LAUNCHD_LABEL = "com.cairn.macro-signal-us"
 
 SUPPORTED_DAILY_MACRO_STRATEGIES: tuple[str, ...] = (
     "macro_all_weather",
@@ -225,7 +224,6 @@ class MacroSignalService:
             "last_macro_refresh": st.get("last_macro_refresh"),
             "last_results": st.get("last_results") or [],
             "schedule": self.get_schedule_status(),
-            "us_schedule": self.get_us_schedule_status(),
         }
 
     async def run_scan(
@@ -501,39 +499,26 @@ class MacroSignalService:
             log_name="macro-signal.log",
         )
 
-    def get_us_schedule_status(self) -> dict[str, Any]:
-        return self._get_schedule_for_label(
-            US_MACRO_SIGNAL_LAUNCHD_LABEL,
-            default_hour=7,
-            default_minute=0,
-            log_name="macro-signal-us.log",
-        )
-
-    def _install_launchd_schedule(
-        self,
-        *,
-        label: str,
-        extra_args: list[str],
-        weekdays: tuple[int, ...],
-        hour: int,
-        minute: int,
-        log_name: str,
-    ) -> dict[str, Any]:
+    def install_schedule(self, *, hour: int = 15, minute: int = 35) -> dict[str, Any]:
+        """Install unified Mon-Fri post-close schedule scanning all enabled D1 macro strategies (CN + US/Gold)."""
         if platform.system() != "Darwin":
             raise RuntimeError("自动安装 launchd 定时任务仅支持 macOS")
         settings = self.runtime_manager.auth_service.settings
         settings.cairn_logs_dir.mkdir(parents=True, exist_ok=True)
-        log_path = settings.cairn_logs_dir / log_name
+        log_path = settings.cairn_logs_dir / "macro-signal.log"
 
         cairn_bin = shutil.which("cairn") or str(Path(sys.executable).parent / "cairn")
         argv: list[str] = []
         if Path("/usr/bin/caffeinate").exists():
             argv.extend(["/usr/bin/caffeinate", "-i"])
-        argv.extend([cairn_bin, "ops", "macro-signal", *extra_args])
+        argv.extend([cairn_bin, "ops", "macro-signal"])
 
-        intervals = [{"Weekday": wd, "Hour": int(hour), "Minute": int(minute)} for wd in weekdays]
+        intervals = [
+            {"Weekday": wd, "Hour": int(hour), "Minute": int(minute)}
+            for wd in (1, 2, 3, 4, 5)
+        ]
         plist = {
-            "Label": label,
+            "Label": MACRO_SIGNAL_LAUNCHD_LABEL,
             "ProgramArguments": argv,
             "WorkingDirectory": str(settings.cairn_home),
             "EnvironmentVariables": {
@@ -550,13 +535,13 @@ class MacroSignalService:
             "Nice": 10,
             "ProcessType": "Background",
         }
-        plist_path = self._plist_path(label)
+        plist_path = self._plist_path(MACRO_SIGNAL_LAUNCHD_LABEL)
         plist_path.parent.mkdir(parents=True, exist_ok=True)
         plist_path.write_bytes(plistlib.dumps(plist))
 
         uid = str(os.getuid())
         subprocess.run(
-            ["launchctl", "bootout", f"gui/{uid}/{label}"],
+            ["launchctl", "bootout", f"gui/{uid}/{MACRO_SIGNAL_LAUNCHD_LABEL}"],
             capture_output=True,
             check=False,
         )
@@ -565,45 +550,17 @@ class MacroSignalService:
             capture_output=True,
             check=False,
         )
-        return self._get_schedule_for_label(
-            label,
-            default_hour=hour,
-            default_minute=minute,
-            log_name=log_name,
-        )
+        return self.get_schedule_status()
 
-    def install_schedule(self, *, hour: int = 15, minute: int = 35) -> dict[str, Any]:
-        return self._install_launchd_schedule(
-            label=MACRO_SIGNAL_LAUNCHD_LABEL,
-            extra_args=["--markets", "CN"],
-            weekdays=(1, 2, 3, 4, 5),  # Mon-Fri after CN close
-            hour=hour,
-            minute=minute,
-            log_name="macro-signal.log",
-        )
-
-    def install_us_schedule(self, *, hour: int = 7, minute: int = 0) -> dict[str, Any]:
-        """Install Tue-Sat 07:00 CST launchd job right after US close & daily-sync-us (06:45 CST)."""
-        return self._install_launchd_schedule(
-            label=US_MACRO_SIGNAL_LAUNCHD_LABEL,
-            extra_args=["--markets", "US"],
-            weekdays=(2, 3, 4, 5, 6),  # Tue-Sat morning CST = Mon-Fri US close
-            hour=hour,
-            minute=minute,
-            log_name="macro-signal-us.log",
-        )
-
-    def uninstall_schedule(self, *, label: str = MACRO_SIGNAL_LAUNCHD_LABEL) -> dict[str, Any]:
-        plist_path = self._plist_path(label)
+    def uninstall_schedule(self) -> dict[str, Any]:
+        plist_path = self._plist_path(MACRO_SIGNAL_LAUNCHD_LABEL)
         if platform.system() == "Darwin":
             uid = str(os.getuid())
             subprocess.run(
-                ["launchctl", "bootout", f"gui/{uid}/{label}"],
+                ["launchctl", "bootout", f"gui/{uid}/{MACRO_SIGNAL_LAUNCHD_LABEL}"],
                 capture_output=True,
                 check=False,
             )
         if plist_path.exists():
             plist_path.unlink()
-        if label == US_MACRO_SIGNAL_LAUNCHD_LABEL:
-            return self.get_us_schedule_status()
         return self.get_schedule_status()

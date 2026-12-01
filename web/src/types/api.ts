@@ -145,6 +145,7 @@ export interface MacroSignalItemResult {
   target_weight_pct?: number;
   triggered_today?: boolean;
   notified?: boolean;
+  strategy?: string;
   notify_outcomes?: Record<string, boolean>;
   skipped_reason?: string;
   last_signal?: {
