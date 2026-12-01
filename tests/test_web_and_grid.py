@@ -1476,3 +1476,111 @@ def test_spa_deep_routes_fallback_and_api_404(tmp_path: Path) -> None:
     assert client.get("/api").status_code == 404
     assert client.get("/api/does-not-exist").status_code == 404
 
+
+async def test_global_markets_macro_economy_retry_concurrency_and_cache_resilience(tmp_path: Path) -> None:
+    """Eastmoney macro fetches bound concurrency, retry transient ReadTimeouts, preserve cache, and avoid empty pinning."""
+    import asyncio
+    import httpx
+
+    from cairn.data.ops_log import OpsLogDatabase
+    from cairn.service.global_market_service import GlobalMarketService
+
+    ops_db = OpsLogDatabase(tmp_path / "data" / "cairn_ops.sqlite")
+    in_flight = 0
+    max_in_flight = 0
+    macro_calls = 0
+    ppi_attempts = 0
+    fail_ppi_permanently = False
+    fail_all = False
+
+    async def _macro_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal in_flight, max_in_flight, macro_calls, ppi_attempts
+        url = str(request.url)
+        if "datacenter-web.eastmoney.com" not in url:
+            if "ulist.np/get" in url:
+                return httpx.Response(200, json={"data": {"diff": [{"f13": 1, "f12": "000001", "f2": 3600.0, "f3": 0.5, "f4": 18.0, "f15": 3610.0, "f16": 3590.0, "f17": 3595.0, "f18": 3582.0}]}})
+            return httpx.Response(200, json={"data": {"klines": []}})
+
+        report = request.url.params.get("reportName", "")
+        if report == "RPTA_WEB_TREASURYYIELD":
+            return httpx.Response(200, json={"result": {"data": []}})
+
+        in_flight += 1
+        max_in_flight = max(max_in_flight, in_flight)
+        macro_calls += 1
+        try:
+            await asyncio.sleep(0.01)
+            if fail_all:
+                raise httpx.ReadTimeout("simulated cold-start timeout")
+            if report == "RPT_ECONOMY_PPI":
+                ppi_attempts += 1
+                if fail_ppi_permanently or ppi_attempts == 1:
+                    raise httpx.ReadTimeout("simulated transient PPI timeout")
+                return httpx.Response(
+                    200,
+                    json={"result": {"data": [{"REPORT_DATE": "2026-10-01 00:00:00", "BASE_SAME": -1.8}]}},
+                )
+            if report == "RPT_ECONOMY_CPI":
+                return httpx.Response(
+                    200,
+                    json={"result": {"data": [{"REPORT_DATE": "2026-10-01 00:00:00", "NATIONAL_SAME": 0.7, "NATIONAL_SEQUENTIAL": 0.1}]}},
+                )
+            if report == "RPT_ECONOMY_CURRENCY_SUPPLY":
+                return httpx.Response(
+                    200,
+                    json={"result": {"data": [{"REPORT_DATE": "2026-10-01 00:00:00", "BASIC_CURRENCY_SAME": 7.5, "CURRENCY_SAME": -2.0}]}},
+                )
+            if report == "RPT_ECONOMY_PMI":
+                return httpx.Response(
+                    200,
+                    json={"result": {"data": [{"REPORT_DATE": "2026-10-01 00:00:00", "MAKE_INDEX": 50.2, "NMAKE_INDEX": 51.0}]}},
+                )
+            if report == "RPT_ECONOMICVALUE_USA":
+                return httpx.Response(
+                    200,
+                    json={"result": {"data": [{"REPORT_DATE": "2026-10-01 00:00:00", "VALUE": 3.5}]}},
+                )
+            return httpx.Response(200, json={"result": {"data": []}})
+        finally:
+            in_flight -= 1
+
+    mock_client = httpx.AsyncClient(transport=httpx.MockTransport(_macro_handler))
+    svc = GlobalMarketService(
+        http_client=mock_client,
+        ops_log=ops_db,
+        macro_max_concurrency=4,
+        macro_retry_attempts=2,
+        macro_retry_backoff_seconds=0.0,
+    )
+
+    # 1) Cold-start all-fail must NOT pin empty bundle in cache
+    fail_all = True
+    empty_bundle = await svc._fetch_macro_economy_bundle(force_refresh=False)
+    assert all(not rows for rows in empty_bundle.values())
+    assert svc._macro_econ_cache is None
+
+    # 2) Recovery: 1st PPI attempt times out, retry succeeds -> 0 new ops errors & concurrency <= 4
+    fail_all = False
+    errors_before_recovery = len(ops_db.list_api_errors())
+    max_in_flight = 0
+    bundle = await svc._fetch_macro_economy_bundle(force_refresh=False)
+    assert max_in_flight <= 4
+    assert ppi_attempts == 2
+    assert len(bundle["CN_PPI"]) == 1 and bundle["CN_PPI"][0]["ppi"] == -1.8
+    assert all(bool(rows) for rows in bundle.values())
+    assert len(ops_db.list_api_errors()) == errors_before_recovery
+
+    # 3) Warm complete monthly cache must NOT be bypassed by get_snapshot(force_refresh=True)
+    calls_before_snap = macro_calls
+    await svc.get_snapshot(force_refresh=True)
+    assert macro_calls == calls_before_snap
+
+    # 4) Explicit force_refresh where PPI fails permanently logs once & preserves previously cached CN_PPI
+    fail_ppi_permanently = True
+    errors_before_perm = len(ops_db.list_api_errors())
+    refreshed = await svc._fetch_macro_economy_bundle(force_refresh=True)
+    assert len(refreshed["CN_PPI"]) == 1 and refreshed["CN_PPI"][0]["ppi"] == -1.8
+    assert len(ops_db.list_api_errors()) == errors_before_perm + 1
+    await mock_client.aclose()
+
+

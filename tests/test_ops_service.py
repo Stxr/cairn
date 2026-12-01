@@ -703,3 +703,29 @@ def test_ops_precheck_skips_isolated_timeout_and_triggers_on_frequent_error(
     assert "ANOMALY_DETECTED" in res_trigger.output
 
 
+def test_ops_report_cli_treats_launchd_daemon_as_running(tmp_path: Path, monkeypatch) -> None:
+    import json
+    from typer.testing import CliRunner
+
+    from cairn.cli.main import app as cli_app
+
+    monkeypatch.setenv("CAIRN_HOME", str(tmp_path))
+
+    class _LaunchdOnlyMgr:
+        def get_launchd_status(self):
+            return {"supported": True, "label": "com.cairn.daemon", "installed": True, "loaded": True, "pid": 43210}
+
+        def status(self, *, clean_stale: bool = False):
+            return type("St", (), {"running": False, "state": None})()
+
+    monkeypatch.setattr("cairn.cli.main._build_daemon_manager", lambda settings=None: (settings, _LaunchdOnlyMgr()))
+
+    runner = CliRunner()
+    res = runner.invoke(cli_app, ["ops", "report", "--hours", "24", "--json"])
+    assert res.exit_code == 0, res.output
+    payload = json.loads(res.output)
+    assert payload["daemon"]["running"] is True
+    assert payload["daemon"]["launchd"]["pid"] == 43210
+
+
+

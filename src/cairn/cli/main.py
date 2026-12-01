@@ -2089,11 +2089,12 @@ def ops_report_cmd(
     backup_svc = BackupService(settings)
 
     report = ops_db.get_ops_report(hours=hours)
+    launchd_st = mgr.get_launchd_status()
     payload = {
         **report,
         "daemon": {
-            "running": mgr.status(clean_stale=False).running,
-            "launchd": mgr.get_launchd_status(),
+            "running": mgr.status(clean_stale=False).running or bool(launchd_st.get("loaded")),
+            "launchd": launchd_st,
             "web": read_web_runtime(settings.cairn_data_dir, clean_stale=False, probe_default_port=True),
         },
         "schedules": ops_svc.get_schedules_status(),

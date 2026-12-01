@@ -687,6 +687,9 @@ class GlobalMarketService:
         daily_history_ttl_seconds: float = 600.0,
         kline_ttl_seconds: float = 60.0,
         eastmoney_cooldown_seconds: float = 300.0,
+        macro_max_concurrency: int = 4,
+        macro_retry_attempts: int = 2,
+        macro_retry_backoff_seconds: float = 0.35,
         http_client: httpx.AsyncClient | None = None,
         ops_log: OpsLogDatabase | None = None,
         jin10_service: Any | None = None,
@@ -695,6 +698,9 @@ class GlobalMarketService:
         self._daily_ttl = daily_history_ttl_seconds
         self._kline_ttl = kline_ttl_seconds
         self._cooldown_seconds = eastmoney_cooldown_seconds
+        self._macro_max_concurrency = max(1, macro_max_concurrency)
+        self._macro_retry_attempts = max(0, macro_retry_attempts)
+        self._macro_retry_backoff = max(0.0, macro_retry_backoff_seconds)
         self._external_client = http_client
         self._ops_log = ops_log
         self._jin10_service = jin10_service
@@ -703,7 +709,7 @@ class GlobalMarketService:
         self._quote_lock = asyncio.Lock()
         self._daily_cache: tuple[float, dict[str, list[dict[str, Any]]]] | None = None
         self._sentiment_cache: tuple[float, list[dict[str, Any]], dict[str, list[dict[str, Any]]]] | None = None
-        self._macro_econ_cache: tuple[float, dict[str, list[dict[str, Any]]]] | None = None
+        self._macro_econ_cache: tuple[float, float, dict[str, list[dict[str, Any]]]] | None = None
         self._macro_econ_lock = asyncio.Lock()
         self._kline_cache: dict[tuple[str, str], tuple[float, list[Bar]]] = {}
         self._daily_lock = asyncio.Lock()
@@ -711,85 +717,104 @@ class GlobalMarketService:
         self._eastmoney_kline_blocked_until: float = 0.0
         self._last_quote_source: str = "eastmoney"
 
+    def _is_macro_econ_cache_complete(self) -> bool:
+        if not self._macro_econ_cache:
+            return False
+        cached_at, ttl, bundle = self._macro_econ_cache
+        return (time.monotonic() - cached_at) < ttl and bool(bundle) and all(
+            bool(rows) for rows in bundle.values()
+        )
+
     async def _fetch_macro_economy_bundle(
         self, force_refresh: bool = False
     ) -> dict[str, list[dict[str, Any]]]:
         """Fetch 3+ years of 8 core CN & US macro economy monthly series (15-min TTL, zero LB quota)."""
         now = time.monotonic()
-        if not force_refresh and self._macro_econ_cache and (now - self._macro_econ_cache[0]) < 900.0:
-            return self._macro_econ_cache[1]
+        if (
+            not force_refresh
+            and self._macro_econ_cache
+            and (now - self._macro_econ_cache[0]) < self._macro_econ_cache[1]
+        ):
+            return self._macro_econ_cache[2]
 
         async with self._macro_econ_lock:
             now = time.monotonic()
-            if not force_refresh and self._macro_econ_cache and (now - self._macro_econ_cache[0]) < 900.0:
-                return self._macro_econ_cache[1]
+            if (
+                not force_refresh
+                and self._macro_econ_cache
+                and (now - self._macro_econ_cache[0]) < self._macro_econ_cache[1]
+            ):
+                return self._macro_econ_cache[2]
 
             client = self._external_client
             own_client = client is None
             if client is None:
-                client = httpx.AsyncClient(headers={"User-Agent": DEFAULT_UA}, timeout=10.0)
+                client = httpx.AsyncClient(headers={"User-Agent": DEFAULT_UA}, timeout=15.0)
+
+            sem = asyncio.Semaphore(self._macro_max_concurrency)
+
+            async def _request_macro_rows(params: dict[str, Any], label: str) -> list[dict[str, Any]]:
+                for attempt in range(self._macro_retry_attempts + 1):
+                    try:
+                        async with sem:
+                            resp = await client.get(EASTMONEY_US_MACRO_URL, params=params)
+                        resp.raise_for_status()
+                        return ((resp.json() or {}).get("result") or {}).get("data") or []
+                    except Exception as exc:
+                        status_code = getattr(getattr(exc, "response", None), "status_code", None)
+                        retryable = isinstance(
+                            exc, (httpx.TimeoutException, httpx.TransportError)
+                        ) or (status_code in (429, 500, 502, 503, 504))
+                        if retryable and attempt < self._macro_retry_attempts:
+                            delay = self._macro_retry_backoff * (2**attempt)
+                            if delay > 0:
+                                await asyncio.sleep(delay)
+                            continue
+                        if self._ops_log is not None:
+                            self._ops_log.safe_record_api_error(
+                                source="eastmoney_macro",
+                                endpoint=EASTMONEY_US_MACRO_URL,
+                                method="GET",
+                                status_code=status_code,
+                                error_type=type(exc).__name__,
+                                message=f"{label}: {exc}",
+                            )
+                        return []
+                return []
 
             async def _fetch_us_series(indicator_id: str) -> dict[str, float]:
-                try:
-                    resp = await client.get(
-                        EASTMONEY_US_MACRO_URL,
-                        params={
-                            "reportName": "RPT_ECONOMICVALUE_USA",
-                            "columns": "REPORT_DATE,INDICATOR_ID,VALUE",
-                            "filter": f'(INDICATOR_ID="{indicator_id}")',
-                            "pageNumber": 1,
-                            "pageSize": 48,
-                            "sortColumns": "REPORT_DATE",
-                            "sortTypes": -1,
-                        },
-                    )
-                    resp.raise_for_status()
-                    rows = ((resp.json() or {}).get("result") or {}).get("data") or []
-                    out: dict[str, float] = {}
-                    for row in rows:
-                        val = _safe_float(row.get("VALUE"))
-                        d = str(row.get("REPORT_DATE") or "").strip()[:10]
-                        if val is not None and len(d) == 10:
-                            out[d] = round(val, 2)
-                    return out
-                except Exception as exc:
-                    if self._ops_log is not None:
-                        self._ops_log.safe_record_api_error(
-                            source="eastmoney_macro",
-                            endpoint=EASTMONEY_US_MACRO_URL,
-                            method="GET",
-                            status_code=getattr(getattr(exc, "response", None), "status_code", None),
-                            error_type=type(exc).__name__,
-                            message=f"{indicator_id}: {exc}",
-                        )
-                    return {}
+                rows = await _request_macro_rows(
+                    {
+                        "reportName": "RPT_ECONOMICVALUE_USA",
+                        "columns": "REPORT_DATE,INDICATOR_ID,VALUE",
+                        "filter": f'(INDICATOR_ID="{indicator_id}")',
+                        "pageNumber": 1,
+                        "pageSize": 48,
+                        "sortColumns": "REPORT_DATE",
+                        "sortTypes": -1,
+                    },
+                    label=indicator_id,
+                )
+                out: dict[str, float] = {}
+                for row in rows:
+                    val = _safe_float(row.get("VALUE"))
+                    d = str(row.get("REPORT_DATE") or "").strip()[:10]
+                    if val is not None and len(d) == 10:
+                        out[d] = round(val, 2)
+                return out
 
             async def _fetch_cn_table(report_name: str, columns: str) -> list[dict[str, Any]]:
-                try:
-                    resp = await client.get(
-                        EASTMONEY_US_MACRO_URL,
-                        params={
-                            "reportName": report_name,
-                            "columns": columns,
-                            "pageNumber": 1,
-                            "pageSize": 48,
-                            "sortColumns": "REPORT_DATE",
-                            "sortTypes": -1,
-                        },
-                    )
-                    resp.raise_for_status()
-                    return ((resp.json() or {}).get("result") or {}).get("data") or []
-                except Exception as exc:
-                    if self._ops_log is not None:
-                        self._ops_log.safe_record_api_error(
-                            source="eastmoney_macro",
-                            endpoint=EASTMONEY_US_MACRO_URL,
-                            method="GET",
-                            status_code=getattr(getattr(exc, "response", None), "status_code", None),
-                            error_type=type(exc).__name__,
-                            message=f"{report_name}: {exc}",
-                        )
-                    return []
+                return await _request_macro_rows(
+                    {
+                        "reportName": report_name,
+                        "columns": columns,
+                        "pageNumber": 1,
+                        "pageSize": 48,
+                        "sortColumns": "REPORT_DATE",
+                        "sortTypes": -1,
+                    },
+                    label=report_name,
+                )
 
             try:
                 (
@@ -996,7 +1021,17 @@ class GlobalMarketService:
                 )
             bundle["US_PMI"] = us_pmi_pts
 
-            self._macro_econ_cache = (time.monotonic(), bundle)
+            # Preserve previously cached monthly series when individual upstream requests fail
+            prev_bundle = self._macro_econ_cache[2] if self._macro_econ_cache else {}
+            for key in list(bundle.keys()):
+                if not bundle[key] and prev_bundle.get(key):
+                    bundle[key] = prev_bundle[key]
+
+            non_empty_count = sum(1 for rows in bundle.values() if rows)
+            if non_empty_count == len(bundle) and bundle:
+                self._macro_econ_cache = (time.monotonic(), 900.0, bundle)
+            elif non_empty_count > 0:
+                self._macro_econ_cache = (time.monotonic(), 60.0, bundle)
             return bundle
 
     async def _fetch_sentiment_bundle(
@@ -1788,11 +1823,12 @@ class GlobalMarketService:
                     live_err = exc
                     return {}
 
+            force_refresh_macro = force_refresh and not self._is_macro_econ_cache_complete()
             live_map, daily_map, (sentiment_gauges, _), macro_bundle = await asyncio.gather(
                 _safe_live(),
                 self._ensure_daily_history(force_refresh=False),
                 self._fetch_sentiment_bundle(force_refresh=force_refresh),
-                self._fetch_macro_economy_bundle(force_refresh=force_refresh),
+                self._fetch_macro_economy_bundle(force_refresh=force_refresh_macro),
             )
             if live_err is not None:
                 has_fallback_data = (
