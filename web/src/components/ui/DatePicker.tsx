@@ -103,6 +103,7 @@ interface CalendarGridProps {
   max?: string;
   selectedStart?: string;
   selectedEnd?: string;
+  activeField?: "start" | "end";
   hoverIso?: string | null;
   onHoverIso?: (iso: string | null) => void;
   onSelectIso: (iso: string) => void;
@@ -116,6 +117,7 @@ function CalendarGrid({
   max,
   selectedStart,
   selectedEnd,
+  activeField,
   hoverIso,
   onHoverIso,
   onSelectIso,
@@ -129,15 +131,22 @@ function CalendarGrid({
     onChangeView(d.year(), d.month());
   };
 
-  // Compute visual preview range when user picked start and is hovering end
+  // Compute visual preview range: when hovering, preview updating the currently active endpoint
   const rangeBounds = useMemo(() => {
-    if (!selectedStart) return null;
-    const second = selectedEnd || hoverIso;
-    if (!second) return { a: selectedStart, b: selectedStart };
-    return selectedStart <= second
-      ? { a: selectedStart, b: second }
-      : { a: second, b: selectedStart };
-  }, [selectedStart, selectedEnd, hoverIso]);
+    let effStart = selectedStart || "";
+    let effEnd = selectedEnd || "";
+    if (hoverIso && activeField === "start") {
+      effStart = hoverIso;
+    } else if (hoverIso && activeField === "end") {
+      effEnd = hoverIso;
+    } else if (hoverIso && effStart && !effEnd) {
+      effEnd = hoverIso;
+    }
+    if (!effStart && !effEnd) return null;
+    if (effStart && !effEnd) return { a: effStart, b: effStart };
+    if (!effStart && effEnd) return { a: effEnd, b: effEnd };
+    return effStart <= effEnd ? { a: effStart, b: effEnd } : { a: effEnd, b: effStart };
+  }, [selectedStart, selectedEnd, activeField, hoverIso]);
 
   return (
     <div className="space-y-2">
@@ -437,29 +446,53 @@ export function DateRangePicker({
   className = "",
 }: DateRangePickerProps) {
   const [open, setOpen] = useState(false);
+  const [activeField, setActiveField] = useState<"start" | "end">("start");
   const [draftStart, setDraftStart] = useState(startDate);
   const [draftEnd, setDraftEnd] = useState(endDate);
-  const [pickingEnd, setPickingEnd] = useState(false);
+  const [startInput, setStartInput] = useState(startDate);
+  const [endInput, setEndInput] = useState(endDate);
   const [hoverIso, setHoverIso] = useState<string | null>(null);
 
   const initDate = parseIsoDate(startDate) ?? parseIsoDate(endDate) ?? dayjs();
   const [viewYear, setViewYear] = useState(initDate.year());
   const [viewMonth, setViewMonth] = useState(initDate.month());
 
-  const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const triggerRef = useRef<HTMLDivElement | null>(null);
   const popRef = useRef<HTMLDivElement | null>(null);
-  const pos = usePopoverPos(triggerRef, open, 304, 376, align);
+  const pos = usePopoverPos(triggerRef, open, 316, 412, align);
+
+  const jumpCalendarTo = (iso: string) => {
+    const d = parseIsoDate(iso) ?? dayjs();
+    setViewYear(d.year());
+    setViewMonth(d.month());
+  };
+
+  const openForField = (field: "start" | "end") => {
+    setDraftStart(startDate);
+    setDraftEnd(endDate);
+    setStartInput(startDate);
+    setEndInput(endDate);
+    setHoverIso(null);
+    setActiveField(field);
+    const targetIso = field === "start" ? startDate || endDate : endDate || startDate;
+    jumpCalendarTo(targetIso);
+    setOpen(true);
+  };
+
+  const switchField = (field: "start" | "end") => {
+    setActiveField(field);
+    setHoverIso(null);
+    const targetIso = field === "start" ? draftStart || draftEnd : draftEnd || draftStart;
+    if (targetIso) jumpCalendarTo(targetIso);
+  };
 
   useEffect(() => {
     if (!open) return;
     setDraftStart(startDate);
     setDraftEnd(endDate);
-    setPickingEnd(false);
-    setHoverIso(null);
-    const anchor = parseIsoDate(endDate) ?? parseIsoDate(startDate) ?? dayjs();
-    setViewYear(anchor.year());
-    setViewMonth(anchor.month());
-  }, [open, startDate, endDate]);
+    setStartInput(startDate);
+    setEndInput(endDate);
+  }, [startDate, endDate, open]);
 
   useClickAway(() => setOpen(false), [triggerRef, popRef], {
     eventName: "mousedown",
@@ -470,29 +503,92 @@ export function DateRangePicker({
     if (open) setOpen(false);
   });
 
+  const commitRange = (nextStart: string, nextEnd: string, closeAfter = false) => {
+    let s = nextStart;
+    let e = nextEnd;
+    if (s && e && s > e) {
+      [s, e] = [e, s];
+    }
+    setDraftStart(s);
+    setDraftEnd(e);
+    setStartInput(s);
+    setEndInput(e);
+    if (s && (e || allowOpenEnd)) {
+      onChange(s, e);
+    } else if (!s && !e) {
+      onChange("", "");
+    }
+    if (closeAfter) setOpen(false);
+  };
+
   const applyQuick = (s: string, e: string) => {
     setDraftStart(s);
     setDraftEnd(e);
-    setPickingEnd(false);
+    setStartInput(s);
+    setEndInput(e);
     onChange(s, e);
     setOpen(false);
   };
 
   const handleSelectIso = (iso: string) => {
-    if (!pickingEnd) {
-      setDraftStart(iso);
-      setDraftEnd("");
-      setPickingEnd(true);
-      if (allowOpenEnd) {
-        onChange(iso, "");
+    if (activeField === "start") {
+      if (draftEnd && iso <= draftEnd) {
+        // Independently update start date while keeping end date intact
+        commitRange(iso, draftEnd, false);
+      } else if (draftEnd && iso > draftEnd) {
+        // Start moved past old end: keep new start, clear end & focus end for easy picking
+        setDraftStart(iso);
+        setStartInput(iso);
+        setDraftEnd("");
+        setEndInput("");
+        setActiveField("end");
+        if (allowOpenEnd) onChange(iso, "");
+      } else {
+        // Fresh range selection: set start and advance focus to end
+        setDraftStart(iso);
+        setStartInput(iso);
+        setActiveField("end");
+        if (allowOpenEnd) onChange(iso, "");
       }
     } else {
-      const [s, e] = draftStart && iso < draftStart ? [iso, draftStart] : [draftStart || iso, iso];
-      setDraftStart(s);
-      setDraftEnd(e);
-      setPickingEnd(false);
-      onChange(s, e);
-      setOpen(false);
+      if (draftStart && iso >= draftStart) {
+        // Independently update end date while keeping start date intact
+        commitRange(draftStart, iso, false);
+      } else if (draftStart && iso < draftStart) {
+        // End chosen before start: swap smoothly so range stays valid
+        commitRange(iso, draftStart, false);
+      } else {
+        setDraftEnd(iso);
+        setEndInput(iso);
+        setActiveField("start");
+      }
+    }
+  };
+
+  const handleManualInput = (field: "start" | "end", raw: string) => {
+    const val = raw.trim();
+    if (field === "start") setStartInput(val);
+    else setEndInput(val);
+    if (!val) {
+      if (field === "start") {
+        setDraftStart("");
+      } else {
+        setDraftEnd("");
+        if (allowOpenEnd && draftStart) onChange(draftStart, "");
+      }
+      return;
+    }
+    if (val.length === 10) {
+      const parsed = parseIsoDate(val);
+      if (parsed) {
+        const clamped = val > today ? today : val;
+        jumpCalendarTo(clamped);
+        if (field === "start") {
+          commitRange(clamped, draftEnd, false);
+        } else {
+          commitRange(draftStart, clamped, false);
+        }
+      }
     }
   };
 
@@ -501,43 +597,72 @@ export function DateRangePicker({
 
   return (
     <div className={`relative ${className}`}>
-      <button
+      {/* Dual independent Start / End boxes */}
+      <div
         ref={triggerRef}
-        type="button"
-        onClick={() => setOpen((v) => !v)}
-        className={`w-full inline-flex items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-xs font-mono-num transition cursor-pointer ${
+        className={`w-full flex items-center gap-1 rounded-lg border p-0.5 text-xs font-mono-num transition ${
           open
-            ? "border-cyan-500/80 ring-1 ring-cyan-500/25 bg-slate-900 text-slate-100"
-            : "border-slate-700/80 bg-slate-900/90 text-slate-200 hover:border-slate-600"
+            ? "border-cyan-500/80 ring-1 ring-cyan-500/25 bg-slate-900"
+            : "border-slate-700/80 bg-slate-900/90 hover:border-slate-600"
         }`}
       >
-        <span className="inline-flex items-center gap-1.5 min-w-0 truncate">
+        <button
+          type="button"
+          onClick={() => {
+            if (open && activeField === "start") setOpen(false);
+            else openForField("start");
+          }}
+          title="点击单独修改起始日期"
+          className={`flex-1 min-w-0 inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-left transition cursor-pointer ${
+            open && activeField === "start"
+              ? "bg-cyan-500/18 text-cyan-200 ring-1 ring-cyan-500/45"
+              : "text-slate-200 hover:bg-slate-800/80"
+          }`}
+        >
           <Calendar className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
-          {startDate || endDate ? (
-            <span className="truncate">
-              <span className="text-slate-100">{startDate || "不限"}</span>
-              <span className="text-slate-500 mx-1.5">→</span>
-              <span className="text-slate-100">{endDate || "最新"}</span>
-            </span>
-          ) : (
-            <span className="text-slate-500 font-sans">点击选择起止日期区间</span>
-          )}
-        </span>
+          <span className={`truncate ${startDate ? "" : "text-slate-500 font-sans"}`}>
+            {startDate || "起始日期"}
+          </span>
+        </button>
+
+        <span className="text-slate-500 shrink-0 select-none text-[11px]">→</span>
+
+        <button
+          type="button"
+          onClick={() => {
+            if (open && activeField === "end") setOpen(false);
+            else openForField("end");
+          }}
+          title="点击单独修改截止日期"
+          className={`flex-1 min-w-0 inline-flex items-center justify-center rounded-md px-2 py-1 text-center transition cursor-pointer ${
+            open && activeField === "end"
+              ? "bg-cyan-500/18 text-cyan-200 ring-1 ring-cyan-500/45"
+              : "text-slate-200 hover:bg-slate-800/80"
+          }`}
+        >
+          <span className={`truncate ${endDate ? "" : "text-slate-500 font-sans"}`}>
+            {endDate || (allowOpenEnd ? "最新" : "截止日期")}
+          </span>
+        </button>
+
         {(startDate || endDate) && (
-          <span
-            role="button"
-            tabIndex={-1}
+          <button
+            type="button"
             onClick={(e) => {
               e.stopPropagation();
+              setDraftStart("");
+              setDraftEnd("");
+              setStartInput("");
+              setEndInput("");
               onChange("", "");
             }}
-            className="text-slate-500 hover:text-slate-200 shrink-0"
+            className="p-1 text-slate-500 hover:text-slate-200 shrink-0 cursor-pointer"
             title="清空日期区间"
           >
             <X className="w-3 h-3" />
-          </span>
+          </button>
         )}
-      </button>
+      </div>
 
       {open &&
         pos &&
@@ -573,16 +698,61 @@ export function DateRangePicker({
               ))}
             </div>
 
-            {/* Live Selection Status Pill */}
-            <div className="flex items-center justify-between text-[11px] px-1">
-              <span className="font-mono-num text-slate-300">
-                {draftStart || "起始日期"}
-                <span className="text-slate-500 mx-1.5">→</span>
-                {draftEnd || (pickingEnd ? hoverIso || "点选结束日期" : "结束日期")}
-              </span>
-              <span className="text-[10px] text-cyan-400">
-                {pickingEnd ? "第 2 步：选结束日" : "第 1 步：选起始日"}
-              </span>
+            {/* Independent Start & End Field Selectors / Direct Inputs */}
+            <div className="grid grid-cols-2 gap-1.5">
+              <div
+                onClick={() => switchField("start")}
+                className={`rounded-lg border px-2 py-1 transition cursor-pointer ${
+                  activeField === "start"
+                    ? "border-cyan-500/70 bg-cyan-500/10 ring-1 ring-cyan-500/25"
+                    : "border-slate-800 bg-slate-900/70 hover:border-slate-700"
+                }`}
+              >
+                <div className="flex items-center justify-between text-[10px]">
+                  <span className={activeField === "start" ? "text-cyan-300 font-medium" : "text-slate-500"}>
+                    起始日
+                  </span>
+                  {activeField === "start" && (
+                    <span className="text-[9px] text-cyan-400">正在选</span>
+                  )}
+                </div>
+                <input
+                  type="text"
+                  value={startInput}
+                  onFocus={() => switchField("start")}
+                  onChange={(e) => handleManualInput("start", e.target.value)}
+                  placeholder="YYYY-MM-DD"
+                  aria-label="起始日期"
+                  className="w-full bg-transparent text-[11px] font-mono-num text-slate-100 placeholder:text-slate-600 focus:outline-none mt-0.5"
+                />
+              </div>
+
+              <div
+                onClick={() => switchField("end")}
+                className={`rounded-lg border px-2 py-1 transition cursor-pointer ${
+                  activeField === "end"
+                    ? "border-cyan-500/70 bg-cyan-500/10 ring-1 ring-cyan-500/25"
+                    : "border-slate-800 bg-slate-900/70 hover:border-slate-700"
+                }`}
+              >
+                <div className="flex items-center justify-between text-[10px]">
+                  <span className={activeField === "end" ? "text-cyan-300 font-medium" : "text-slate-500"}>
+                    截止日
+                  </span>
+                  {activeField === "end" && (
+                    <span className="text-[9px] text-cyan-400">正在选</span>
+                  )}
+                </div>
+                <input
+                  type="text"
+                  value={endInput}
+                  onFocus={() => switchField("end")}
+                  onChange={(e) => handleManualInput("end", e.target.value)}
+                  placeholder={allowOpenEnd ? "留空=最新" : "YYYY-MM-DD"}
+                  aria-label="截止日期"
+                  className="w-full bg-transparent text-[11px] font-mono-num text-slate-100 placeholder:text-slate-600 focus:outline-none mt-0.5"
+                />
+              </div>
             </div>
 
             <CalendarGrid
@@ -595,36 +765,48 @@ export function DateRangePicker({
               max={today}
               selectedStart={draftStart || undefined}
               selectedEnd={draftEnd || undefined}
-              hoverIso={pickingEnd ? hoverIso : null}
+              activeField={activeField}
+              hoverIso={hoverIso}
               onHoverIso={setHoverIso}
               onSelectIso={handleSelectIso}
             />
 
             <div className="flex items-center justify-between border-t border-slate-800/80 pt-2 text-[11px]">
+              <div className="flex items-center gap-3">
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (draftStart) {
+                      applyQuick(draftStart, today);
+                    } else {
+                      applyQuick(daysAgoIso(365), today);
+                    }
+                  }}
+                  className="text-cyan-400 hover:text-cyan-300 cursor-pointer"
+                >
+                  截止今天
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDraftStart("");
+                    setDraftEnd("");
+                    setStartInput("");
+                    setEndInput("");
+                    setActiveField("start");
+                    onChange("", "");
+                  }}
+                  className="text-slate-500 hover:text-slate-300 cursor-pointer"
+                >
+                  清空
+                </button>
+              </div>
               <button
                 type="button"
-                onClick={() => {
-                  if (draftStart) {
-                    applyQuick(draftStart, today);
-                  } else {
-                    applyQuick(daysAgoIso(365), today);
-                  }
-                }}
-                className="text-cyan-400 hover:text-cyan-300 cursor-pointer"
+                onClick={() => setOpen(false)}
+                className="px-2.5 py-0.5 rounded-md bg-cyan-500/20 text-cyan-200 border border-cyan-500/40 hover:bg-cyan-500/30 transition cursor-pointer font-medium"
               >
-                截止今天
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setDraftStart("");
-                  setDraftEnd("");
-                  setPickingEnd(false);
-                  onChange("", "");
-                }}
-                className="text-slate-500 hover:text-slate-300 cursor-pointer"
-              >
-                清空
+                完成
               </button>
             </div>
           </div>,

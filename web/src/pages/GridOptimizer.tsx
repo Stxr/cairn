@@ -3,6 +3,7 @@ import { ArrowUpRight, Flame, Grid3X3, Loader2, Sparkles } from "lucide-react";
 import { GridHeatmapChart } from "../components/charts/GridHeatmapChart";
 import { HelpPopover } from "../components/ui/HelpPopover";
 import { NumberInput } from "../components/ui/NumberInput";
+import { RecentSymbolChips } from "../components/ui/RecentSymbolChips";
 import { Select, type SelectOption } from "../components/ui/Select";
 import { SymbolInput } from "../components/ui/SymbolInput";
 import {
@@ -11,6 +12,7 @@ import {
   resolveTimeWindowQuery,
 } from "../components/ui/TimeWindowControls";
 import { toast } from "../components/ui/Toast";
+import { useRecentSymbols } from "../hooks/useRecentSymbols";
 import { api, formatSignedPct } from "../lib/api";
 import {
   BACKTEST_ADJUST_OPTIONS,
@@ -192,6 +194,11 @@ export function GridOptimizer({
 
   const [loading, setLoading] = useState(false);
   const [result, setResult] = useState<GridSearchResponse | null>(null);
+  const {
+    items: recentSymbols,
+    record: recordRecentSymbol,
+    remove: removeRecentSymbol,
+  } = useRecentSymbols("cairn.recent_symbols.grid.v1", 5);
 
   const handleRunGrid = async () => {
     if (!symbol || !xParam || xVals.length === 0) return;
@@ -224,6 +231,7 @@ export function GridOptimizer({
         auto_sync: autoSync,
       });
       setResult(res);
+      recordRecentSymbol(symbol, currentSymbolName);
       if (res.sync_info?.synced) {
         toast.success(
           `已自动同步 ${res.sync_info.fetched_bars.toLocaleString()} 根 K 线并完成网格寻优`,
@@ -354,6 +362,7 @@ export function GridOptimizer({
                 onChange={setSymbol}
                 onSelectItem={(item) => {
                   if (item.name) onResolveSymbolName?.(item.symbol, item.name);
+                  recordRecentSymbol(item.symbol, item.name);
                 }}
                 onCatalogSynced={onDataChanged}
                 placeholder="如 工业富联 / AMD / 700.HK"
@@ -366,6 +375,18 @@ export function GridOptimizer({
                 ariaLabel="K 线周期"
               />
             </div>
+            <RecentSymbolChips
+              items={recentSymbols}
+              activeSymbol={symbol}
+              symbolNames={symbolNames}
+              onSelect={(sym) => {
+                setSymbol(sym);
+                recordRecentSymbol(sym, symbolNames?.[sym]);
+              }}
+              onRemove={removeRecentSymbol}
+              compact
+              className="mt-1.5"
+            />
           </div>
 
           <div className="grid grid-cols-2 gap-2">

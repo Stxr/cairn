@@ -544,6 +544,37 @@ export function OpsCenterView({ active, onDataChanged }: OpsCenterViewProps) {
         />
       </div>
 
+      {/* Background Sync Corpus Banner (decoupled from LiveMonitor watchlist) */}
+      {report?.sync_corpus && (
+        <section className="rounded-xl border border-slate-800/90 bg-slate-900/45 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-start gap-2.5 min-w-0">
+            <DatabaseZap className="w-4 h-4 text-cyan-400 mt-0.5 shrink-0" />
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-2 text-xs font-medium text-slate-200">
+                <span>后台自动同步池（与实时监控看板解耦）</span>
+                <span className="px-2 py-0.5 rounded border border-cyan-500/30 bg-cyan-500/10 text-cyan-300 font-mono">
+                  {report.sync_corpus.total_symbols} 只主池 (CN {report.sync_corpus.by_market.CN ?? 0} · HK{" "}
+                  {report.sync_corpus.by_market.HK ?? 0} · US {report.sync_corpus.by_market.US ?? 0})
+                </span>
+                {report.sync_corpus.day_only_tushare_count > 0 && (
+                  <span className="px-2 py-0.5 rounded border border-emerald-500/30 bg-emerald-500/10 text-emerald-300 font-mono">
+                    +{report.sync_corpus.day_only_tushare_count} 只 Tushare 日线 ETF（零配额）
+                  </span>
+                )}
+              </div>
+              <p className="text-[11px] text-slate-400 mt-1">
+                实时监控关注池仅保留 <strong className="text-slate-200">{report.sync_corpus.watchlist_count}</strong> 只核心标的；
+                后台盘后同步与缺口自愈自动覆盖全量已缓存 1m 语料（{report.sync_corpus.cached_1m_count} 只）与启用策略标的（
+                {report.sync_corpus.strategy_count} 只），精简监控看板不会中断底库更新。
+              </p>
+            </div>
+          </div>
+          <div className="text-[11px] text-slate-400 font-mono shrink-0">
+            配额预算 {report.sync_corpus.total_symbols} / {report.sync_corpus.monthly_quota_budget}
+          </div>
+        </section>
+      )}
+
       {/* Section 2: Scheduled launchd Jobs + Recent Runs */}
       <section className="rounded-xl border border-slate-800/90 bg-slate-900/50 p-4 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">

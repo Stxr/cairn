@@ -702,6 +702,7 @@ export function PortfolioBacktestView({
               startDate={startDate}
               endDate={endDate}
               onChange={(s, e) => updatePrefs({ startDate: s, endDate: e })}
+              hint="可分别点选起/止日，或在右侧 K 线图点「框选区间」/ Shift+拖拽"
             />
 
             <div className="grid grid-cols-2 gap-2">
@@ -1049,6 +1050,10 @@ export function PortfolioBacktestView({
                     indicators={activeIndicators}
                     focusTime={focusTime}
                     height={430}
+                    onSelectDateRange={(s, e) => {
+                      updatePrefs({ daysPreset: "custom", startDate: s, endDate: e });
+                      toast.info(`已更新组合起止区间：${s} → ${e}，可点击运行回测`);
+                    }}
                   />
                 </div>
               )}

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   CandlestickSeries,
   ColorType,
@@ -9,12 +9,13 @@ import {
   createChart,
   createSeriesMarkers,
   type IChartApi,
+  type Logical,
   type LogicalRange,
   type SeriesMarker,
   type Time,
   type UTCTimestamp,
 } from "lightweight-charts";
-import { Eye, EyeOff, Maximize2 } from "lucide-react";
+import { BoxSelect, Check, Eye, EyeOff, Maximize2, X } from "lucide-react";
 import { formatInTimeZone } from "../../lib/date";
 import { getIndicatorHelp } from "../../lib/glossary";
 import type { BarPoint, FillRecord, IndicatorSeriesData } from "../../types/api";
@@ -35,6 +36,8 @@ interface KlineChartProps {
   focusTime?: number | null;
   height?: number;
   showVolume?: boolean;
+  /** Optional callback invoked when user draws a date-range box on the K-line chart. */
+  onSelectDateRange?: (startIso: string, endIso: string) => void;
 }
 
 const OVERLAY_COLORS = [
@@ -125,6 +128,7 @@ export function KlineChart({
   focusTime = null,
   height = 460,
   showVolume = true,
+  onSelectDateRange,
 }: KlineChartProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const chartRef = useRef<IChartApi | null>(null);
@@ -135,6 +139,18 @@ export function KlineChart({
   const [showIndicators, setShowIndicators] = useState(true);
   const [hiddenSeries, setHiddenSeries] = useState<Set<string>>(() => new Set());
   const [hoverState, setHoverState] = useState<HoverState | null>(null);
+
+  // Interactive K-line box date-range selection state
+  const [brushMode, setBrushMode] = useState(false);
+  const [draftBox, setDraftBox] = useState<{ startIdx: number; endIdx: number } | null>(null);
+  const [isDraggingBox, setIsDraggingBox] = useState(false);
+  const [rangeRenderTick, setRangeRenderTick] = useState(0);
+  const dragActionRef = useRef<
+    | { kind: "new"; anchorIdx: number }
+    | { kind: "resize-left"; fixedEndIdx: number }
+    | { kind: "resize-right"; fixedStartIdx: number }
+    | null
+  >(null);
 
   const firstBarTime = bars.length > 0 ? bars[0].time : "";
   const contextKey = `${symbol}|${period}|${firstBarTime}`;
@@ -606,16 +622,23 @@ export function KlineChart({
       });
     });
 
+    const onRangeChange = () => {
+      setRangeRenderTick((t) => t + 1);
+    };
+    chart.timeScale().subscribeVisibleLogicalRangeChange(onRangeChange);
+
     const observer = new ResizeObserver((entries) => {
       for (const entry of entries) {
         if (entry.contentRect.width > 0) {
           chart.applyOptions({ width: entry.contentRect.width });
+          setRangeRenderTick((t) => t + 1);
         }
       }
     });
     observer.observe(el);
 
     return () => {
+      chart.timeScale().unsubscribeVisibleLogicalRangeChange(onRangeChange);
       const currentRange = chart.timeScale().getVisibleLogicalRange();
       if (currentRange) {
         savedRangeRef.current = currentRange;
@@ -650,6 +673,148 @@ export function KlineChart({
       to: Math.min(bars.length + 4, targetIdx + halfWin),
     });
   }, [focusTime, bars]);
+
+  // Reset any drawn selection box when switching symbol/period context
+  useEffect(() => {
+    setDraftBox(null);
+    setIsDraggingBox(false);
+    dragActionRef.current = null;
+  }, [contextKey]);
+
+  const xToBarIndex = useCallback(
+    (clientX: number): number | null => {
+      const el = containerRef.current;
+      const chart = chartRef.current;
+      if (!el || !chart || bars.length === 0) return null;
+      const rect = el.getBoundingClientRect();
+      const localX = Math.max(0, Math.min(rect.width, clientX - rect.left));
+      const logical = chart.timeScale().coordinateToLogical(localX);
+      if (logical === null || !Number.isFinite(logical)) return null;
+      return Math.max(0, Math.min(bars.length - 1, Math.round(logical)));
+    },
+    [bars.length]
+  );
+
+  const confirmDraftBox = useCallback(() => {
+    if (!draftBox || !onSelectDateRange || bars.length === 0) return;
+    const sIdx = Math.max(0, Math.min(bars.length - 1, Math.min(draftBox.startIdx, draftBox.endIdx)));
+    const eIdx = Math.max(0, Math.min(bars.length - 1, Math.max(draftBox.startIdx, draftBox.endIdx)));
+    const startIso = formatInTimeZone(bars[sIdx].time, timezone, "YYYY-MM-DD");
+    const endIso = formatInTimeZone(bars[eIdx].time, timezone, "YYYY-MM-DD");
+    setDraftBox(null);
+    setBrushMode(false);
+    setIsDraggingBox(false);
+    dragActionRef.current = null;
+    onSelectDateRange(startIso, endIso);
+  }, [draftBox, onSelectDateRange, bars, timezone]);
+
+  const cancelDraftBox = useCallback(() => {
+    setDraftBox(null);
+    setBrushMode(false);
+    setIsDraggingBox(false);
+    dragActionRef.current = null;
+  }, []);
+
+  // Global mousemove / mouseup while dragging or resizing the selection box
+  useEffect(() => {
+    if (!isDraggingBox) return;
+    const onMouseMove = (e: MouseEvent) => {
+      const act = dragActionRef.current;
+      if (!act) return;
+      const idx = xToBarIndex(e.clientX);
+      if (idx === null) return;
+      if (act.kind === "new") {
+        setDraftBox({
+          startIdx: Math.min(act.anchorIdx, idx),
+          endIdx: Math.max(act.anchorIdx, idx),
+        });
+      } else if (act.kind === "resize-left") {
+        setDraftBox({
+          startIdx: Math.min(idx, act.fixedEndIdx),
+          endIdx: Math.max(idx, act.fixedEndIdx),
+        });
+      } else if (act.kind === "resize-right") {
+        setDraftBox({
+          startIdx: Math.min(act.fixedStartIdx, idx),
+          endIdx: Math.max(act.fixedStartIdx, idx),
+        });
+      }
+    };
+    const onMouseUp = () => {
+      dragActionRef.current = null;
+      setIsDraggingBox(false);
+    };
+    window.addEventListener("mousemove", onMouseMove);
+    window.addEventListener("mouseup", onMouseUp);
+    return () => {
+      window.removeEventListener("mousemove", onMouseMove);
+      window.removeEventListener("mouseup", onMouseUp);
+    };
+  }, [isDraggingBox, xToBarIndex]);
+
+  // Keyboard shortcuts when brush mode or box is active (Esc cancels, Enter applies)
+  useEffect(() => {
+    if (!brushMode && !draftBox) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        cancelDraftBox();
+      } else if (e.key === "Enter" && draftBox && !isDraggingBox) {
+        e.preventDefault();
+        confirmDraftBox();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [brushMode, draftBox, isDraggingBox, cancelDraftBox, confirmDraftBox]);
+
+  const draftBoxInfo = useMemo(() => {
+    void rangeRenderTick;
+    if (!draftBox || !chartRef.current || !containerRef.current || bars.length === 0) return null;
+    const sIdx = Math.max(0, Math.min(bars.length - 1, Math.min(draftBox.startIdx, draftBox.endIdx)));
+    const eIdx = Math.max(0, Math.min(bars.length - 1, Math.max(draftBox.startIdx, draftBox.endIdx)));
+    const ts = chartRef.current.timeScale();
+    const chartW = containerRef.current.clientWidth || 1;
+    const rawL = ts.logicalToCoordinate(sIdx as Logical);
+    const rawR = ts.logicalToCoordinate(eIdx as Logical);
+    const leftPx = rawL === null ? 0 : Math.max(0, Math.min(chartW, rawL));
+    const rightPx = rawR === null ? chartW : Math.max(0, Math.min(chartW, rawR));
+    const x1 = Math.min(leftPx, rightPx);
+    const x2 = Math.max(leftPx, rightPx);
+    const widthPx = Math.max(4, x2 - x1);
+    const startBar = bars[sIdx];
+    const endBar = bars[eIdx];
+    const startIso = formatInTimeZone(startBar.time, timezone, "YYYY-MM-DD");
+    const endIso = formatInTimeZone(endBar.time, timezone, "YYYY-MM-DD");
+    const spanReturnPct =
+      startBar.open > 0 ? ((endBar.close - startBar.open) / startBar.open) * 100 : 0;
+    const barCount = eIdx - sIdx + 1;
+    const centerX = Math.max(150, Math.min(chartW - 150, x1 + widthPx / 2));
+    return {
+      sIdx,
+      eIdx,
+      x1,
+      x2,
+      widthPx,
+      centerX,
+      startIso,
+      endIso,
+      barCount,
+      spanReturnPct,
+    };
+  }, [draftBox, bars, timezone, rangeRenderTick]);
+
+  const startNewBoxAt = useCallback(
+    (clientX: number) => {
+      const idx = xToBarIndex(clientX);
+      if (idx === null) return;
+      dragActionRef.current = { kind: "new", anchorIdx: idx };
+      setDraftBox({ startIdx: idx, endIdx: idx });
+      setIsDraggingBox(true);
+      setHoverState(null);
+    },
+    [xToBarIndex]
+  );
 
   const changePct =
     activeBar && activeBar.open > 0
@@ -800,6 +965,27 @@ export function KlineChart({
               }`}
             >
               买卖点 ({fills.length})
+            </button>
+          )}
+          {onSelectDateRange && bars.length > 1 && (
+            <button
+              type="button"
+              onClick={() => {
+                if (brushMode || draftBox) {
+                  cancelDraftBox();
+                } else {
+                  setBrushMode(true);
+                }
+              }}
+              className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-medium border transition cursor-pointer ${
+                brushMode || draftBox
+                  ? "bg-cyan-500/20 text-cyan-200 border-cyan-400/60 ring-1 ring-cyan-400/25"
+                  : "bg-slate-800/70 text-slate-300 border-slate-700/60 hover:text-cyan-200 hover:border-cyan-500/40"
+              }`}
+              title="在 K 线图上按住拖拽框选起止日期（也可随时按住 Shift + 拖拽）"
+            >
+              <BoxSelect className="w-3 h-3" />
+              {brushMode || draftBox ? "退出框选" : "框选区间"}
             </button>
           )}
           <button
@@ -1002,11 +1188,127 @@ export function KlineChart({
           暂无 K 线数据
         </div>
       ) : (
-        <div className="relative w-full">
+        <div
+          className="relative w-full select-none"
+          onMouseDownCapture={(e) => {
+            if (e.shiftKey && e.button === 0 && onSelectDateRange && bars.length > 1) {
+              e.preventDefault();
+              e.stopPropagation();
+              setBrushMode(true);
+              startNewBoxAt(e.clientX);
+            }
+          }}
+        >
           <div ref={containerRef} className="w-full" />
 
+          {/* Interactive Box-Select Layer (active when user clicked "框选区间" or Shift+Drag) */}
+          {onSelectDateRange && brushMode && (
+            <div
+              onMouseDown={(e) => {
+                if (e.button !== 0) return;
+                e.preventDefault();
+                startNewBoxAt(e.clientX);
+              }}
+              className="absolute inset-0 z-30 cursor-crosshair"
+            >
+              {!draftBox && (
+                <div className="pointer-events-none absolute top-3 left-1/2 -translate-x-1/2 rounded-full border border-cyan-400/50 bg-[#071022]/92 backdrop-blur-md px-3.5 py-1 text-[11px] text-cyan-200 shadow-lg shadow-black/50 flex items-center gap-2 whitespace-nowrap">
+                  <BoxSelect className="w-3.5 h-3.5 text-cyan-400" />
+                  <span>按住左键在 K 线图上拖拽框选起止区间 · Esc 退出</span>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Drawn Selection Box with Draggable Left/Right Handles + Confirm/Cancel Bar */}
+          {onSelectDateRange && draftBoxInfo && (
+            <>
+              <div
+                style={{
+                  left: draftBoxInfo.x1,
+                  width: draftBoxInfo.widthPx,
+                }}
+                className="pointer-events-none absolute top-0 bottom-7 z-30 bg-cyan-400/14 border-x-2 border-cyan-400/85"
+              />
+
+              {/* Left Edge Resize Handle (Start Date) */}
+              <div
+                style={{ left: Math.max(0, draftBoxInfo.x1 - 5) }}
+                onMouseDown={(e) => {
+                  if (e.button !== 0) return;
+                  e.preventDefault();
+                  e.stopPropagation();
+                  dragActionRef.current = { kind: "resize-left", fixedEndIdx: draftBoxInfo.eIdx };
+                  setIsDraggingBox(true);
+                }}
+                title="左右拖拽微调起始日期"
+                className="absolute top-0 bottom-7 w-2.5 z-40 cursor-ew-resize group flex items-center justify-center"
+              >
+                <span className="h-8 w-1 rounded-full bg-cyan-300 shadow shadow-cyan-400/60 group-hover:scale-y-125 transition" />
+              </div>
+
+              {/* Right Edge Resize Handle (End Date) */}
+              <div
+                style={{ left: Math.max(0, draftBoxInfo.x2 - 5) }}
+                onMouseDown={(e) => {
+                  if (e.button !== 0) return;
+                  e.preventDefault();
+                  e.stopPropagation();
+                  dragActionRef.current = { kind: "resize-right", fixedStartIdx: draftBoxInfo.sIdx };
+                  setIsDraggingBox(true);
+                }}
+                title="左右拖拽微调截止日期"
+                className="absolute top-0 bottom-7 w-2.5 z-40 cursor-ew-resize group flex items-center justify-center"
+              >
+                <span className="h-8 w-1 rounded-full bg-cyan-300 shadow shadow-cyan-400/60 group-hover:scale-y-125 transition" />
+              </div>
+
+              {/* Floating Selection Summary & Apply/Cancel Toolbar */}
+              <div
+                style={{ left: draftBoxInfo.centerX }}
+                onMouseDown={(e) => e.stopPropagation()}
+                className="absolute top-2.5 -translate-x-1/2 z-40 flex items-center gap-2 rounded-lg border border-cyan-400/55 bg-[#071022]/96 backdrop-blur-md px-2.5 py-1.5 shadow-xl shadow-black/70 text-[11px] whitespace-nowrap"
+              >
+                <span className="font-mono-num text-cyan-200 font-semibold">
+                  {draftBoxInfo.startIso} → {draftBoxInfo.endIso}
+                </span>
+                <span className="text-slate-400 font-mono-num text-[10px]">
+                  {draftBoxInfo.barCount} 根
+                </span>
+                <span
+                  className={`font-mono-num font-semibold text-[10px] ${
+                    draftBoxInfo.spanReturnPct >= 0 ? "text-emerald-400" : "text-rose-400"
+                  }`}
+                >
+                  {draftBoxInfo.spanReturnPct >= 0 ? "+" : ""}
+                  {draftBoxInfo.spanReturnPct.toFixed(2)}%
+                </span>
+                {!isDraggingBox && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={confirmDraftBox}
+                      className="inline-flex items-center gap-1 rounded-md bg-cyan-500 px-2 py-0.5 text-[11px] font-semibold text-slate-950 hover:bg-cyan-400 transition cursor-pointer"
+                    >
+                      <Check className="w-3 h-3" />
+                      设为起止日期
+                    </button>
+                    <button
+                      type="button"
+                      onClick={cancelDraftBox}
+                      title="取消框选 (Esc)"
+                      className="inline-flex items-center justify-center rounded-md border border-slate-700 bg-slate-800/80 p-0.5 text-slate-300 hover:text-slate-100 hover:border-slate-600 transition cursor-pointer"
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  </>
+                )}
+              </div>
+            </>
+          )}
+
           {/* Floating Crosshair Readout HUD (follows mouse vertical line with exact OHLCV + indicator values) */}
-          {hoverState && tooltipStyle && (
+          {hoverState && tooltipStyle && !brushMode && !draftBox && (
             <div
               style={{
                 left: tooltipStyle.left,

@@ -302,18 +302,42 @@ export function LiveMonitorView({
       });
       await fetchOnce();
       const first = res.results[0];
-      toast.success(
-        forceNotify
-          ? `已按已勾选渠道发送状态快照（非交易信号，共 ${res.sent_count} 条）`
-          : res.sent_count > 0
-          ? `检测到新信号并已推送（${res.sent_count} 条）`
-          : "盘后巡检完成：今日目标仓位无变动",
-        {
-          description: first?.ok
-            ? `${first.symbol} (${first.latest_date}) 目标仓位 ${first.target_weight_pct ?? 0}%`
-            : undefined,
-        }
+      const failedChannels = Array.from(
+        new Set(
+          res.results.flatMap((r) =>
+            Object.entries(r.notify_outcomes ?? {})
+              .filter(([, ok]) => !ok)
+              .map(([k]) => k)
+          )
+        )
       );
+      if (failedChannels.length > 0) {
+        const hasWxFail = failedChannels.includes("weixin");
+        toast.warning(
+          `部分通道推送失败（失败: ${failedChannels.join(", ")}）`,
+          {
+            description: hasWxFail
+              ? "微信 iLink 超过 24 小时未互动会话已过期（ret=-2），请在微信给机器人发任意消息（如 /ping）激活后再试"
+              : first?.ok
+              ? `${first.symbol} (${first.latest_date}) 目标仓位 ${first.target_weight_pct ?? 0}%`
+              : undefined,
+            duration: 7000,
+          }
+        );
+      } else {
+        toast.success(
+          forceNotify
+            ? `已按已勾选渠道发送状态快照（非交易信号，共 ${res.sent_count} 条）`
+            : res.sent_count > 0
+            ? `检测到新信号并已推送（${res.sent_count} 条）`
+            : "盘后巡检完成：今日目标仓位无变动",
+          {
+            description: first?.ok
+              ? `${first.symbol} (${first.latest_date}) 目标仓位 ${first.target_weight_pct ?? 0}%`
+              : undefined,
+          }
+        );
+      }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "盘后巡检失败");
     } finally {
@@ -324,9 +348,12 @@ export function LiveMonitorView({
   const handleToggleMacroSchedule = async (enabled: boolean) => {
     setMacroSchedBusy(true);
     try {
-      await api.updateMacroSignalSchedule({ enabled, hour: 15, minute: 35 });
+      const schedHour = snapshot?.macro_signal?.schedule?.hour ?? 16;
+      const schedMin = snapshot?.macro_signal?.schedule?.minute ?? 55;
+      const schedLabel = `${String(schedHour).padStart(2, "0")}:${String(schedMin).padStart(2, "0")}`;
+      await api.updateMacroSignalSchedule({ enabled, hour: schedHour, minute: schedMin });
       await fetchOnce();
-      toast.success(enabled ? "已开启工作日 15:35 盘后自动巡检" : "已关闭盘后自动巡检定时任务");
+      toast.success(enabled ? `已开启工作日 ${schedLabel} 盘后自动巡检` : "已关闭盘后自动巡检定时任务");
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "更新定时任务失败");
     } finally {
@@ -1502,7 +1529,13 @@ export function LiveMonitorView({
                   }`}
                 >
                   {macroSchedBusy ? <Loader2 className="w-3 h-3 animate-spin" /> : <Clock className="w-3 h-3" />}
-                  {snapshot.macro_signal.schedule?.loaded ? "关闭 15:35 定时" : "开启工作日 15:35 定时"}
+                  {(() => {
+                    const hh = String(snapshot.macro_signal.schedule?.hour ?? 16).padStart(2, "0");
+                    const mm = String(snapshot.macro_signal.schedule?.minute ?? 55).padStart(2, "0");
+                    return snapshot.macro_signal.schedule?.loaded
+                      ? `关闭 ${hh}:${mm} 定时`
+                      : `开启工作日 ${hh}:${mm} 定时`;
+                  })()}
                 </button>
               </div>
             </div>

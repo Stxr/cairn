@@ -24,10 +24,12 @@ import {
 import { Jin10IntelPanel } from "../components/Jin10IntelPanel";
 import { Csi300EtfRatioChart } from "../components/charts/Csi300EtfRatioChart";
 import { Alert } from "../components/ui/Alert";
+import { RecentSymbolChips } from "../components/ui/RecentSymbolChips";
 import { Select } from "../components/ui/Select";
 import { SymbolInput } from "../components/ui/SymbolInput";
 import { toast } from "../components/ui/Toast";
 import { usePersistedRecord } from "../hooks/usePersistedState";
+import { useRecentSymbols } from "../hooks/useRecentSymbols";
 import {
   api,
   cleanLongbridgeText,
@@ -223,23 +225,11 @@ export function NewsAiView({
     }
   };
 
-  const quickSymbols = useMemo(() => {
-    const map = new Map<string, { symbol: string; name: string }>();
-    for (const u of universeSymbols) {
-      map.set(u.symbol, { symbol: u.symbol, name: u.name });
-    }
-    for (const c of cacheItems) {
-      if (!map.has(c.symbol)) {
-        map.set(c.symbol, { symbol: c.symbol, name: c.name });
-      }
-    }
-    if (map.size === 0) {
-      map.set("700.HK", { symbol: "700.HK", name: "腾讯控股" });
-      map.set("AAPL.US", { symbol: "AAPL.US", name: "Apple Inc." });
-      map.set("600519.SH", { symbol: "600519.SH", name: "贵州茅台" });
-    }
-    return Array.from(map.values());
-  }, [cacheItems, universeSymbols]);
+  const {
+    items: recentSymbols,
+    record: recordRecentSymbol,
+    remove: removeRecentSymbol,
+  } = useRecentSymbols("cairn.recent_symbols.news.v1", 5);
 
   const fetchIntel = useCallback(
     async (targetSymbol?: string, forceRefresh = false) => {
@@ -256,6 +246,7 @@ export function NewsAiView({
           force_refresh: forceRefresh,
         });
         setIntel(res);
+        recordRecentSymbol(sym, symbolNames?.[sym]);
         if (forceRefresh) {
           toast.success(`已刷新 ${res.symbol} 长桥资讯`, {
             description: `${res.news_count} 条个股资讯 · ${res.topics_count} 条社区讨论`,
@@ -428,6 +419,7 @@ export function NewsAiView({
               onChange={setSymbol}
               onSelectItem={(item) => {
                 if (item.name) onResolveSymbolName?.(item.symbol, item.name);
+                recordRecentSymbol(item.symbol, item.name);
                 void fetchIntel(item.symbol, false);
               }}
               onCatalogSynced={onAiConfigSaved}
@@ -449,26 +441,18 @@ export function NewsAiView({
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-1.5">
-          {quickSymbols.slice(0, 6).map((item) => (
-            <button
-              key={item.symbol}
-              type="button"
-              onClick={() => {
-                setSymbol(item.symbol);
-                void fetchIntel(item.symbol, false);
-              }}
-              className={`px-2 py-1 rounded-md text-[11px] font-mono-num border transition cursor-pointer ${
-                symbol === item.symbol
-                  ? "bg-cyan-500/20 text-cyan-200 border-cyan-500/40"
-                  : "bg-slate-900/70 text-slate-400 border-slate-800 hover:text-slate-200"
-              }`}
-            >
-              {item.symbol}
-              {item.name ? <span className="ml-1 font-sans text-[10px] opacity-75">{item.name}</span> : null}
-            </button>
-          ))}
-        </div>
+        <RecentSymbolChips
+          items={recentSymbols}
+          activeSymbol={symbol}
+          symbolNames={symbolNames}
+          label="最近查询："
+          onSelect={(sym) => {
+            setSymbol(sym);
+            recordRecentSymbol(sym, symbolNames?.[sym]);
+            void fetchIntel(sym, false);
+          }}
+          onRemove={removeRecentSymbol}
+        />
       </div>
 
       {/* Three-Market Temperature Strip */}

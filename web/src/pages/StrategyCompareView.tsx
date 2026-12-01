@@ -16,6 +16,7 @@ import { EquityDrawdownChart } from "../components/charts/EquityDrawdownChart";
 import { KlineChart } from "../components/charts/KlineChart";
 import { HelpPopover } from "../components/ui/HelpPopover";
 import { NumberInput } from "../components/ui/NumberInput";
+import { RecentSymbolChips } from "../components/ui/RecentSymbolChips";
 import { Select, type SelectOption } from "../components/ui/Select";
 import { SymbolInput, SymbolMultiInput } from "../components/ui/SymbolInput";
 import {
@@ -23,6 +24,7 @@ import {
   TimeWindowSelect,
   resolveTimeWindowQuery,
 } from "../components/ui/TimeWindowControls";
+import { useRecentSymbols } from "../hooks/useRecentSymbols";
 import { api, formatMoney, formatSignedPct, marketBadgeStyle } from "../lib/api";
 import {
   BACKTEST_ADJUST_OPTIONS,
@@ -201,6 +203,11 @@ export function StrategyCompareView({
       universeSymbols[0]?.symbol ||
       "700.HK"
   );
+  const {
+    items: recentSymbols,
+    record: recordRecentSymbol,
+    remove: removeRecentSymbol,
+  } = useRecentSymbols("cairn.recent_symbols.compare.v1", 5);
   const [selectedStrategies, setSelectedStrategies] = useState<string[]>([]);
   const [stratLoading, setStratLoading] = useState(false);
   const [stratResult, setStratResult] = useState<BacktestCompareStrategiesResponse | null>(null);
@@ -435,6 +442,7 @@ export function StrategyCompareView({
         ai_thinking_level: aiStatus?.thinking_level ?? null,
       });
       setStratResult(res);
+      recordRecentSymbol(sym, getSymbolName(sym));
       if (res.sync_info?.synced) onDataChanged?.();
       const sorted = sortByCompareMetric(res.results, compareMetric);
       if (sorted.length > 0) {
@@ -797,6 +805,7 @@ export function StrategyCompareView({
           startDate={startDate}
           endDate={endDate}
           onChange={(s, e) => updatePrefs({ startDate: s, endDate: e })}
+          hint="支持日历独立选起/止日，或在 K 线预览图点「框选区间」/ Shift+拖拽"
         />
 
         {/* Mode-Specific Control Panel */}
@@ -813,8 +822,21 @@ export function StrategyCompareView({
                   onChange={setTargetSymbol}
                   onSelectItem={(item) => {
                     if (item.name) onResolveSymbolName?.(item.symbol, item.name);
+                    recordRecentSymbol(item.symbol, item.name);
                   }}
                   onCatalogSynced={onDataChanged}
+                />
+                <RecentSymbolChips
+                  items={recentSymbols}
+                  activeSymbol={targetSymbol}
+                  symbolNames={symbolNames}
+                  onSelect={(sym) => {
+                    setTargetSymbol(sym);
+                    recordRecentSymbol(sym, getSymbolName(sym));
+                  }}
+                  onRemove={removeRecentSymbol}
+                  compact
+                  className="mt-1.5"
                 />
               </div>
               <div className="lg:col-span-4 flex flex-wrap items-center gap-2 text-[11px] pb-1">
@@ -1244,6 +1266,9 @@ export function StrategyCompareView({
                 fills={inspectResult.fills}
                 indicators={inspectResult.indicators}
                 height={420}
+                onSelectDateRange={(s, e) => {
+                  updatePrefs({ daysPreset: "custom", startDate: s, endDate: e });
+                }}
               />
             ) : (
               <EquityDrawdownChart

@@ -14,6 +14,7 @@ import {
 } from "lucide-react";
 import { KlineChart } from "../components/charts/KlineChart";
 import { HelpPopover } from "../components/ui/HelpPopover";
+import { RecentSymbolChips } from "../components/ui/RecentSymbolChips";
 import { Select, type SelectOption } from "../components/ui/Select";
 import { SymbolInput } from "../components/ui/SymbolInput";
 import {
@@ -23,6 +24,7 @@ import {
 } from "../components/ui/TimeWindowControls";
 import { toast } from "../components/ui/Toast";
 import { usePersistedRecord } from "../hooks/usePersistedState";
+import { useRecentSymbols } from "../hooks/useRecentSymbols";
 import {
   api,
   cleanLongbridgeText,
@@ -213,8 +215,6 @@ interface MarketResearchViewProps {
 
 export function MarketResearchView({
   active = true,
-  cacheItems,
-  universeSymbols,
   symbolNames,
   onJumpBacktest,
   onResolveSymbolName,
@@ -316,37 +316,13 @@ export function MarketResearchView({
     []
   );
 
-  const quickChoices = useMemo(() => {
-    const map = new Map<string, { symbol: string; name: string; cached: boolean }>();
-    const defaultIdx = DEFAULT_INDICES[0];
-    map.set(defaultIdx.symbol, {
-      symbol: defaultIdx.symbol,
-      name: symbolNames?.[defaultIdx.symbol] || defaultIdx.name,
-      cached: cacheItems.some((c) => c.symbol.toUpperCase() === defaultIdx.symbol),
-    });
-    for (const c of cacheItems) {
-      const key = c.symbol.toUpperCase();
-      if (!map.has(key)) {
-        map.set(key, {
-          symbol: key,
-          name: c.name || symbolNames?.[key] || "",
-          cached: true,
-        });
-      }
-    }
-    for (const idx of DEFAULT_INDICES) {
-      if (!map.has(idx.symbol)) {
-        map.set(idx.symbol, { symbol: idx.symbol, name: idx.name, cached: false });
-      }
-    }
-    for (const u of universeSymbols) {
-      const key = u.symbol.toUpperCase();
-      if (!map.has(key)) {
-        map.set(key, { symbol: key, name: u.name || symbolNames?.[key] || "", cached: false });
-      }
-    }
-    return Array.from(map.values()).slice(0, 12);
-  }, [cacheItems, universeSymbols, symbolNames]);
+  const {
+    items: recentSymbols,
+    record: recordRecentSymbol,
+    remove: removeRecentSymbol,
+  } = useRecentSymbols("cairn.recent_symbols.research.v1", 5);
+  const symbolNamesRef = useRef(symbolNames);
+  symbolNamesRef.current = symbolNames;
 
   const loadBars = useCallback(
     async (override?: {
@@ -387,6 +363,12 @@ export function MarketResearchView({
         });
         if (seqRef.current !== seq) return;
         setBarsResp(res);
+        recordRecentSymbol(
+          targetSym,
+          symbolNamesRef.current?.[targetSym] ||
+            DEFAULT_INDICES.find((i) => i.symbol === targetSym)?.name ||
+            ""
+        );
         if (res.sync_info?.synced && res.sync_info.fetched_bars > 0) {
           toast.success(`已同步最新 ${res.sync_info.fetched_bars.toLocaleString()} 根 K 线`, {
             description: `${res.sync_info.api_calls} 次 API，已写入本地缓存`,
@@ -422,6 +404,7 @@ export function MarketResearchView({
       selectedIndicators,
       autoSync,
       onDataChanged,
+      recordRecentSymbol,
     ]
   );
 
@@ -538,6 +521,7 @@ export function MarketResearchView({
               onChange={setSymbol}
               onSelectItem={(item) => {
                 if (item.name) onResolveSymbolName?.(item.symbol, item.name);
+                recordRecentSymbol(item.symbol, item.name);
               }}
               onCatalogSynced={onDataChanged}
               placeholder="输入代码或名称，如 创业板指 / 道琼斯 / 纳斯达克 / 腾讯 / 茅台"
@@ -591,35 +575,22 @@ export function MarketResearchView({
           startDate={startDate}
           endDate={endDate}
           onChange={(s, e) => updatePrefs({ startDate: s, endDate: e })}
+          hint="支持日历独立选起/止日，或在下方 K 线图点「框选区间」/ Shift+拖拽"
         />
 
-        {/* Quick Symbol Chips + Auto-Sync Toggle */}
+        {/* Recent Symbol Chips + Auto-Sync Toggle */}
         <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
-          <div className="flex flex-wrap items-center gap-1.5">
-            <span className="text-[11px] text-slate-500 mr-0.5">快捷切换：</span>
-            {quickChoices.map((item) => {
-              const active = symbol.trim().toUpperCase() === item.symbol;
-              return (
-                <button
-                  key={item.symbol}
-                  type="button"
-                  onClick={() => setSymbol(item.symbol)}
-                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-mono-num border transition cursor-pointer ${
-                    active
-                      ? "bg-cyan-500/20 text-cyan-200 border-cyan-500/45"
-                      : "bg-slate-900/70 text-slate-300 border-slate-800 hover:border-slate-700 hover:text-slate-100"
-                  }`}
-                >
-                  <span>{item.symbol}</span>
-                  {item.name && (
-                    <span className={`font-sans ${active ? "text-cyan-300/85" : "text-slate-500"}`}>
-                      {item.name}
-                    </span>
-                  )}
-                </button>
-              );
-            })}
-          </div>
+          <RecentSymbolChips
+            items={recentSymbols}
+            activeSymbol={symbol}
+            symbolNames={symbolNames}
+            label="最近查看："
+            onSelect={(sym) => {
+              setSymbol(sym);
+              recordRecentSymbol(sym, symbolNames?.[sym]);
+            }}
+            onRemove={removeRecentSymbol}
+          />
 
           <label className="inline-flex items-center gap-2 text-[11px] text-slate-400 cursor-pointer select-none shrink-0">
             <input
@@ -835,6 +806,10 @@ export function MarketResearchView({
           indicators={barsResp?.indicators}
           showVolume={showVolumePane}
           height={440}
+          onSelectDateRange={(s, e) => {
+            updatePrefs({ daysPreset: "custom", startDate: s, endDate: e });
+            toast.info(`已切换至 K 线框选区间：${s} → ${e}`);
+          }}
         />
       )}
 

@@ -21,6 +21,7 @@ import { PnlDistributionChart } from "../components/charts/PnlDistributionChart"
 import { HelpPopover } from "../components/ui/HelpPopover";
 import { KpiCard } from "../components/ui/KpiCard";
 import { NumberInput } from "../components/ui/NumberInput";
+import { RecentSymbolChips } from "../components/ui/RecentSymbolChips";
 import { Select, type SelectOption } from "../components/ui/Select";
 import { StrategyParamsFields } from "../components/ui/StrategyParamsFields";
 import { SymbolInput } from "../components/ui/SymbolInput";
@@ -30,6 +31,7 @@ import {
   resolveTimeWindowQuery,
 } from "../components/ui/TimeWindowControls";
 import { toast } from "../components/ui/Toast";
+import { useRecentSymbols } from "../hooks/useRecentSymbols";
 import {
   api,
   cleanLongbridgeText,
@@ -232,31 +234,11 @@ export function BacktestWorkbench({
     return symbolNames?.[key] ?? "";
   };
 
-  const quickSymbolChoices = useMemo(() => {
-    const map = new Map<string, { symbol: string; name: string; cachedBars: number; period: Period }>();
-    for (const c of cacheItems) {
-      const prev = map.get(c.symbol);
-      if (!prev || c.period === period) {
-        map.set(c.symbol, {
-          symbol: c.symbol,
-          name: c.name || symbolNames?.[c.symbol.toUpperCase()] || "",
-          cachedBars: c.bar_count,
-          period: c.period,
-        });
-      }
-    }
-    for (const u of universeSymbols) {
-      if (!map.has(u.symbol)) {
-        map.set(u.symbol, {
-          symbol: u.symbol,
-          name: u.name || symbolNames?.[u.symbol.toUpperCase()] || "",
-          cachedBars: 0,
-          period: "1m",
-        });
-      }
-    }
-    return Array.from(map.values());
-  }, [cacheItems, universeSymbols, symbolNames, period]);
+  const {
+    items: recentSymbols,
+    record: recordRecentSymbol,
+    remove: removeRecentSymbol,
+  } = useRecentSymbols("cairn.recent_symbols.backtest.v1", 5);
 
   const currentSymbolName = getSymbolName(symbol);
 
@@ -325,6 +307,7 @@ export function BacktestWorkbench({
       });
       if (runSeqRef.current !== seq) return;
       setResult(data);
+      recordRecentSymbol(sym, getSymbolName(sym));
       if (data.sync_info?.synced && data.sync_info.fetched_bars > 0) {
         toast.success(`已同步最新 ${data.sync_info.fetched_bars.toLocaleString()} 根 K 线`, {
           description: `${data.sync_info.api_calls} 次 API · ${
@@ -544,37 +527,23 @@ export function BacktestWorkbench({
               onChange={setSymbol}
               onSelectItem={(item) => {
                 if (item.name) onResolveSymbolName?.(item.symbol, item.name);
+                recordRecentSymbol(item.symbol, item.name);
               }}
               onCatalogSynced={onDataChanged}
               placeholder="输入代码或名称，如 工业富联 / 中际旭创 / AMD"
             />
-            {quickSymbolChoices.length > 0 && (
-              <div className="flex flex-wrap gap-1.5 mt-1.5">
-                {quickSymbolChoices.slice(0, 8).map((item) => (
-                  <button
-                    key={item.symbol}
-                    type="button"
-                    onClick={() => setSymbol(item.symbol)}
-                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-mono-num border transition cursor-pointer ${
-                      symbol === item.symbol
-                        ? "bg-cyan-500/20 text-cyan-200 border-cyan-500/40"
-                        : "bg-slate-900/70 text-slate-300 border-slate-800 hover:text-slate-100 hover:border-slate-700"
-                    }`}
-                  >
-                    <span>{item.symbol}</span>
-                    {item.name && (
-                      <span
-                        className={`font-sans ${
-                          symbol === item.symbol ? "text-cyan-300/85" : "text-slate-500"
-                        }`}
-                      >
-                        {item.name}
-                      </span>
-                    )}
-                  </button>
-                ))}
-              </div>
-            )}
+            <RecentSymbolChips
+              items={recentSymbols}
+              activeSymbol={symbol}
+              symbolNames={symbolNames}
+              onSelect={(sym) => {
+                setSymbol(sym);
+                recordRecentSymbol(sym, getSymbolName(sym));
+              }}
+              onRemove={removeRecentSymbol}
+              compact
+              className="mt-1.5"
+            />
           </div>
 
           <div className="grid grid-cols-2 gap-2">
@@ -625,6 +594,7 @@ export function BacktestWorkbench({
             startDate={startDate}
             endDate={endDate}
             onChange={(s, e) => updatePrefs({ startDate: s, endDate: e })}
+            hint="可分别点选起/止日，或在右侧 K 线图点「框选区间」/ Shift+拖拽"
           />
         </div>
 
@@ -1003,6 +973,11 @@ export function BacktestWorkbench({
               indicators={result.indicators}
               focusTime={focusTime}
               height={460}
+              onSelectDateRange={(s, e) => {
+                updatePrefs({ daysPreset: "custom", startDate: s, endDate: e });
+                toast.info(`已应用 K 线框选区间：${s} → ${e}`);
+                void executeBacktest({ daysPreset: "custom", startDate: s, endDate: e });
+              }}
             />
 
             {/* Equity + Underwater Drawdown & PnL Distribution */}

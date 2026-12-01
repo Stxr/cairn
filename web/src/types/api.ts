@@ -1259,6 +1259,18 @@ export interface OpsDaemonLaunchdInfo {
   log_path: string;
 }
 
+export interface OpsSyncCorpusSummary {
+  total_symbols: number;
+  by_market: Record<string, number>;
+  watchlist_count: number;
+  strategy_count: number;
+  cached_1m_count: number;
+  day_only_tushare_count: number;
+  day_only_tushare_symbols: string[];
+  monthly_quota_budget: number;
+  decoupled_from_watchlist: boolean;
+}
+
 export interface OpsReportResponse {
   generated_at: string;
   window_hours: number;
@@ -1283,6 +1295,7 @@ export interface OpsReportResponse {
   };
   schedules: OpsScheduleItem[];
   backup: BackupStatusResponse;
+  sync_corpus?: OpsSyncCorpusSummary;
   active_tasks: Record<string, boolean>;
 }
 
