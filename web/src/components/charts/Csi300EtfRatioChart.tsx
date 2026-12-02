@@ -35,28 +35,47 @@ function computeStartDate(range: RangeKey, latestIso?: string | null): string | 
 export function Csi300EtfRatioChart() {
   const [data, setData] = useState<Csi300EtfRatioResponse | null>(null);
   const [loading, setLoading] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [refreshNotice, setRefreshNotice] = useState<string | null>(null);
   const [range, setRange] = usePersistedState<RangeKey>(
     CSI300_RANGE_STORAGE_KEY,
     "5Y",
     sanitizeCsi300Range
   );
 
-  const loadData = useCallback(async () => {
+  const loadData = useCallback(async (forceUpstream = false) => {
     setLoading(true);
+    setRefreshing(forceUpstream);
     setError(null);
+    if (forceUpstream) {
+      setRefreshNotice(null);
+    }
     try {
-      const res = await api.getCsi300EtfRatio();
+      const res = await api.getCsi300EtfRatio(forceUpstream ? { refresh: true } : undefined);
       setData(res);
+      if (forceUpstream && res.refresh_result) {
+        const errs = Object.entries(res.refresh_result.errors ?? {});
+        if (errs.length > 0) {
+          setRefreshNotice(
+            `已同步最新数据（更新 ${res.refresh_result.updated_tables ?? 0} 张表），但有 ${errs.length} 项源告警：${errs[0][0]} (${errs[0][1].slice(0, 80)})`
+          );
+        } else {
+          setRefreshNotice(
+            `已拉取上游最新数据（更新 ${res.refresh_result.updated_tables ?? 0} 张表，截至 ${res.summary?.latest_date ?? "—"}）`
+          );
+        }
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setLoading(false);
+      setRefreshing(false);
     }
   }, []);
 
   useEffect(() => {
-    void loadData();
+    void loadData(false);
   }, [loadData]);
 
   const filteredSeries = useMemo(() => {
@@ -284,11 +303,12 @@ export function Csi300EtfRatioChart() {
           <button
             type="button"
             disabled={loading}
-            onClick={() => void loadData()}
+            onClick={() => void loadData(true)}
+            title="从上游增量拉取最新沪深300流通市值、四大ETF份额与净值并重算"
             className="inline-flex items-center gap-1.5 rounded-lg border border-slate-800 bg-slate-900/80 px-2.5 py-1.5 text-xs text-slate-300 hover:text-cyan-300 disabled:opacity-50 transition cursor-pointer"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${loading ? "animate-spin text-cyan-400" : ""}`} />
-            刷新
+            {refreshing ? "同步中..." : "刷新"}
           </button>
         </div>
       </div>
@@ -296,6 +316,16 @@ export function Csi300EtfRatioChart() {
       {error && (
         <Alert tone="error" compact dismissible onDismiss={() => setError(null)}>
           {error}
+        </Alert>
+      )}
+      {refreshNotice && (
+        <Alert
+          tone={refreshNotice.includes("告警") ? "warning" : "info"}
+          compact
+          dismissible
+          onDismiss={() => setRefreshNotice(null)}
+        >
+          {refreshNotice}
         </Alert>
       )}
 
@@ -387,7 +417,7 @@ export function Csi300EtfRatioChart() {
                     <span className="font-sans font-semibold text-slate-200 truncate">{m.short_name}</span>
                   </div>
                   <div className="text-[10px] text-slate-500 mt-0.5">
-                    {m.ts_code} · {m.earliest_date ?? "—"} 起
+                    {m.ts_code} · 份额截至 {m.latest_share_date ?? m.latest_date ?? "—"}
                   </div>
                 </div>
                 <div className="text-right shrink-0">

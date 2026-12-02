@@ -1914,6 +1914,7 @@ def ops_sync_daily_cmd(
     symbols: Optional[str] = typer.Option(None, "--symbols", help="可选：仅同步指定逗号分隔标的"),
     trigger: str = typer.Option("cli", "--trigger", help="触发来源标识 (cli|launchd|orca)"),
     alert: bool = typer.Option(True, "--alert/--no-alert", help="重试耗尽仍有失败时发送飞书+macOS告警"),
+    sync_macro: bool = typer.Option(True, "--sync-macro/--no-sync-macro", help="同步完 K 线后顺带增量刷新 CN/US 宏观与 ETF/因子表"),
     universe_file: Optional[Path] = typer.Option(None, "--universe-file", help="观察池配置文件"),
 ) -> None:
     """Longbridge 优先的每日盘后增量同步（1m + 日线 + 静态信息 + 除权），失败最多重试 15 次并落库 cairn_ops.sqlite + 飞书告警。"""
@@ -1957,6 +1958,7 @@ def ops_sync_daily_cmd(
             alert_on_failure=alert,
             symbols=sym_list,
             universe_path=eff_uni,
+            sync_macro=sync_macro,
         )
     )
 
@@ -1968,6 +1970,47 @@ def ops_sync_daily_cmd(
             f"飞书/系统告警={'已发送' if res['alert_sent'] else '未发送'} · 故障已写入 {ops_db.db_path}"
         )
         raise typer.Exit(code=1)
+
+
+@ops_app.command("sync-macro")
+def ops_sync_macro_cmd(
+    scopes: str = typer.Option("cn,us", "--scopes", "-s", help="逗号分隔宏观范围：csi300 | cn | us（默认 cn,us）"),
+    lookback_days: int = typer.Option(20, "--lookback-days", help="增量回看天数（默认 20 天，自动覆盖残缺行）"),
+    include_daily_basic: bool = typer.Option(True, "--daily-basic/--no-daily-basic", help="是否按交易日批量更新已缓存 A 股 daily_basic"),
+    sync_csi300_bars: bool = typer.Option(False, "--sync-csi300-bars", help="同时增量刷新沪深300及四大300ETF日线"),
+    trigger: str = typer.Option("cli", "--trigger", help="触发来源标识 (cli|launchd|web)"),
+    alert: bool = typer.Option(True, "--alert/--no-alert", help="失败时是否推送飞书告警"),
+) -> None:
+    """增量刷新 MacroDataStore 宏观/ETF份额净值/指数市值/申万行业/美股ETF 表，解决数据停更问题。"""
+    settings, state_db, store, auth_svc, _ = _load_runtime()
+    ops_db = OpsLogDatabase(settings.cairn_data_dir / "cairn_ops.sqlite")
+    ops_svc = OpsService(
+        settings=settings,
+        auth_service=auth_svc,
+        state_db=state_db,
+        store=store,
+        ops_db=ops_db,
+        console=console,
+    )
+    scope_set = {x.strip().lower() for x in scopes.split(",") if x.strip()} or {"cn", "us"}
+    res = asyncio.run(
+        ops_svc.run_macro_sync(
+            scopes=scope_set,
+            lookback_days=lookback_days,
+            include_daily_basic=include_daily_basic,
+            sync_csi300_bars=sync_csi300_bars,
+            trigger_source=trigger,
+            alert_on_failure=alert,
+        )
+    )
+    if res["ok"]:
+        console.print(f"[bold green]✓ {res['summary']}[/bold green] · 耗时 {res['duration_seconds']}s")
+    else:
+        console.print(f"[bold yellow]⚠ {res['summary']}[/bold yellow] · 耗时 {res['duration_seconds']}s")
+        for k, v in list((res.get("errors") or {}).items())[:8]:
+            console.print(f"  [red]- {k}: {v}[/red]")
+        if res.get("status") == "failed":
+            raise typer.Exit(code=1)
 
 
 @ops_app.command("sync-catalog")

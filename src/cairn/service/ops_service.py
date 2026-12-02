@@ -372,6 +372,7 @@ class OpsService:
         symbols: list[str] | None = None,
         universe_path: Path | None = None,
         job_name: str | None = None,
+        sync_macro: bool = True,
     ) -> dict[str, Any]:
         """Run Longbridge-first incremental daily sync with up to `max_retries` retries and ops alerting."""
         eff_uni = universe_path or self.settings.universe_file
@@ -646,14 +647,61 @@ class OpsService:
                         }
                     )
 
+        # 4) Incremental macro/research archive refresh (CN/US) so macro dashboards & D1 strategies never go stale
+        macro_refresh_result: dict[str, Any] | None = None
+        refresh_macro_fn = getattr(self.data_sync_service, "refresh_macro_datasets", None)
+        if not aborted_reason and sync_macro and not symbols and callable(refresh_macro_fn):
+            macro_scopes: set[str] = set()
+            if markets is None or Market.CN in markets:
+                macro_scopes.add("cn")
+            if markets is None or Market.US in markets:
+                macro_scopes.add("us")
+            if macro_scopes:
+                try:
+                    macro_refresh_result = await refresh_macro_fn(
+                        scopes=macro_scopes,
+                        lookback_days=max(days_daily, 20),
+                        include_daily_basic=("cn" in macro_scopes),
+                        include_free=True,
+                    )
+                    m_errs = (macro_refresh_result or {}).get("errors") or {}
+                    for err_k, err_v in m_errs.items():
+                        self.ops_db.safe_record_api_error(
+                            source="ops_macro",
+                            endpoint=str(err_k),
+                            error_type="MacroRefreshError",
+                            message=str(err_v),
+                            context={"job_name": eff_job, "run_id": run_id, "trigger": trigger_source},
+                        )
+                    upd_tbls = int((macro_refresh_result or {}).get("updated_tables", 0))
+                    self.console.print(
+                        f"[dim][macro][/dim] 宏观/ETF/因子增量刷新完成 ({','.join(sorted(macro_scopes))}) · "
+                        f"更新 {upd_tbls} 张表 · 告警 {len(m_errs)} 项"
+                    )
+                except Exception as exc:
+                    macro_refresh_result = {"scopes": sorted(macro_scopes), "errors": {"fatal": str(exc)}}
+                    self.ops_db.safe_record_api_error(
+                        source="ops_macro",
+                        endpoint="macro:refresh",
+                        error_type=type(exc).__name__,
+                        message=str(exc),
+                        context={"job_name": eff_job, "run_id": run_id, "trigger": trigger_source},
+                    )
+
         duration = round(time.monotonic() - t0, 2)
         self.ops_db.prune_old_errors()
+
+        macro_note = ""
+        if macro_refresh_result is not None:
+            upd_tbls = int(macro_refresh_result.get("updated_tables", 0))
+            m_err_cnt = len(macro_refresh_result.get("errors") or {})
+            macro_note = f" · 宏观更新 {upd_tbls} 表" + (f"（{m_err_cnt} 告警）" if m_err_cnt else "")
 
         if not failed_items:
             status = "ok"
             summary = (
                 f"完成 {succeeded}/{total_tasks} 项（缓存命中 {cache_hits} · "
-                f"新增 {fetched_bars_total:,} bars · API {api_calls_total} · 重试恢复 {retries_total} 次）"
+                f"新增 {fetched_bars_total:,} bars · API {api_calls_total} · 重试恢复 {retries_total} 次{macro_note}）"
             )
         elif succeeded > 0:
             status = "partial_failed"
@@ -703,6 +751,8 @@ class OpsService:
                 "cache_hits": cache_hits,
                 "fetched_bars": fetched_bars_total,
                 "api_calls": api_calls_total,
+                "macro_updated_tables": int((macro_refresh_result or {}).get("updated_tables", 0)),
+                "macro_errors": len((macro_refresh_result or {}).get("errors") or {}),
             },
         )
 
@@ -722,7 +772,118 @@ class OpsService:
             "alert_sent": alert_sent,
             "duration_seconds": duration,
             "summary": summary,
+            "macro_refresh": macro_refresh_result,
         }
+
+    async def run_macro_sync(
+        self,
+        *,
+        scopes: set[str] | None = None,
+        lookback_days: int = 20,
+        include_daily_basic: bool = True,
+        sync_csi300_bars: bool = False,
+        trigger_source: str = "cli",
+        alert_on_failure: bool = True,
+    ) -> dict[str, Any]:
+        """Run standalone incremental macro/ETF/factor refresh and persist run log in `cairn_ops.sqlite`."""
+        eff_scopes = {s.strip().lower() for s in (scopes or {"cn", "us"}) if s and s.strip()} or {"cn", "us"}
+        job_name = f"macro_sync:{','.join(sorted(eff_scopes))}"
+        t0 = time.monotonic()
+        run_id = self.ops_db.start_job_run(
+            job_name=job_name,
+            trigger_source=trigger_source,
+            total_items=len(eff_scopes),
+            meta={"scopes": sorted(eff_scopes), "lookback_days": lookback_days},
+        )
+        try:
+            res = await self.data_sync_service.refresh_macro_datasets(
+                scopes=eff_scopes,
+                lookback_days=lookback_days,
+                include_daily_basic=include_daily_basic,
+                include_free=True,
+                sync_csi300_bars=sync_csi300_bars,
+            )
+            errs = res.get("errors") or {}
+            for err_k, err_v in errs.items():
+                self.ops_db.safe_record_api_error(
+                    source="ops_macro",
+                    endpoint=str(err_k),
+                    error_type="MacroRefreshError",
+                    message=str(err_v),
+                    context={"job_name": job_name, "run_id": run_id, "trigger": trigger_source},
+                )
+            duration = round(time.monotonic() - t0, 2)
+            upd = int(res.get("updated_tables", 0))
+            rows_cnt = int(res.get("rows_upserted", 0))
+            status = "ok" if not errs else ("partial_failed" if upd > 0 else "failed")
+            summary = f"宏观增量同步完成 ({','.join(sorted(eff_scopes))}) · 更新 {upd} 表 (+{rows_cnt} 行)" + (
+                f" · 告警 {len(errs)} 项" if errs else ""
+            )
+            alert_sent = False
+            if status == "failed" and alert_on_failure:
+                outcomes = await self.send_ops_alert(
+                    title="Cairn 宏观数据同步告警",
+                    job_name=job_name,
+                    summary=summary,
+                    failed_items=[{"target": k, "attempts": 1, "error": v} for k, v in list(errs.items())[:5]],
+                    total_items=len(eff_scopes),
+                    failed_count=len(errs),
+                    max_retries=1,
+                    retries_total=0,
+                    duration_seconds=duration,
+                    trigger_source=trigger_source,
+                )
+                alert_sent = any(outcomes.values())
+
+            self.ops_db.finish_job_run(
+                run_id,
+                status=status,
+                total_items=upd + len(errs),
+                succeeded_items=upd,
+                failed_items=len(errs),
+                alert_sent=alert_sent,
+                summary=summary,
+                error_message=next(iter(errs.values()), ""),
+                duration_seconds=duration,
+                meta={"scopes": sorted(eff_scopes), "updated_tables": upd, "rows_upserted": rows_cnt},
+            )
+            return {
+                "run_id": run_id,
+                "job_name": job_name,
+                "status": status,
+                "ok": status == "ok",
+                "duration_seconds": duration,
+                "summary": summary,
+                **res,
+            }
+        except Exception as exc:
+            duration = round(time.monotonic() - t0, 2)
+            self.ops_db.safe_record_api_error(
+                source="ops_macro",
+                endpoint="macro:sync",
+                error_type=type(exc).__name__,
+                message=str(exc),
+                context={"job_name": job_name, "run_id": run_id, "trigger": trigger_source},
+            )
+            self.ops_db.finish_job_run(
+                run_id,
+                status="failed",
+                total_items=len(eff_scopes),
+                succeeded_items=0,
+                failed_items=1,
+                summary=f"宏观同步失败: {str(exc)[:140]}",
+                error_message=str(exc),
+                duration_seconds=duration,
+            )
+            return {
+                "run_id": run_id,
+                "job_name": job_name,
+                "status": "failed",
+                "ok": False,
+                "duration_seconds": duration,
+                "error": str(exc),
+                "summary": f"宏观同步失败: {str(exc)[:140]}",
+            }
 
     async def run_catalog_sync(
         self,

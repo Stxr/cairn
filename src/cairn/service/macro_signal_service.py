@@ -43,6 +43,7 @@ MACRO_SIGNAL_LAUNCHD_LABEL = "com.cairn.macro-signal"
 
 SUPPORTED_DAILY_MACRO_STRATEGIES: tuple[str, ...] = (
     "macro_all_weather",
+    "etf_flow_regime",
     "us_macro_all_weather",
     "gold_macro_all_weather",
 )
@@ -79,7 +80,9 @@ def evaluate_macro_strategy_symbol(
 
     ctx = StrategyContext(max_history=600, record_indicators=True)
     is_macro_strat = stype in SUPPORTED_DAILY_MACRO_STRATEGIES
-    if is_macro_strat:
+    if stype == "etf_flow_regime":
+        ctx.state["macro_csi300_ratio"] = macro_bundle
+    elif is_macro_strat:
         ctx.state[stype] = macro_bundle
         if stype == "gold_macro_all_weather":
             ctx.state["us_macro_all_weather"] = macro_bundle
@@ -114,6 +117,7 @@ def evaluate_macro_strategy_symbol(
 
     state_prefix_map = {
         "macro_all_weather": f"_macro_aw_state:{stype}:{sym}",
+        "etf_flow_regime": f"_etf_flow_state:{stype}:{sym}",
         "us_macro_all_weather": f"_us_macro_aw_state:{stype}:{sym}",
         "gold_macro_all_weather": f"_gold_macro_aw_state:{stype}:{sym}",
     }
@@ -307,11 +311,23 @@ class MacroSignalService:
         macro_refresh: dict[str, Any] = {"skipped": not refresh_macro}
         if refresh_macro and active_stypes:
             macro_refresh = {}
-            if "macro_all_weather" in active_stypes:
+            if "macro_all_weather" in active_stypes or "etf_flow_regime" in active_stypes:
                 try:
                     macro_refresh["cn"] = await asyncio.to_thread(refresh_cn_macro_free, self.macro_store)
                 except Exception as exc:
                     macro_refresh["cn"] = {"errors": {"refresh": str(exc)}}
+                # Enrich CSI 300 float_mv, Top-4 ETF fund_share/fund_nav & SF_MONTH via Tushare when configured
+                if getattr(self.data_sync_service, "is_tushare_configured", False):
+                    try:
+                        ts_res = await self.data_sync_service.refresh_macro_datasets(
+                            scopes={"csi300"},
+                            lookback_days=20,
+                            include_daily_basic=False,
+                            include_free=False,
+                        )
+                        macro_refresh["cn_tushare_csi300"] = ts_res.get("tushare")
+                    except Exception as exc:
+                        macro_refresh["cn_tushare_csi300"] = {"errors": {"refresh": str(exc)}}
             if "us_macro_all_weather" in active_stypes or "gold_macro_all_weather" in active_stypes:
                 try:
                     us_ref = await asyncio.to_thread(refresh_us_macro_free, self.macro_store)
@@ -395,6 +411,8 @@ class MacroSignalService:
         bundles: dict[str, dict[str, Any]] = {}
         if "macro_all_weather" in active_stypes:
             bundles["macro_all_weather"] = await asyncio.to_thread(self.macro_store.get_macro_all_weather_bundle)
+        if "etf_flow_regime" in active_stypes:
+            bundles["etf_flow_regime"] = await asyncio.to_thread(self.macro_store.get_csi300_ratio_series_map)
         if "us_macro_all_weather" in active_stypes:
             bundles["us_macro_all_weather"] = await asyncio.to_thread(self.macro_store.get_us_macro_bundle)
         if "gold_macro_all_weather" in active_stypes:

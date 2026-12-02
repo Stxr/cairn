@@ -184,7 +184,13 @@ class TushareHttpClient:
                 self.rate_limit_hits += 1
                 last_err = TushareError(f"HTTP {resp.status_code}: {resp.text[:200]}")
                 if attempt < self.max_retries:
-                    time.sleep(self.rate_limit_backoff_seconds)
+                    body_txt = resp.text[:200]
+                    wait_s = (
+                        min(self.rate_limit_backoff_seconds, 2.5 * attempt)
+                        if ("线程" in body_txt or "并发" in body_txt)
+                        else min(self.rate_limit_backoff_seconds, 15.0 * attempt)
+                    )
+                    time.sleep(wait_s)
                     continue
                 raise last_err
 
@@ -201,9 +207,16 @@ class TushareHttpClient:
                 items = data.get("items") or []
                 return [dict(zip(cols, row)) for row in items]
 
+            is_concurrency_limited = (
+                "线程" in msg
+                or "并发" in msg
+                or "concurrent" in msg.lower()
+            )
+            is_burst_limited = "过快" in msg
             is_rate_limited = (
-                code in (429, "429", 40203, "40203")
-                or "过快" in msg
+                is_concurrency_limited
+                or is_burst_limited
+                or code in (429, "429", 40203, "40203")
                 or "频率" in msg
                 or "每分钟" in msg
                 or "limit" in msg.lower()
@@ -211,7 +224,13 @@ class TushareHttpClient:
             if is_rate_limited and attempt < self.max_retries:
                 self.rate_limit_hits += 1
                 last_err = TushareError(f"Tushare {api_name} 限频 (code={code}): {msg}")
-                time.sleep(self.rate_limit_backoff_seconds)
+                if is_concurrency_limited:
+                    wait_s = min(self.rate_limit_backoff_seconds, 2.5 * attempt)
+                elif is_burst_limited:
+                    wait_s = min(self.rate_limit_backoff_seconds, 15.0 * attempt)
+                else:
+                    wait_s = self.rate_limit_backoff_seconds
+                time.sleep(wait_s)
                 continue
 
             raise TushareError(f"Tushare {api_name} 错误 (code={code}): {msg}")
@@ -998,6 +1017,88 @@ class MacroDataStore:
         except Exception:
             return {}
 
+    def get_freshness_summary(self) -> dict[str, Any]:
+        """Return latest observed date/month across core `macro/` datasets (0 API calls)."""
+
+        def _table_latest(category: str, name: str, col: str, *, require_non_null: str | None = None) -> str | None:
+            df = self.read_table(category, name)
+            if df is None or df.is_empty() or col not in df.columns:
+                return None
+            if require_non_null and require_non_null in df.columns:
+                df = df.filter(pl.col(require_non_null).is_not_null())
+                if df.is_empty():
+                    return None
+            val = df[col].cast(pl.String).drop_nulls().max()
+            if not val:
+                return None
+            s = str(val).strip()
+            if len(s) == 8 and s.isdigit():
+                return f"{s[:4]}-{s[4:6]}-{s[6:8]}"
+            if len(s) == 6 and s.isdigit():
+                return f"{s[:4]}-{s[4:6]}"
+            return s
+
+        def _dir_latest_stats(category: str, col: str) -> dict[str, Any]:
+            d = self.root / category
+            if not d.is_dir():
+                return {"files": 0, "min_latest": None, "max_latest": None}
+            latests: list[str] = []
+            files = sorted(d.glob("*.parquet"))
+            for p in files:
+                v = _table_latest(category, p.stem, col)
+                if v:
+                    latests.append(v)
+            return {
+                "files": len(files),
+                "min_latest": min(latests) if latests else None,
+                "max_latest": max(latests) if latests else None,
+            }
+
+        return {
+            "csi300_float_mv": _table_latest("index_dailybasic", "000300.SH", "trade_date", require_non_null="float_mv"),
+            "csi300_pe_ttm": _table_latest("index_dailybasic", "000300.SH", "trade_date", require_non_null="pe_ttm"),
+            "csi300_etf_shares": {
+                meta["ts_code"]: _table_latest("fund_share", meta["ts_code"], "trade_date")
+                for meta in TOP_CSI300_ETFS
+            },
+            "fund_share": _dir_latest_stats("fund_share", "trade_date"),
+            "fund_nav": _dir_latest_stats("fund_nav", "nav_date"),
+            "index_dailybasic": _dir_latest_stats("index_dailybasic", "trade_date"),
+            "daily_basic": _dir_latest_stats("daily_basic", "trade_date"),
+            "sw_daily": _dir_latest_stats("sw_daily", "trade_date"),
+            "us_daily_adj": _dir_latest_stats("us_daily_adj", "trade_date"),
+            "flows": {
+                "moneyflow_hsgt": _table_latest("flows", "MONEYFLOW_HSGT", "trade_date"),
+                "margin": _table_latest("flows", "MARGIN", "trade_date"),
+            },
+            "cn_macro": {
+                "CN10Y": _table_latest("macro", "CN10Y", "trade_date"),
+                "CN2Y": _table_latest("macro", "CN2Y", "trade_date"),
+                "CN_M": _table_latest("macro", "CN_M", "month"),
+                "SF_MONTH": _table_latest("macro", "SF_MONTH", "month"),
+                "CN_CPI": _table_latest("macro", "CN_CPI", "month"),
+                "CN_PPI": _table_latest("macro", "CN_PPI", "month"),
+                "CN_PMI": _table_latest("macro", "CN_PMI", "month"),
+                "SHIBOR": _table_latest("macro", "SHIBOR", "date"),
+                "HIBOR": _table_latest("macro", "HIBOR", "date"),
+                "USDCNH": _table_latest("macro", "USDCNH", "trade_date"),
+            },
+            "us_macro": {
+                "US_TYCR": _table_latest("macro", "US_TYCR", "date"),
+                "US_TRYCR": _table_latest("macro", "US_TRYCR", "date"),
+                "US_TBR": _table_latest("macro", "US_TBR", "date"),
+                "US_FRED_DFF": _table_latest("macro", "US_FRED_DFF", "date"),
+                "US_FRED_T5YIFR": _table_latest("macro", "US_FRED_T5YIFR", "date"),
+                "US_FRED_VIXCLS": _table_latest("macro", "US_FRED_VIXCLS", "date"),
+                "US_FOMC_STATEMENTS": _table_latest("macro", "US_FOMC_STATEMENTS", "date"),
+            },
+            "market": {
+                "DAILY_INFO_SSE": _table_latest("market", "DAILY_INFO_SSE", "trade_date"),
+                "SZ_DAILY_INFO": _table_latest("market", "SZ_DAILY_INFO", "trade_date"),
+            },
+            "trade_cal": _table_latest("meta", "TRADE_CAL", "cal_date"),
+        }
+
     def build_csi300_etf_ratio_report(
         self,
         *,
@@ -1042,6 +1143,7 @@ class MacroDataStore:
         # Fallback to unified MarketDataStore close when unit_nav is missing on a given trade_date.
         etf_mv_maps: dict[str, dict[str, float]] = {}
         etf_share_maps: dict[str, dict[str, float]] = {}
+        etf_nav_maps: dict[str, dict[str, float]] = {}
         etf_coverage: list[dict[str, Any]] = []
 
         for meta in target_etfs:
@@ -1077,7 +1179,9 @@ class MacroDataStore:
 
             etf_mv_maps[code] = mv_map
             etf_share_maps[code] = sh_map
+            etf_nav_maps[code] = nav_map
             dates_sorted = sorted(mv_map.keys())
+            sh_dates_sorted = sorted(sh_map.keys())
             etf_coverage.append(
                 {
                     **meta,
@@ -1088,25 +1192,37 @@ class MacroDataStore:
                     "latest_date": f"{dates_sorted[-1][:4]}-{dates_sorted[-1][4:6]}-{dates_sorted[-1][6:8]}"
                     if dates_sorted
                     else None,
+                    "latest_share_date": (
+                        f"{sh_dates_sorted[-1][:4]}-{sh_dates_sorted[-1][4:6]}-{sh_dates_sorted[-1][6:8]}"
+                        if sh_dates_sorted
+                        else None
+                    ),
                     "latest_mv_yi": round(mv_map[dates_sorted[-1]], 2) if dates_sorted else None,
-                    "latest_share_yi": round(sh_map[dates_sorted[-1]], 2) if dates_sorted else None,
+                    "latest_share_yi": round(sh_map[sh_dates_sorted[-1]], 2) if sh_dates_sorted else None,
                 }
             )
 
-        # Forward-fill last known ETF market cap on trading days where one ETF lagged by 1 day,
-        # only after that ETF has its first valid observation.
+        # Forward-fill last known ETF shares on trading days where exchange fund_share lags by 1 day
+        # (SSE/SZSE publish T-day ETF shares on T+1 morning), marking them to today's price when available.
         all_dates = sorted(idx_map.keys())
         start_cmp = start_date.replace("-", "")[:8] if start_date else None
         end_cmp = end_date.replace("-", "")[:8] if end_date else None
 
         last_known_mv: dict[str, float] = {}
+        last_known_share: dict[str, float] = {}
         series: list[dict[str, Any]] = []
 
         for td in all_dates:
             for meta in target_etfs:
                 code = meta["ts_code"]
+                if td in etf_share_maps[code]:
+                    last_known_share[code] = etf_share_maps[code][td]
                 if td in etf_mv_maps[code]:
                     last_known_mv[code] = etf_mv_maps[code][td]
+                elif code in last_known_share:
+                    px = etf_nav_maps[code].get(td)
+                    if px is not None and px > 0:
+                        last_known_mv[code] = last_known_share[code] * px
 
             if not last_known_mv:
                 continue
@@ -1801,6 +1917,15 @@ class MacroDataStore:
 # ---------------------------------------------------------------------------
 
 
+def _last_weekday(d: date) -> date:
+    """Snap Saturday/Sunday back to Friday; leave Monday..Friday unchanged."""
+    if d.weekday() == 5:
+        return d - timedelta(days=1)
+    if d.weekday() == 6:
+        return d - timedelta(days=2)
+    return d
+
+
 def is_window_covered_locally(
     w_start: date,
     w_end: date,
@@ -1809,11 +1934,13 @@ def is_window_covered_locally(
 ) -> bool:
     """Return True if `[w_start, w_end]` is already covered by local cache (zero API needed).
 
-    Allows a 3-day trailing tolerance for weekends so a Friday close covers a Saturday/Sunday end date.
+    Snaps weekend `w_end` (Sat/Sun) back to Friday so a Friday close covers the weekend,
+    while never silently skipping new weekday trading sessions (Mon..Fri).
     """
     if cov_earliest is None or cov_latest is None:
         return False
-    return w_start >= cov_earliest and w_end <= (cov_latest + timedelta(days=3))
+    eff_end = _last_weekday(w_end)
+    return w_start >= cov_earliest and eff_end <= cov_latest
 
 
 class TushareArchiveState:
@@ -2858,4 +2985,467 @@ class TushareSyncer:
             "requests": self.client.total_requests,
             "rate_limit_hits": self.client.rate_limit_hits,
             "state": state.data,
+        }
+
+    def sync_macro_incremental(
+        self,
+        *,
+        scopes: set[str] | None = None,
+        lookback_days: int = 20,
+        include_daily_basic: bool = True,
+        log_cb: Callable[[str], None] | None = None,
+    ) -> dict[str, Any]:
+        """Incrementally refresh `MacroDataStore` tables without re-pulling multi-year history.
+
+        Scopes:
+        - `csi300`: fast refresh for CSI 300 ETF ratio & CN Macro All-Weather (`000300.SH`
+          `index_dailybasic` with full `float_mv`, Top-4 CSI 300 ETF `fund_share` + `fund_nav`,
+          and monthly `SF_MONTH`).
+        - `cn`: full CN daily macro/research refresh (superset of `csi300`, plus broad indices,
+          flagship ETFs, flows, CN macro series, SSE/SZSE market info, `sw_daily`, cached
+          `daily_basic`, and `TRADE_CAL`).
+        - `us`: US Treasury curves (`US_TYCR`/`US_TRYCR`/`US_TBR`/`US_TLTR`/`US_TRLTR`) and
+          25 US Sector/Cross-Asset ETFs (`us_daily_adj`).
+        """
+        log = log_cb or (lambda _msg: None)
+        eff_scopes = {s.strip().lower() for s in (scopes or {"cn", "us"}) if s and s.strip()}
+        if "cn" in eff_scopes:
+            eff_scopes.add("csi300")
+
+        t0 = time.monotonic()
+        req_before = self.client.total_requests
+        today = date.today()
+        lb_days = max(int(lookback_days), 7)
+        start_d = today - timedelta(days=lb_days)
+        start_str = start_d.strftime("%Y%m%d")
+        end_str = today.strftime("%Y%m%d")
+        start_month = (today.replace(day=1) - timedelta(days=120)).strftime("%Y%m")
+        end_month = today.strftime("%Y%m")
+
+        updated: dict[str, int] = {}
+        errors: dict[str, str] = {}
+
+        def _dir_latest_yyyymmdd(category: str, col: str = "trade_date") -> str | None:
+            d = self.macro.root / category
+            if not d.is_dir():
+                return None
+            max_v: str | None = None
+            for p in d.glob("*.parquet"):
+                df = self.macro.read_table(category, p.stem)
+                if df is None or df.is_empty() or col not in df.columns:
+                    continue
+                v = df[col].cast(pl.String).drop_nulls().max()
+                if v and (max_v is None or str(v) > max_v):
+                    max_v = str(v)
+            return max_v[:8] if max_v and len(max_v) >= 8 else None
+
+        def _recent_weekdays_after(latest_d8: str | None) -> list[str]:
+            if latest_d8 and len(latest_d8) == 8 and latest_d8.isdigit():
+                try:
+                    cur = max(start_d, datetime.strptime(latest_d8, "%Y%m%d").date() + timedelta(days=1))
+                except ValueError:
+                    cur = start_d
+            else:
+                cur = start_d
+            out: list[str] = []
+            while cur <= today:
+                if cur.weekday() < 5:
+                    out.append(cur.strftime("%Y%m%d"))
+                cur += timedelta(days=1)
+            return out
+
+        def _upsert_safe(
+            key: str,
+            fn: Callable[[], int],
+        ) -> None:
+            try:
+                cnt = fn()
+                updated[key] = cnt
+            except Exception as exc:
+                errors[key] = str(exc)
+                log(f"  WARN macro_incremental {key}: {exc}")
+
+        # --- 1) CSI 300 & CN Macro/ETF tables ---
+        cn_today = datetime.now(MARKET_TIMEZONES[Market.CN]).date()
+        cn_target_d = _last_weekday(cn_today if datetime.now(MARKET_TIMEZONES[Market.CN]).hour >= 15 else (cn_today - timedelta(days=1)))
+        cn_target_str = cn_target_d.strftime("%Y%m%d")
+
+        def _table_latest_d8(category: str, name: str, col: str = "trade_date", *, require_non_null: str | None = None) -> str | None:
+            df = self.macro.read_table(category, name)
+            if df is None or df.is_empty() or col not in df.columns:
+                return None
+            if require_non_null and require_non_null in df.columns:
+                df = df.filter(pl.col(require_non_null).is_not_null())
+                if df.is_empty():
+                    return None
+            v = df[col].cast(pl.String).drop_nulls().max()
+            return str(v)[:8] if v and len(str(v)) >= 8 else None
+
+        if "csi300" in eff_scopes or "cn" in eff_scopes:
+            is_full_cn = "cn" in eff_scopes
+            idx_targets = ["000300.SH"]
+            if is_full_cn:
+                existing_idx = (
+                    sorted(p.stem.upper() for p in (self.macro.root / "index_dailybasic").glob("*.parquet"))
+                    if (self.macro.root / "index_dailybasic").is_dir()
+                    else []
+                )
+                idx_targets = list(dict.fromkeys(EXTRA_BROAD_INDICES + existing_idx))
+
+            for idx_code in idx_targets:
+                latest_fmv = _table_latest_d8("index_dailybasic", idx_code, "trade_date", require_non_null="float_mv")
+                if latest_fmv and latest_fmv >= cn_target_str:
+                    updated[f"index_dailybasic:{idx_code}"] = 0
+                    continue
+
+                def _sync_idx(_code: str = idx_code) -> int:
+                    rows = self.client.query_date_paginated(
+                        "index_dailybasic",
+                        {"ts_code": _code},
+                        start_date=start_str,
+                        end_date=end_str,
+                        fields="ts_code,trade_date,total_mv,float_mv,total_share,float_share,free_share,turnover_rate,turnover_rate_f,pe,pe_ttm,pb",
+                        page_size_hint=2900,
+                    )
+                    if not rows:
+                        return 0
+                    self.macro.upsert_rows("index_dailybasic", _code, rows, unique_cols=["ts_code", "trade_date"])
+                    return len(rows)
+
+                _upsert_safe(f"index_dailybasic:{idx_code}", _sync_idx)
+
+            etf_targets = [e["ts_code"] for e in TOP_CSI300_ETFS]
+            if is_full_cn:
+                existing_etfs = sorted(
+                    {
+                        p.stem.upper()
+                        for sub in ("fund_share", "fund_nav")
+                        if (self.macro.root / sub).is_dir()
+                        for p in (self.macro.root / sub).glob("*.parquet")
+                    }
+                )
+                etf_targets = list(dict.fromkeys(etf_targets + EXTRA_FLAGSHIP_ETFS + existing_etfs))
+
+            # Batch by missing weekday for full CN (1 call/day for all 14+ ETFs instead of 28 per-ETF calls!)
+            # Use targeted per-symbol query for narrow `csi300` scope (4 ETFs).
+            if is_full_cn and len(etf_targets) > 4:
+                etf_set = {c.upper() for c in etf_targets}
+                share_min_latest = min(
+                    (_table_latest_d8("fund_share", c, "trade_date") or "" for c in etf_targets),
+                    default="",
+                )
+                share_days = _recent_weekdays_after(share_min_latest or None)
+                if share_days:
+                    def _sync_share_batch(_days: list[str] = share_days, _targets: set[str] = etf_set) -> int:
+                        by_code: dict[str, list[dict[str, Any]]] = {}
+                        for d8 in _days:
+                            rows = self.client.query("fund_share", {"trade_date": d8})
+                            for r in rows:
+                                tc = str(r.get("ts_code") or "").upper()
+                                if tc in _targets:
+                                    by_code.setdefault(tc, []).append(r)
+                        total_rows = 0
+                        for tc, items in by_code.items():
+                            self.macro.upsert_rows("fund_share", tc, items, unique_cols=["ts_code", "trade_date"])
+                            total_rows += len(items)
+                        return total_rows
+
+                    _upsert_safe("fund_share:batch", _sync_share_batch)
+
+                nav_min_latest = min(
+                    (_table_latest_d8("fund_nav", c, "nav_date") or "" for c in etf_targets),
+                    default="",
+                )
+                nav_days = _recent_weekdays_after(nav_min_latest or None)
+                if nav_days:
+                    def _sync_nav_batch(_days: list[str] = nav_days, _targets: set[str] = etf_set) -> int:
+                        by_code: dict[str, list[dict[str, Any]]] = {}
+                        for d8 in _days:
+                            rows = self.client.query("fund_nav", {"nav_date": d8, "market": "E"})
+                            if not rows:
+                                rows = self.client.query("fund_nav", {"nav_date": d8})
+                            for r in rows:
+                                tc = str(r.get("ts_code") or "").upper()
+                                if tc in _targets:
+                                    by_code.setdefault(tc, []).append(r)
+                        total_rows = 0
+                        for tc, items in by_code.items():
+                            self.macro.upsert_rows(
+                                "fund_nav", tc, items, unique_cols=["ts_code", "nav_date"], sort_col="nav_date"
+                            )
+                            total_rows += len(items)
+                        return total_rows
+
+                    _upsert_safe("fund_nav:batch", _sync_nav_batch)
+            else:
+                for etf_code in etf_targets:
+                    def _sync_share(_code: str = etf_code) -> int:
+                        rows = self.client.query_date_paginated(
+                            "fund_share",
+                            {"ts_code": _code},
+                            start_date=start_str,
+                            end_date=end_str,
+                            page_size_hint=1900,
+                        )
+                        if not rows:
+                            return 0
+                        self.macro.upsert_rows("fund_share", _code, rows, unique_cols=["ts_code", "trade_date"])
+                        return len(rows)
+
+                    def _sync_nav(_code: str = etf_code) -> int:
+                        rows = self.client.query_date_paginated(
+                            "fund_nav",
+                            {"ts_code": _code},
+                            date_field="nav_date",
+                            start_date=start_str,
+                            end_date=end_str,
+                            page_size_hint=1900,
+                        )
+                        if not rows:
+                            return 0
+                        self.macro.upsert_rows(
+                            "fund_nav",
+                            _code,
+                            rows,
+                            unique_cols=["ts_code", "nav_date"],
+                            sort_col="nav_date",
+                        )
+                        return len(rows)
+
+                    _upsert_safe(f"fund_share:{etf_code}", _sync_share)
+                    _upsert_safe(f"fund_nav:{etf_code}", _sync_nav)
+
+            # Monthly Social Financing (SF_MONTH) — not covered by Eastmoney free refresher
+            def _sync_sf() -> int:
+                rows = self.client.query("sf_month", {"start_m": start_month, "end_m": end_month})
+                if not rows:
+                    return 0
+                self.macro.upsert_rows("macro", "SF_MONTH", rows, unique_cols=["month"], sort_col="month")
+                return len(rows)
+
+            _upsert_safe("macro:SF_MONTH", _sync_sf)
+
+        if "cn" in eff_scopes:
+            # Flows: HSGT & Margin
+            def _sync_hsgt() -> int:
+                rows = self.client.query_date_paginated(
+                    "moneyflow_hsgt", {}, start_date=start_str, end_date=end_str, page_size_hint=280
+                )
+                if not rows:
+                    return 0
+                self.macro.upsert_rows("flows", "moneyflow_hsgt", rows, unique_cols=["trade_date"])
+                return len(rows)
+
+            def _sync_margin() -> int:
+                rows = self.client.query_date_paginated(
+                    "margin", {}, start_date=start_str, end_date=end_str, page_size_hint=3800
+                )
+                if not rows:
+                    return 0
+                self.macro.upsert_rows("flows", "margin", rows, unique_cols=["trade_date", "exchange_id"])
+                return len(rows)
+
+            _upsert_safe("flows:moneyflow_hsgt", _sync_hsgt)
+            _upsert_safe("flows:margin", _sync_margin)
+
+            # CN Yields, Rates, FX & Monthly Macro
+            for term, tbl in ((10.0, "CN10Y"), (2.0, "CN2Y")):
+                def _sync_yc(_term: float = term, _tbl: str = tbl) -> int:
+                    rows = self.client.query_date_paginated(
+                        "yc_cb",
+                        {"ts_code": "1001.CB", "curve_type": "0", "curve_term": _term},
+                        start_date=start_str,
+                        end_date=end_str,
+                        fields="trade_date,curve_term,yield",
+                        page_size_hint=1900,
+                    )
+                    if not rows:
+                        return 0
+                    self.macro.upsert_rows("macro", _tbl, rows, unique_cols=["trade_date"])
+                    return len(rows)
+
+                _upsert_safe(f"macro:{tbl}", _sync_yc)
+
+            for api_name, tbl in (
+                ("cn_m", "CN_M"),
+                ("cn_cpi", "CN_CPI"),
+                ("cn_ppi", "CN_PPI"),
+                ("cn_pmi", "CN_PMI"),
+            ):
+                def _sync_monthly(_api: str = api_name, _tbl: str = tbl) -> int:
+                    rows = self.client.query(_api, {"start_m": start_month, "end_m": end_month})
+                    if not rows:
+                        return 0
+                    self.macro.upsert_rows("macro", _tbl, rows, unique_cols=["month"], sort_col="month")
+                    return len(rows)
+
+                _upsert_safe(f"macro:{tbl}", _sync_monthly)
+
+            for api_name, tbl in (("shibor", "SHIBOR"), ("hibor", "HIBOR")):
+                def _sync_ibor(_api: str = api_name, _tbl: str = tbl) -> int:
+                    rows = self.client.query_date_paginated(
+                        _api, {}, date_field="date", start_date=start_str, end_date=end_str, page_size_hint=1900
+                    )
+                    if not rows:
+                        return 0
+                    self.macro.upsert_rows("macro", _tbl, rows, unique_cols=["date"], sort_col="date")
+                    return len(rows)
+
+                _upsert_safe(f"macro:{tbl}", _sync_ibor)
+
+            def _sync_fx() -> int:
+                rows = self.client.query_date_paginated(
+                    "fx_daily",
+                    {"ts_code": "USDCNH.FXCM"},
+                    start_date=start_str,
+                    end_date=end_str,
+                    page_size_hint=900,
+                )
+                if not rows:
+                    return 0
+                self.macro.upsert_rows("macro", "USDCNH", rows, unique_cols=["ts_code", "trade_date"])
+                return len(rows)
+
+            _upsert_safe("macro:USDCNH", _sync_fx)
+
+            # Market breadth (SSE & SZSE daily info)
+            for api_name, tbl in (("daily_info", "DAILY_INFO_SSE"), ("sz_daily_info", "SZ_DAILY_INFO")):
+                def _sync_mkt(_api: str = api_name, _tbl: str = tbl) -> int:
+                    rows = self.client.query_date_paginated(
+                        _api, {}, start_date=start_str, end_date=end_str, page_size_hint=1900
+                    )
+                    if not rows:
+                        return 0
+                    self.macro.upsert_rows("market", _tbl, rows, unique_cols=["trade_date", "ts_code"])
+                    return len(rows)
+
+                _upsert_safe(f"market:{tbl}", _sync_mkt)
+
+            # Shenwan L1 daily (batch by missing weekday -> 1 call/day instead of 31 calls/sector!)
+            sw_dir = self.macro.root / "sw_daily"
+            if sw_dir.is_dir() and any(sw_dir.glob("*.parquet")):
+                sw_cached = {p.stem.upper() for p in sw_dir.glob("*.parquet")}
+                sw_days = _recent_weekdays_after(_dir_latest_yyyymmdd("sw_daily"))
+                if sw_days:
+                    def _sync_sw_batch(_days: list[str] = sw_days, _cached: set[str] = sw_cached) -> int:
+                        by_code: dict[str, list[dict[str, Any]]] = {}
+                        for d8 in _days:
+                            rows = self.client.query("sw_daily", {"trade_date": d8})
+                            for r in rows:
+                                tc = str(r.get("ts_code") or "").upper()
+                                if tc and (not _cached or tc in _cached):
+                                    by_code.setdefault(tc, []).append(r)
+                        total_rows = 0
+                        for tc, items in by_code.items():
+                            self.macro.upsert_rows("sw_daily", tc, items, unique_cols=["ts_code", "trade_date"])
+                            total_rows += len(items)
+                        return total_rows
+
+                    _upsert_safe("sw_daily:batch", _sync_sw_batch)
+
+            # CN stock daily_basic (batch by missing weekday -> 1 call/day instead of 160 calls!)
+            db_dir = self.macro.root / "daily_basic"
+            if include_daily_basic and db_dir.is_dir() and any(db_dir.glob("*.parquet")):
+                db_cached = {p.stem.upper() for p in db_dir.glob("*.parquet")}
+                db_days = _recent_weekdays_after(_dir_latest_yyyymmdd("daily_basic"))
+                if db_days:
+                    def _sync_db_batch(_days: list[str] = db_days, _cached: set[str] = db_cached) -> int:
+                        by_code: dict[str, list[dict[str, Any]]] = {}
+                        for d8 in _days:
+                            rows = self.client.query("daily_basic", {"trade_date": d8})
+                            for r in rows:
+                                tc = str(r.get("ts_code") or "").upper()
+                                if tc and tc in _cached:
+                                    by_code.setdefault(tc, []).append(r)
+                        total_rows = 0
+                        for tc, items in by_code.items():
+                            self.macro.upsert_rows("daily_basic", tc, items, unique_cols=["ts_code", "trade_date"])
+                            total_rows += len(items)
+                        return total_rows
+
+                    _upsert_safe("daily_basic:batch", _sync_db_batch)
+
+            # Extend TRADE_CAL if max date is within 30 days of today
+            cal_df = self.macro.read_table("meta", "TRADE_CAL")
+            cal_max = (
+                str(cal_df["cal_date"].cast(pl.String).drop_nulls().max())
+                if cal_df is not None and not cal_df.is_empty() and "cal_date" in cal_df.columns
+                else ""
+            )
+            horizon_min = (today + timedelta(days=30)).strftime("%Y%m%d")
+            if not cal_max or cal_max < horizon_min:
+                def _sync_trade_cal() -> int:
+                    cal_end = (today + timedelta(days=365)).strftime("%Y%m%d")
+                    rows = self.client.query(
+                        "trade_cal",
+                        {"exchange": "SSE", "start_date": start_str, "end_date": cal_end},
+                    )
+                    if not rows:
+                        return 0
+                    self.macro.upsert_rows(
+                        "meta", "TRADE_CAL", rows, unique_cols=["exchange", "cal_date"], sort_col="cal_date"
+                    )
+                    return len(rows)
+
+                _upsert_safe("meta:TRADE_CAL", _sync_trade_cal)
+
+        # --- 2) US Macro Treasury curves & Sector/Cross-Asset ETFs (us_daily_adj) ---
+        if "us" in eff_scopes:
+            for api_name, table_name in (
+                ("us_tycr", "US_TYCR"),
+                ("us_trycr", "US_TRYCR"),
+                ("us_tbr", "US_TBR"),
+                ("us_tltr", "US_TLTR"),
+                ("us_trltr", "US_TRLTR"),
+            ):
+                def _sync_us_curve(_api: str = api_name, _tbl: str = table_name) -> int:
+                    rows = self.client.query_date_paginated(
+                        _api, {}, date_field="date", start_date=start_str, end_date=end_str, page_size_hint=1900
+                    )
+                    if not rows:
+                        return 0
+                    self.macro.upsert_rows("macro", _tbl, rows, unique_cols=["date"], sort_col="date")
+                    return len(rows)
+
+                _upsert_safe(f"macro:{table_name}", _sync_us_curve)
+
+            us_now = datetime.now(MARKET_TIMEZONES[Market.US])
+            us_target_d = _last_weekday(us_now.date() if us_now.hour >= 16 else (us_now.date() - timedelta(days=1)))
+            us_target_str = us_target_d.strftime("%Y%m%d")
+            us_etf_pool = list(dict.fromkeys([s for s, _ in US_SECTOR_ETFS + US_CROSS_ASSET_ETFS]))
+            for sym in us_etf_pool:
+                latest_etf = _table_latest_d8("us_daily_adj", sym, "trade_date")
+                if latest_etf and latest_etf >= us_target_str:
+                    updated[f"us_daily_adj:{sym}"] = 0
+                    continue
+                ts_code = sym[:-3] if sym.endswith(".US") else sym
+
+                def _sync_us_etf(_sym: str = sym, _tc: str = ts_code) -> int:
+                    rows = self.client.query_date_paginated(
+                        "us_daily_adj",
+                        {"ts_code": _tc},
+                        start_date=start_str,
+                        end_date=end_str,
+                        page_size_hint=5500,
+                    )
+                    if not rows:
+                        return 0
+                    self.macro.upsert_rows(
+                        "us_daily_adj", _sym, rows, unique_cols=["ts_code", "trade_date"], sort_col="trade_date"
+                    )
+                    return len(rows)
+
+                _upsert_safe(f"us_daily_adj:{sym}", _sync_us_etf)
+
+        elapsed = round(time.monotonic() - t0, 2)
+        return {
+            "scopes": sorted(eff_scopes),
+            "lookback_days": lb_days,
+            "updated": updated,
+            "updated_tables": sum(1 for v in updated.values() if v > 0),
+            "rows_upserted": sum(updated.values()),
+            "errors": errors,
+            "requests": self.client.total_requests - req_before,
+            "rate_limit_hits": self.client.rate_limit_hits,
+            "elapsed_seconds": elapsed,
         }

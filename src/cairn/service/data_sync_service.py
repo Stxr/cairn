@@ -15,12 +15,14 @@ from longbridge.openapi import AsyncQuoteContext
 from cairn.core.config import load_universe
 from cairn.core.models import Market, Period, TradeSessionFilter
 from cairn.data.catalog import CatalogSyncResult, sync_symbol_catalog
+from cairn.data.cn_macro_free import refresh_cn_macro_free
 from cairn.data.integrity import BarGap, scan_store_1m_gaps
 from cairn.data.ops_log import OpsLogDatabase
 from cairn.data.quota import StateDatabase, make_history_kline_limiter
-from cairn.data.storage import MarketDataStore
+from cairn.data.storage import MARKET_TIMEZONES, MarketDataStore
 from cairn.data.syncer import HistorySyncer, SyncReport
 from cairn.data.tushare import (
+    TOP_CSI300_ETFS,
     MacroDataStore,
     TushareError,
     TushareHttpClient,
@@ -28,6 +30,7 @@ from cairn.data.tushare import (
     cairn_to_tushare_code,
     classify_cn_symbol,
 )
+from cairn.data.us_macro_free import refresh_fomc_statements_free, refresh_us_macro_free
 from cairn.service.auth_service import AuthService
 
 # Threshold beyond which CN 1m historical pulls auto-route to Tushare (Longbridge standard tier = 3yr)
@@ -507,6 +510,186 @@ class DataSyncService:
             force_refresh=force_refresh,
             log_cb=log_cb,
         )
+
+    async def refresh_macro_datasets(
+        self,
+        *,
+        scopes: set[str] | None = None,
+        lookback_days: int = 20,
+        include_daily_basic: bool = True,
+        include_free: bool = True,
+        sync_csi300_bars: bool = False,
+        interval: float = 1.65,
+        backoff: float = 65.0,
+        log_cb: Callable[[str], None] | None = None,
+    ) -> dict[str, Any]:
+        """Incrementally refresh `MacroDataStore` datasets across free public endpoints + Tushare.
+
+        Runs free public refreshers first (so Cairn stays functional even when Tushare is disabled),
+        then overlays full-column Tushare incremental updates (e.g. `float_mv`, `fund_share`,
+        `fund_nav`, `SF_MONTH`, `sw_daily`, `daily_basic`, `us_daily_adj`) when Tushare is enabled.
+        """
+        eff_scopes = {s.strip().lower() for s in (scopes or {"cn", "us"}) if s and s.strip()}
+        if not eff_scopes:
+            eff_scopes = {"cn", "us"}
+
+        free_out: dict[str, Any] = {}
+        tushare_out: dict[str, Any] = {"skipped": True}
+        bars_out: dict[str, str] = {}
+        errors: dict[str, str] = {}
+
+        # 1) Tushare full-column incremental refresh first (when enabled & configured)
+        if self.is_tushare_configured:
+            try:
+                ts_syncer = self.build_tushare_syncer(interval=interval, backoff=backoff)
+                tushare_out = await asyncio.to_thread(
+                    ts_syncer.sync_macro_incremental,
+                    scopes=eff_scopes,
+                    lookback_days=lookback_days,
+                    include_daily_basic=include_daily_basic,
+                    log_cb=log_cb,
+                )
+                for k, msg in (tushare_out.get("errors") or {}).items():
+                    errors[f"tushare:{k}"] = str(msg)
+            except Exception as exc:
+                tushare_out = {"skipped": False, "error": str(exc)}
+                errors["tushare"] = str(exc)
+        else:
+            tushare_out = {"skipped": True, "reason": "tushare_not_configured_or_disabled"}
+
+        # 2) Free public refreshers (0-token fallback & daily fill for anything Tushare missed/skipped)
+        if include_free:
+            if "cn" in eff_scopes or "csi300" in eff_scopes:
+                try:
+                    free_cn = await asyncio.to_thread(
+                        refresh_cn_macro_free, self.macro_store, lookback_days=max(lookback_days, 30)
+                    )
+                    free_out["cn"] = free_cn
+                    for k, msg in (free_cn.get("errors") or {}).items():
+                        errors[f"free_cn:{k}"] = str(msg)
+                except Exception as exc:
+                    free_out["cn"] = {"errors": {"refresh": str(exc)}}
+                    errors["free_cn"] = str(exc)
+
+            if "us" in eff_scopes:
+                try:
+                    free_us = await asyncio.to_thread(refresh_us_macro_free, self.macro_store)
+                    free_out["us"] = free_us
+                    for k, msg in (free_us.get("errors") or {}).items():
+                        errors[f"free_us:{k}"] = str(msg)
+                except Exception as exc:
+                    free_out["us"] = {"errors": {"refresh": str(exc)}}
+                    errors["free_us"] = str(exc)
+
+                try:
+                    free_fomc = await asyncio.to_thread(
+                        refresh_fomc_statements_free,
+                        self.macro_store,
+                        include_historical=False,
+                    )
+                    free_out["fomc"] = free_fomc
+                    for k, msg in (free_fomc.get("errors") or {}).items():
+                        errors[f"free_fomc:{k}"] = str(msg)
+                except Exception as exc:
+                    free_out["fomc"] = {"errors": {"refresh": str(exc)}}
+                    errors["free_fomc"] = str(exc)
+
+        # 3) Optional: refresh daily bars for CSI 300 index + Top-4 CSI 300 ETFs
+        if sync_csi300_bars:
+            now_utc = datetime.now(timezone.utc)
+            bar_start = now_utc - timedelta(days=max(lookback_days, 15))
+            csi_syms = ["000300.SH", *[e["ts_code"] for e in TOP_CSI300_ETFS]]
+            for sym in csi_syms:
+                try:
+                    rep = await self.sync_symbol(
+                        symbol=sym,
+                        period=Period.DAY,
+                        start_dt=bar_start,
+                        end_dt=now_utc,
+                        source=DataSource.AUTO,
+                        allow_interactive_oauth=False,
+                        sync_metadata=False,
+                    )
+                    bars_out[sym] = f"{rep.source}:+{rep.fetched_bars}"
+                except Exception as exc:
+                    bars_out[sym] = f"error:{exc}"
+                    errors[f"bars:{sym}"] = str(exc)
+
+        free_tables = 0
+        free_rows = 0
+        for bucket in free_out.values():
+            if not isinstance(bucket, dict):
+                continue
+            for v in (bucket.get("updated") or {}).values():
+                if isinstance(v, (int, float)) and v > 0:
+                    free_tables += 1
+                    free_rows += int(v)
+            for v in (bucket.get("treasury_fallback_added") or {}).values():
+                if isinstance(v, (int, float)) and v > 0:
+                    free_tables += 1
+                    free_rows += int(v)
+            if isinstance(bucket.get("added"), int) and bucket["added"] > 0:
+                free_tables += 1
+                free_rows += int(bucket["added"])
+
+        ts_tables = int(tushare_out.get("updated_tables", 0)) if isinstance(tushare_out, dict) else 0
+        ts_rows = int(tushare_out.get("rows_upserted", 0)) if isinstance(tushare_out, dict) else 0
+
+        return {
+            "scopes": sorted(eff_scopes),
+            "free": free_out,
+            "tushare": tushare_out,
+            "bars_synced": bars_out,
+            "errors": errors,
+            "updated_tables": ts_tables + free_tables,
+            "rows_upserted": ts_rows + free_rows,
+            "freshness": self.macro_store.get_freshness_summary(),
+        }
+
+    def get_freshness_report(self) -> dict[str, Any]:
+        """Return unified local data freshness across `MarketDataStore` bars and `MacroDataStore`."""
+        cov_rows = self.state_db.list_sync_coverage()
+        bars_by_market: dict[str, dict[str, Any]] = {}
+        stale_bar_examples: list[dict[str, str]] = []
+
+        # Track latest local trade date per (market, period)
+        grouped: dict[tuple[str, str], list[tuple[str, str]]] = {}
+        for row in cov_rows:
+            sym = str(row.get("symbol") or "").upper()
+            period = str(row.get("period") or "").lower()
+            latest_raw = str(row.get("latest_ts") or "")
+            if not sym or not latest_raw or period not in (Period.MIN_1.value, Period.DAY.value):
+                continue
+            try:
+                mkt = Market.from_symbol(sym)
+                dt = datetime.fromisoformat(latest_raw)
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                local_d = dt.astimezone(MARKET_TIMEZONES[mkt]).strftime("%Y-%m-%d")
+            except Exception:
+                continue
+            grouped.setdefault((mkt.value, period), []).append((sym, local_d))
+
+        for (mkt_v, period), items in sorted(grouped.items()):
+            dates = [d for _, d in items]
+            max_d = max(dates)
+            min_d = min(dates)
+            lagging = [(s, d) for s, d in items if d < max_d]
+            bars_by_market[f"{mkt_v}:{period}"] = {
+                "count": len(items),
+                "min_latest": min_d,
+                "max_latest": max_d,
+                "lagging_count": len(lagging),
+            }
+            for s, d in lagging[:10]:
+                stale_bar_examples.append({"symbol": s, "period": period, "latest_date": d, "expected_max": max_d})
+
+        return {
+            "checked_at": datetime.now(timezone.utc).isoformat(),
+            "bars": bars_by_market,
+            "lagging_bar_samples": stale_bar_examples[:30],
+            "macro": self.macro_store.get_freshness_summary(),
+        }
 
     async def sync_catalog(
         self,

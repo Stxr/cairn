@@ -579,10 +579,11 @@ export const api = {
     const qs = q.toString();
     return requestJson<AiHistoryResponse>(`/api/ai/history${qs ? `?${qs}` : ""}`);
   },
-  getCsi300EtfRatio: (params?: { start?: string; end?: string }) => {
+  getCsi300EtfRatio: (params?: { start?: string; end?: string; refresh?: boolean }) => {
     const q = new URLSearchParams();
     if (params?.start) q.set("start", params.start);
     if (params?.end) q.set("end", params.end);
+    if (params?.refresh) q.set("refresh", "true");
     const qs = q.toString();
     return requestJson<Csi300EtfRatioResponse>(`/api/macro/csi300-etf-ratio${qs ? `?${qs}` : ""}`);
   },

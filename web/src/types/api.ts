@@ -931,6 +931,7 @@ export interface Csi300EtfMeta {
   count?: number;
   earliest_date?: string | null;
   latest_date?: string | null;
+  latest_share_date?: string | null;
   latest_mv_yi?: number | null;
   latest_share_yi?: number | null;
 }
@@ -978,6 +979,12 @@ export interface Csi300EtfRatioResponse {
       rate_limit_hits?: number;
       bars_saved?: number;
     };
+  };
+  refresh_result?: {
+    updated_tables?: number;
+    rows_upserted?: number;
+    bars_synced?: Record<string, string>;
+    errors?: Record<string, string>;
   };
 }
 

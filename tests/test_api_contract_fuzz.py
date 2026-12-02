@@ -103,6 +103,8 @@ def _sanitize_offline_case(case: schemathesis.Case) -> None:
             case.query["include_remote"] = False
         if path in ("/api/markets/global", "/api/markets/global/kline", "/api/markets/global/macro-history"):
             case.query["force_refresh"] = False
+        if path == "/api/macro/csi300-etf-ratio":
+            case.query["refresh"] = False
 
     if isinstance(case.body, dict):
         if "auto_sync" in case.body:

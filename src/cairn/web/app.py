@@ -1709,6 +1709,43 @@ def create_app(
             "message": f"已启动后台 Longbridge 增量同步（{mkt_label}，最多重试 {eff.max_retries} 次）",
         }
 
+    @app.get("/api/ops/freshness")
+    async def get_ops_freshness() -> dict[str, Any]:
+        return await asyncio.to_thread(data_sync_svc.get_freshness_report)
+
+    @app.post("/api/ops/sync-macro")
+    async def post_ops_sync_macro(
+        scopes: str = Query(default="cn,us"),
+        lookback_days: int = Query(default=20, ge=5, le=180),
+        background: bool = Query(default=True),
+    ) -> dict[str, Any]:
+        scope_set = {x.strip().lower() for x in scopes.split(",") if x.strip()} or {"cn", "us"}
+        existing = ops_bg_tasks.get("sync_macro")
+        if existing is not None and not existing.done():
+            return {
+                "started": False,
+                "already_running": True,
+                "message": "已有宏观/ETF 增量同步任务正在后台运行，请稍后刷新。",
+            }
+
+        async def _runner() -> dict[str, Any]:
+            return await ops_svc.run_macro_sync(
+                scopes=scope_set,
+                lookback_days=lookback_days,
+                trigger_source="web",
+                alert_on_failure=True,
+            )
+
+        if not background:
+            return await _runner()
+
+        ops_bg_tasks["sync_macro"] = asyncio.create_task(_runner(), name="cairn-web-ops-sync-macro")
+        return {
+            "started": True,
+            "already_running": False,
+            "message": f"已启动后台宏观/ETF/因子增量同步（{','.join(sorted(scope_set))}，近 {lookback_days} 天）",
+        }
+
     @app.post("/api/ops/alert-test")
     async def post_ops_alert_test() -> dict[str, Any]:
         outcomes = await ops_svc.send_ops_alert(
@@ -1942,12 +1979,30 @@ def create_app(
     async def get_csi300_etf_ratio(
         start: str | None = None,
         end: str | None = None,
+        refresh: bool = Query(default=False),
     ) -> dict[str, Any]:
-        return await asyncio.to_thread(
+        refresh_result: dict[str, Any] | None = None
+        if refresh:
+            refresh_result = await data_sync_svc.refresh_macro_datasets(
+                scopes={"csi300"},
+                lookback_days=20,
+                include_daily_basic=False,
+                include_free=True,
+                sync_csi300_bars=True,
+            )
+        report = await asyncio.to_thread(
             macro_store.build_csi300_etf_ratio_report,
             start_date=start,
             end_date=end,
         )
+        if refresh_result is not None:
+            report["refresh_result"] = {
+                "updated_tables": refresh_result.get("updated_tables", 0),
+                "rows_upserted": refresh_result.get("rows_upserted", 0),
+                "bars_synced": refresh_result.get("bars_synced") or {},
+                "errors": refresh_result.get("errors") or {},
+            }
+        return report
 
     # --- Jin10 Financial Data MCP Routes (7x24 Flash / Deep News / Calendar / Macro Quotes) ---
 

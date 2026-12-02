@@ -306,3 +306,250 @@ def test_tushare_sync_symbol_cn_etf_fund_adj_and_incremental_split(tmp_path: Pat
     assert fwd_bars[1].volume == raw_bars[1].volume * 3
 
 
+def test_is_window_covered_locally_does_not_skip_new_weekdays() -> None:
+    """Weekend Sat/Sun snaps back to Friday, but new weekdays (Mon..Fri) must NEVER be falsely skipped."""
+    from datetime import date
+
+    from cairn.data.tushare import is_window_covered_locally
+
+    cov_earliest = date(2023, 11, 1)
+    fri = date(2026, 11, 27)  # Friday
+    sat = date(2026, 11, 28)  # Saturday
+    sun = date(2026, 11, 29)  # Sunday
+    mon = date(2026, 11, 30)  # Monday
+    tue = date(2026, 12, 1)   # Tuesday
+
+    # Friday covers Saturday & Sunday
+    assert is_window_covered_locally(date(2026, 11, 1), fri, cov_earliest, fri) is True
+    assert is_window_covered_locally(date(2026, 11, 1), sat, cov_earliest, fri) is True
+    assert is_window_covered_locally(date(2026, 11, 1), sun, cov_earliest, fri) is True
+    # Friday must NOT cover Monday; Monday must NOT cover Tuesday
+    assert is_window_covered_locally(date(2026, 11, 1), mon, cov_earliest, fri) is False
+    assert is_window_covered_locally(date(2026, 11, 1), tue, cov_earliest, mon) is False
+
+
+def test_sync_macro_incremental_heals_null_float_mv_and_marks_lagging_etf_shares(tmp_path: Path) -> None:
+    """Tushare incremental macro sync overwrites PE-only rows with full `float_mv`,
+    and CSI300 ETF ratio marks T-1 shares to T-day price when exchange `fund_share` lags 1 day."""
+    from cairn.data.tushare import TushareSyncer
+
+    db = StateDatabase(tmp_path / "cairn_state.sqlite")
+    store = MarketDataStore(tmp_path, db)
+    macro = MacroDataStore(tmp_path, market_store=store)
+
+    # Seed prior Tushare row on 20261127 + partial `cn_macro_free` PE-only rows on 20261130 & 20261201
+    macro.upsert_rows(
+        "index_dailybasic",
+        "000300.SH",
+        [
+            {"ts_code": "000300.SH", "trade_date": "20261127", "total_mv": 65e12, "float_mv": 50e12, "pe": 14.0, "pe_ttm": 13.7, "pb": 1.35},
+            {"ts_code": "000300.SH", "trade_date": "20261130", "pe": 13.4, "pe_ttm": 13.4},
+            {"ts_code": "000300.SH", "trade_date": "20261201", "pe": 13.3, "pe_ttm": 13.3},
+        ],
+        unique_cols=["ts_code", "trade_date"],
+    )
+    macro.upsert_rows(
+        "fund_share",
+        "510300.SH",
+        [{"ts_code": "510300.SH", "trade_date": "20261127", "fd_share": 5_000_000.0}],
+        unique_cols=["ts_code", "trade_date"],
+    )
+    macro.upsert_rows(
+        "fund_nav",
+        "510300.SH",
+        [{"ts_code": "510300.SH", "nav_date": "20261127", "unit_nav": 4.0}],
+        unique_cols=["ts_code", "nav_date"],
+        sort_col="nav_date",
+    )
+
+    # Before incremental sync, report is stuck at 2026-11-27 because 1130/1201 lack `float_mv`
+    rep_before = macro.build_csi300_etf_ratio_report()
+    assert rep_before["summary"]["latest_date"] == "2026-11-27"
+
+    class _FakeMacroClient:
+        def __init__(self) -> None:
+            self.total_requests = 0
+            self.rate_limit_hits = 0
+
+        def query(self, api_name: str, params: dict[str, object] | None = None, fields: str = "") -> list[dict[str, object]]:
+            self.total_requests += 1
+            if api_name == "sf_month":
+                return [{"month": "202611", "inc_month": 25000.0}]
+            return []
+
+        def query_date_paginated(
+            self,
+            api_name: str,
+            params: dict[str, object],
+            *,
+            date_field: str = "trade_date",
+            start_date: str,
+            end_date: str,
+            fields: str = "",
+            page_size_hint: int = 1900,
+        ) -> list[dict[str, object]]:
+            self.total_requests += 1
+            if api_name == "index_dailybasic" and params.get("ts_code") == "000300.SH":
+                return [
+                    {"ts_code": "000300.SH", "trade_date": "20261130", "total_mv": 65e12, "float_mv": 50e12, "pe": 13.4, "pe_ttm": 13.4, "pb": 1.34},
+                    {"ts_code": "000300.SH", "trade_date": "20261201", "total_mv": 66e12, "float_mv": 50e12, "pe": 13.3, "pe_ttm": 13.3, "pb": 1.33},
+                ]
+            if api_name == "fund_share" and params.get("ts_code") == "510300.SH":
+                # Simulate real SSE/SZSE T+1 lag: share published through 20261130, not yet 20261201
+                return [{"ts_code": "510300.SH", "trade_date": "20261130", "fd_share": 6_000_000.0}]
+            if api_name == "fund_nav" and params.get("ts_code") == "510300.SH":
+                return [
+                    {"ts_code": "510300.SH", "nav_date": "20261130", "unit_nav": 4.0},
+                    {"ts_code": "510300.SH", "nav_date": "20261201", "unit_nav": 5.0},
+                ]
+            return []
+
+    syncer = TushareSyncer(client=_FakeMacroClient(), store=store, state_db=db, macro=macro)  # type: ignore[arg-type]
+    sync_res = syncer.sync_macro_incremental(scopes={"csi300"}, lookback_days=15)
+    assert sync_res["errors"] == {}
+    assert sync_res["updated"]["index_dailybasic:000300.SH"] == 2
+    assert sync_res["updated"]["fund_share:510300.SH"] == 1
+    assert sync_res["updated"]["macro:SF_MONTH"] == 1
+
+    # After incremental sync, latest_date advances to 2026-12-01, and 2026-12-01 marks
+    # 600亿份 (from 11-30) * 5.0元 (12-01 nav) = 3,000亿 / 500,000亿 = 0.60%
+    rep_after = macro.build_csi300_etf_ratio_report()
+    assert rep_after["summary"]["latest_date"] == "2026-12-01"
+    assert rep_after["series"][-1]["etf_total_mv_yi"] == 3000.0
+    assert rep_after["series"][-1]["ratio_pct"] == 0.6
+    etf_510300 = next(e for e in rep_after["etfs"] if e["ts_code"] == "510300.SH")
+    assert etf_510300["latest_share_date"] == "2026-11-30"
+
+    fresh = macro.get_freshness_summary()
+    assert fresh["csi300_float_mv"] == "2026-12-01"
+    assert fresh["cn_macro"]["SF_MONTH"] == "2026-11"
+
+
+def test_macro_signal_supports_etf_flow_regime() -> None:
+    from cairn.service.macro_signal_service import SUPPORTED_DAILY_MACRO_STRATEGIES
+
+    assert "etf_flow_regime" in SUPPORTED_DAILY_MACRO_STRATEGIES
+
+
+def test_free_csi300_etf_ratio_refresher_zero_token_end_to_end(tmp_path: Path) -> None:
+    """Zero-token refresher updates `000300.SH` float_mv, SSE/push2 ETF shares & Tiantian NAV
+    without overwriting existing richer Tushare rows, and produces a valid updated ratio report."""
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    import httpx
+
+    from cairn.data.cn_macro_free import (
+        parse_eastmoney_fund_lsjz,
+        parse_eastmoney_push2_etf_share,
+        parse_eastmoney_push2_index_mv,
+        parse_sse_etf_shares,
+        refresh_csi300_etf_ratio_free,
+    )
+
+    # 1) Pure parser checks
+    ts_close = int(datetime(2026, 12, 2, 16, 11, tzinfo=ZoneInfo("Asia/Shanghai")).timestamp())
+    mv = parse_eastmoney_push2_index_mv(
+        {"data": {"f86": ts_close, "f117": 48_968_244_816_443.82, "f116": 51_627_046_272_241.7, "f85": 3.36e12, "f84": 3.57e12}},
+        require_post_close=False,
+    )
+    assert mv is not None
+    assert mv["trade_date"] == "20261202"
+    assert mv["float_mv"] == 48_968_244_816_443.82
+
+    sse_map = parse_sse_etf_shares(
+        [
+            {"STAT_DATE": "2026-12-01", "SEC_CODE": "510300", "TOT_VOL": "5610288.77"},
+            {"STAT_DATE": "2026-12-01", "SEC_CODE": "510010", "TOT_VOL": "12652.44"},
+        ],
+        {"510300.SH", "510310.SH"},
+    )
+    assert list(sse_map.keys()) == ["510300.SH"]
+    assert sse_map["510300.SH"][0]["fd_share"] == 5610288.77
+
+    sz_sh = parse_eastmoney_push2_etf_share(
+        {"data": {"f84": 21_386_916_608.0, "f86": ts_close}},
+        ts_code="159919.SZ",
+        share_date="20261201",
+    )
+    assert sz_sh is not None
+    assert sz_sh["trade_date"] == "20261201"
+    assert round(sz_sh["fd_share"], 2) == 2138691.66
+
+    navs = parse_eastmoney_fund_lsjz(
+        {"Data": {"LSJZList": [{"FSRQ": "2026-12-02", "DWJZ": "4.16", "LJJZ": "1.87"}]}},
+        ts_code="510300.SH",
+    )
+    assert len(navs) == 1 and navs[0]["nav_date"] == "20261202" and navs[0]["unit_nav"] == 4.16
+
+    # 2) End-to-end mocked HTTP refresh enriching a PE-only `000300.SH` row
+    db = StateDatabase(tmp_path / "cairn_state.sqlite")
+    store = MarketDataStore(tmp_path, db)
+    macro = MacroDataStore(tmp_path, market_store=store)
+    macro.upsert_rows(
+        "index_dailybasic",
+        "000300.SH",
+        [
+            {"ts_code": "000300.SH", "trade_date": "20261201", "total_mv": 65e12, "float_mv": 49e12, "pe": 13.3, "pe_ttm": 13.3},
+            {"ts_code": "000300.SH", "trade_date": "20261202", "pe": 13.25, "pe_ttm": 13.25},  # PE-only row missing float_mv
+        ],
+        unique_cols=["ts_code", "trade_date"],
+    )
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "push2.eastmoney.com" in url:
+            secid = request.url.params.get("secid", "")
+            if secid == "1.000300":
+                return httpx.Response(200, json={"data": {"f86": ts_close, "f117": 50e12, "f116": 66e12, "f85": 3.36e12}})
+            if secid == "0.159919":
+                return httpx.Response(200, json={"data": {"f86": ts_close, "f84": 20_000_000_000.0}})
+            return httpx.Response(200, json={"data": {"f86": ts_close, "f84": 10_000_000_000.0}})
+        if "query.sse.com.cn" in url:
+            if request.url.params.get("STAT_DATE") == "2026-12-01":
+                return httpx.Response(
+                    200,
+                    json={
+                        "result": [
+                            {"STAT_DATE": "2026-12-01", "SEC_CODE": "510300", "TOT_VOL": "5000000.0"},
+                            {"STAT_DATE": "2026-12-01", "SEC_CODE": "510310", "TOT_VOL": "3000000.0"},
+                            {"STAT_DATE": "2026-12-01", "SEC_CODE": "510330", "TOT_VOL": "2000000.0"},
+                        ]
+                    },
+                )
+            return httpx.Response(200, json={"result": []})
+        if "api.fund.eastmoney.com" in url:
+            return httpx.Response(
+                200,
+                json={
+                    "Data": {
+                        "LSJZList": [
+                            {"FSRQ": "2026-12-02", "DWJZ": "4.0", "LJJZ": "1.8"},
+                            {"FSRQ": "2026-12-01", "DWJZ": "4.0", "LJJZ": "1.8"},
+                        ]
+                    }
+                },
+            )
+        return httpx.Response(404)
+
+    with httpx.Client(transport=httpx.MockTransport(_handler)) as mock_cli:
+        res = refresh_csi300_etf_ratio_free(macro, lookback_days=5, client=mock_cli)
+
+    assert res["errors"] == {}
+    assert res["updated"]["CSI300_FLOAT_MV"] == 1
+    assert res["updated"]["SSE_ETF_SHARE"] == 3
+    assert res["updated"]["PUSH2_ETF_SHARE"] == 1
+    assert res["updated"]["ETF_NAV"] == 8
+
+    rep = macro.build_csi300_etf_ratio_report()
+    assert rep["ready"] is True
+    assert rep["summary"]["latest_date"] == "2026-12-02"
+    # Preserved existing pe_ttm=13.25 on 2026-12-02 while adding float_mv=50万亿!
+    assert rep["summary"]["latest_csi300_pe_ttm"] == 13.25
+    # (500 + 300 + 200 + 200 亿份) * 4.0 元 = 4800 亿 / 500000 亿 = 0.96%
+    assert rep["summary"]["latest_etf_total_mv_yi"] == 4800.0
+    assert rep["summary"]["latest_ratio_pct"] == 0.96
+
+
+
+
