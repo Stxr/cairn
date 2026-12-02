@@ -112,7 +112,7 @@ pnpm --dir web dev
 ### 🧪 量化实验室
 4. **单标的回测（Backtest Workbench）**
    - **缓存优先 + 缺失自动拉取**：本地有缓存时直接走 DuckDB 零 API 消耗；本地无缓存且开启「缓存缺失时自动拉取」（默认开启）时，后端自动通过统一 `DataSyncService`（支持 Longbridge HTTP 与 Tushare 自动路由）拉取落盘并无缝完成回测。
-   - **分组策略库**：涵盖**宏观资金流与经济周期策略**（`五维宏观全天候打分卡`，融合股债性价比 ERP + M1 3M 拐头 + 社融信用脉冲 + 300ETF 国家队资金/MA60 + CPI-PPI 剪刀差，严格次月公布日滞后防未来函数；以及 `300ETF 宏观资金流双引擎`，基于四大头部沪深300 ETF 占流通市值比 + 标的 MA60，支持 `0%/50%/100%` 分档仓位与纯脉冲模式）、**量价结合策略**（`VWAP 量价通道回归`、`VPA 量价动能突破`、`MFI 资金流量共振`）、**AI 融合策略**（`AI 量价资讯融合`，基于可插拔 `LLMProvider` 抽象，严格过滤 `published_at <= bar.timestamp` 防未来函数）以及**经典技术策略**（`EMA 双均线`、`ORB 开盘区间突破`、`RSI + 布林带`）。
+   - **分组策略库**：涵盖**宏观资金流与经济周期策略**（`五维宏观全天候打分卡`，融合股债性价比 ERP + M1 3M 拐头 + 社融信用脉冲 + 300ETF 国家队资金/MA60 + CPI-PPI 剪刀差，严格次月公布日滞后防未来函数；以及 `300ETF 宏观资金流双引擎`，基于四大头部沪深300 ETF 占流通市值比 + 标的 MA60，支持 `0%/50%/100%` 分档仓位与纯脉冲模式）、**量价与短线因子策略**（`隔夜-日内背离低吸`、`强势趋势回踩短线`、`高波防损耗快趋势`、`日内开盘动量（零隔夜）`、`VWAP 量价通道回归`、`VPA 量价动能突破`、`MFI 资金流量共振`，均附带目标研究标的与周期说明）、**AI 融合策略**（`AI 量价资讯融合`，基于可插拔 `LLMProvider` 抽象，严格过滤 `published_at <= bar.timestamp` 防未来函数）以及**经典技术策略**（`EMA 双均线`、`ORB 开盘区间突破`、`RSI + 布林带`）。
    - **专注单标的深度复盘**：默认 1 小时线 + 最近 1 年并支持暗色自定义起止日期；K 线主图自动叠加策略指标线（多副图独立分屏）与买卖点箭头；底部聚焦「完整回合」「成交流水」「长桥资讯」三视图联动，点击任意成交/回合行平滑定位 K 线。
 5. **多标的组合回测（Portfolio Backtest）**
    - 基于 `PortfolioBacktestEngine` 共享资金池引擎，支持自定义多只标的配比篮子（内置 `五维宏观全天候 50% 300 + 50% 创业板`、`50% 沪深300 + 50% 创业板双引擎`、`50% 沪深300 + 50% 科创50` 与 `均衡三剑客` 一键模板）、周期再平衡（如每 60 交易日）与空仓货基计息。
@@ -168,7 +168,8 @@ pnpm --dir web dev
 | `GET /api/ops/report` | 运维中心全量健康报告：常驻守护 `launchd KeepAlive`、4 路定时同步任务、Google Drive 备份、错误热点 Top 与近期任务执行记录 |
 | `GET /api/ops/gaps` / `POST /api/ops/repair-gaps` | 扫描本地 1m 分钟线缺口（盘中少根/断电空洞/整日缺失）并后台触发 Longbridge 精确区间补洞（15 次重试 + 飞书告警） |
 | `GET /api/ops/audit` | 量化数据质量哨兵：零联网扫描本地 Parquet 缓存与 SQLite 状态，发现未复权悬崖、OHLCV 逻辑倒挂/负值、单真理源违规、假成交额单位偏差与元数据漂移 |
-| `POST /api/ops/sync-daily` / `POST /api/ops/schedule` / `POST /api/ops/alert-test` | 后台触发 Longbridge 每日增量同步、一键安装/卸载 macOS `launchd` 定时任务与联调测试飞书运维告警卡片 |
+| `GET /api/ops/freshness` | 全库数据新鲜度巡检：零联网汇总三地 `1m`/`day` K 线与 `macro/` 宏观/ETF份额/净值/指数市值/行业/美股ETF 最新日期及滞后样本 |
+| `POST /api/ops/sync-daily` / `POST /api/ops/sync-macro` / `POST /api/ops/schedule` / `POST /api/ops/alert-test` | 后台触发每日 K 线+宏观增量同步、独立宏观/ETF/因子增量同步、一键安装/卸载 macOS `launchd` 定时任务与联调测试飞书运维告警卡片 |
 | `GET /api/news` | 拉取长桥个股资讯、社区热议与港/美/A 三地市场温度（180s TTL 缓存） |
 | `GET /api/jin10/status` / `POST /api/jin10/config` / `POST /api/jin10/test` | 查询金十数据 MCP 状态与北京时间单工具日配额账本（绝不回传明文 Token）、热更新配置与标准 MCP 协议连通测试 |
 | `GET /api/jin10/flash` / `GET /api/jin10/news` / `GET /api/jin10/news/{id}` / `GET /api/jin10/calendar` | 金十 7×24 快讯流/搜索、`cursor` 分页深度文章与正文阅读、本周全球宏观财经日历（支持星级/日期/关键词/待公布零额外配额本地筛选） |
@@ -177,7 +178,7 @@ pnpm --dir web dev
 | `POST /api/ai/config` | 持久化修改默认 AI Provider / 模型 / 推理思考档位至 `~/.cairn/.env` 并热生效（与 CLI `cairn ai config`、飞书 `/ai` 卡片同步） |
 | `POST /api/ai/analyze` | 综合 K 线量价特征 + 自动内置策略回测验证 + 长桥资讯与市场温度生成结构化 AI 研判报告并持久化落盘 |
 | `GET /api/ai/history` | 查询历史 AI 研判记录并结合本地缓存后续 K 线核算方向命中率、高置信度命中率与按模型准度统计 |
-| `GET /api/macro/csi300-etf-ratio` | 从本地 Parquet 宏观库计算头部 4 只沪深300 ETF 合并市值占沪深300当日流通市值比例日频序列与历史分位 |
+| `GET /api/macro/csi300-etf-ratio` | 从本地 Parquet 宏观库计算头部 4 只沪深300 ETF 合并市值占沪深300当日流通市值比例日频序列与历史分位；传 `refresh=true` 时先增量拉取最新 `000300.SH` 流通市值、四大 ETF 份额/净值与日线再重算 |
 | `POST /api/backtest/run` | 单标的完整回测（支持 `target_weight` 分档仓位、空仓计息与 `auto_sync=true` 缺失自动拉取） |
 | `POST /api/backtest/portfolio` | 多标的共享资金池组合回测（支持自定义配比篮子、周期再平衡、空仓货基计息与分标的归因/最新建议目标仓位） |
 | `POST /api/backtest/compare-strategies` | 单标的多策略横向对比择优（支持全选或自选策略列表、多指标排序，单次读盘零重复 IO） |

@@ -3135,6 +3135,155 @@ def factor_us_stocks_cmd(
         console.print(_render_table(f"弱势回避 Bottom-{snap.top_n}", snap.bottom_stocks))
 
 
+@factor_app.command("short-term")
+def factor_short_term_cmd(
+    market: str = typer.Option("US", "--market", "-m", help="目标市场: US（美股科技池）或 HK（港股高波池）"),
+    symbols: str | None = typer.Option(None, "--symbols", "-s", help="可选：自定义逗号分隔标的池（如 MU.US,SNDK.US,GOOGL.US）"),
+    top: int = typer.Option(10, "--top", "-n", min=1, max=30, help="展示前 N 只短线强共振与后 N 只过热回避标的"),
+    show_all: bool = typer.Option(False, "--all", help="展示全部候选标的完整排名"),
+    as_of: str | None = typer.Option(None, "--date", help="指定截止交易日（YYYYMMDD 或 YYYY-MM-DD）"),
+    as_json: bool = typer.Option(False, "--json", help="以 JSON 格式输出"),
+) -> None:
+    """输出美股科技/港股高波 3~5 日短线四因子打分面板（隔夜-日内背离 + 隔夜跳空吞没 + 趋势回踩 + 3日反转，零网络离线）。"""
+    from cairn.research.rotation_scores import score_short_term_factors
+
+    _, _, store, _, _ = _load_runtime()
+    sym_list = [s.strip().upper() for s in symbols.split(",") if s.strip()] if symbols else None
+    try:
+        snap = score_short_term_factors(
+            store,
+            market=market,
+            symbols=sym_list,
+            as_of_date=as_of,
+            top_n=top,
+        )
+    except ValueError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=1) from exc
+
+    if as_json:
+        typer.echo(json.dumps(snap.to_dict(), ensure_ascii=False, indent=2))
+        return
+
+    ccy = "$" if snap.market == "US" else "HK$"
+
+    def _render_table(title: str, rows: list[Any]) -> Table:
+        t = Table(title=title, show_lines=False)
+        t.add_column("#", justify="right", style="bold")
+        t.add_column("代码", style="cyan")
+        t.add_column("名称", style="bold")
+        t.add_column("短线得分", justify="right")
+        t.add_column("现价", justify="right")
+        t.add_column("5d隔夜-日内", justify="right")
+        t.add_column("1d隔夜-日内", justify="right")
+        t.add_column("3d涨跌", justify="right")
+        t.add_column("20d动量", justify="right")
+        t.add_column("20d年化波动", justify="right")
+        t.add_column("EMA20", justify="center")
+        for r in rows:
+            sc_style = "green" if r.score > 0.1 else ("red" if r.score < -0.1 else "white")
+            t.add_row(
+                str(r.rank),
+                r.symbol,
+                r.name,
+                f"[{sc_style}]{r.score:+.3f}[/{sc_style}]",
+                f"{ccy}{r.close:.2f}",
+                f"{r.on_minus_id_5d_pct:+.2f}%",
+                f"{r.gap_vs_id_1d_pct:+.2f}%",
+                f"{r.ret_3d_pct:+.2f}%",
+                f"{r.mom_20d_pct:+.1f}%",
+                f"{r.ann_vol_20d_pct:.1f}%",
+                "[green]↑[/green]" if r.above_ema20 else "[yellow]↓[/yellow]",
+            )
+        return t
+
+    console.print(
+        f"\n[bold cyan]{snap.market} 3~5日短线四因子打分面板[/bold cyan] · 截止 [bold]{snap.as_of_date}[/bold] · 共 {snap.total_stocks} 只标的"
+    )
+    if show_all:
+        console.print(_render_table(f"全部 {snap.market} 短线候选排名", snap.all_stocks))
+    else:
+        console.print(_render_table(f"短线强共振 Top-{snap.top_n}（隔夜-日内背离 + 趋势回踩 + 3日反转）", snap.top_stocks))
+        console.print(_render_table(f"短期过热回避 Bottom-{snap.top_n}", snap.bottom_stocks))
+
+
+@app.command("paper")
+def paper_ledger_cmd(
+    only_open: bool = typer.Option(False, "--open", help="仅显示当前仍有持仓的策略模拟仓位"),
+    trades: int = typer.Option(20, "--trades", "-n", min=1, max=200, help="展示最近 N 笔双写模拟成交记录"),
+    as_json: bool = typer.Option(False, "--json", help="以 JSON 格式输出"),
+) -> None:
+    """查看本地 SQLite 影子模拟盘账本（按策略隔离持仓、已实现盈亏、胜率与长桥模拟单映射）。"""
+    _, state_db, _, _, _ = _load_runtime()
+    positions = state_db.list_paper_positions(only_open=only_open)
+    recent_trades = state_db.list_paper_trades(limit=trades)
+    if as_json:
+        typer.echo(
+            json.dumps(
+                {"positions": positions, "recent_trades": recent_trades},
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return
+
+    pt = Table(title="Cairn 本地影子模拟盘（按策略隔离 · 与长桥模拟盘双写）", show_lines=False)
+    pt.add_column("策略", style="cyan")
+    pt.add_column("标的", style="bold")
+    pt.add_column("币种", justify="center")
+    pt.add_column("持仓股数", justify="right")
+    pt.add_column("成本均价", justify="right")
+    pt.add_column("已实现盈亏", justify="right")
+    pt.add_column("累计费用", justify="right")
+    pt.add_column("胜/负 (胜率)", justify="right")
+    for p in positions:
+        w, l = int(p["wins"]), int(p["losses"])
+        wr = f"{w}/{l} ({(w / (w + l) * 100.0):.0f}%)" if (w + l) > 0 else "0/0 (-)"
+        rp = float(p["realized_pnl"])
+        rp_style = "green" if rp > 0 else ("red" if rp < 0 else "white")
+        pt.add_row(
+            str(p["strategy"]),
+            str(p["symbol"]),
+            str(p["currency"]),
+            str(p["quantity"]),
+            f"{float(p['avg_cost']):.3f}" if int(p["quantity"]) > 0 else "-",
+            f"[{rp_style}]{rp:+.2f}[/{rp_style}]",
+            f"{float(p['total_fees']):.2f}",
+            wr,
+        )
+    console.print(pt if positions else "[dim]暂无本地模拟盘持仓记录（等待策略触发首个信号）。[/dim]")
+
+    if recent_trades:
+        tt = Table(title=f"最近 {len(recent_trades)} 笔双写模拟成交", show_lines=False)
+        tt.add_column("时间 (UTC)", style="dim")
+        tt.add_column("策略", style="cyan")
+        tt.add_column("标的", style="bold")
+        tt.add_column("方向", justify="center")
+        tt.add_column("数量", justify="right")
+        tt.add_column("价格", justify="right")
+        tt.add_column("费用", justify="right")
+        tt.add_column("本笔盈亏", justify="right")
+        tt.add_column("长桥单号 / 状态", style="dim")
+        for r in recent_trades:
+            sd = str(r["side"])
+            sd_s = f"[green]{sd}[/green]" if sd == "BUY" else f"[red]{sd}[/red]"
+            rp = r["realized_pnl"]
+            rp_s = f"{float(rp):+.2f} ({float(r['return_pct'] or 0.0):+.2f}%)" if rp is not None else "-"
+            bk = f"{r['broker_order_id'] or '-'} ({r['broker_status']})"
+            tt.add_row(
+                str(r["executed_at"])[:19],
+                str(r["strategy"]),
+                str(r["symbol"]),
+                sd_s,
+                str(r["quantity"]),
+                f"{float(r['fill_price']):.3f}",
+                f"{float(r['fees']):.2f}",
+                rp_s,
+                bk,
+            )
+        console.print(tt)
+
+
 @factor_app.command("sync-us")
 def factor_sync_us_cmd(
     scopes: str = typer.Option(

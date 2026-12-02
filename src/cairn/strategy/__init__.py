@@ -9,11 +9,15 @@ from cairn.strategy.builtins.ai_fusion import AiFusionStrategy
 from cairn.strategy.builtins.cross_asset_rotation import CrossAssetEtfRotationStrategy
 from cairn.strategy.builtins.ema_cross import EmaCrossStrategy
 from cairn.strategy.builtins.etf_flow_regime import EtfFlowRegimeStrategy
+from cairn.strategy.builtins.fast_trend_guard import FastTrendGuardStrategy
 from cairn.strategy.builtins.gold_macro_all_weather import GoldMacroAllWeatherStrategy
 from cairn.strategy.builtins.macro_all_weather import MacroAllWeatherStrategy
 from cairn.strategy.builtins.mfi_flow import MfiFlowStrategy
+from cairn.strategy.builtins.open_momentum_intraday import OpenMomentumIntradayStrategy
 from cairn.strategy.builtins.orb_breakout import OrbBreakoutStrategy
+from cairn.strategy.builtins.overnight_intraday_div import OvernightIntradayDivStrategy
 from cairn.strategy.builtins.rsi_reversion import RsiReversionStrategy
+from cairn.strategy.builtins.trend_pullback_swing import TrendPullbackSwingStrategy
 from cairn.strategy.builtins.us_macro_all_weather import UsMacroAllWeatherStrategy
 from cairn.strategy.builtins.vpa_breakout import VpaBreakoutStrategy
 from cairn.strategy.builtins.vwap_reversion import VwapReversionStrategy
@@ -25,7 +29,11 @@ STRATEGY_REGISTRY: dict[str, type[BaseStrategy]] = {
     "gold_macro_all_weather": GoldMacroAllWeatherStrategy,
     "cross_asset_rotation": CrossAssetEtfRotationStrategy,
     "etf_flow_regime": EtfFlowRegimeStrategy,
-    # Volume-Price (量价结合)
+    # Volume-Price & Short-Term Microstructure (量价结合与短线因子)
+    "overnight_intraday_div": OvernightIntradayDivStrategy,
+    "trend_pullback_swing": TrendPullbackSwingStrategy,
+    "fast_trend_guard": FastTrendGuardStrategy,
+    "open_momentum_intraday": OpenMomentumIntradayStrategy,
     "vwap_reversion": VwapReversionStrategy,
     "vpa_breakout": VpaBreakoutStrategy,
     "mfi_flow": MfiFlowStrategy,
@@ -44,6 +52,10 @@ _DISPLAY_ORDER = [
     "gold_macro_all_weather",
     "cross_asset_rotation",
     "etf_flow_regime",
+    "overnight_intraday_div",
+    "trend_pullback_swing",
+    "fast_trend_guard",
+    "open_momentum_intraday",
     "vwap_reversion",
     "vpa_breakout",
     "mfi_flow",

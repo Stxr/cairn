@@ -906,3 +906,245 @@ def score_us_stocks(
         bottom_stocks=list(reversed(rows[-eff_top:])),
         all_stocks=rows,
     )
+
+
+# =============================================================================
+# 4. Short-Term 4-Factor Cross-Sectional Scoring (US Tech & HK High-Vol)
+# =============================================================================
+
+DEFAULT_US_SHORT_TERM_EXCLUDE: frozenset[str] = frozenset(
+    {
+        "SPY.US", "QQQ.US", "DIA.US", "IWM.US", "SOXX.US", "TLT.US", "GLD.US",
+        "ABBV.US", "AMGN.US", "BA.US", "BAC.US", "BRK.B.US", "CAT.US", "COST.US",
+        "CVX.US", "DIS.US", "GE.US", "GS.US", "HD.US", "INSM.US", "JNJ.US",
+        "JPM.US", "KO.US", "LLY.US", "MA.US", "MCD.US", "MRK.US", "MRNA.US",
+        "PEP.US", "PG.US", "TMO.US", "UNH.US", "V.US", "WMT.US", "XOM.US",
+        "DUO.US",
+    }
+)
+
+DEFAULT_HK_SHORT_TERM_EXCLUDE: frozenset[str] = frozenset(
+    {
+        "HSI.HK", "HSCEI.HK", "HSTECH.HK",
+        "2800.HK", "2822.HK", "2828.HK", "2840.HK", "3110.HK",
+        "5.HK", "1.HK", "16.HK", "823.HK", "939.HK", "941.HK", "1288.HK", "1299.HK",
+        "1398.HK", "1658.HK", "2318.HK", "2328.HK", "2388.HK", "2628.HK", "3328.HK",
+        "3968.HK", "3988.HK", "386.HK", "857.HK", "883.HK", "1088.HK", "945.HK",
+        "6681.HK",
+    }
+)
+
+
+@dataclass(frozen=True)
+class ShortTermFactorRow:
+    rank: int
+    symbol: str
+    name: str
+    score: float
+    close: float
+    on_minus_id_5d_pct: float
+    gap_vs_id_1d_pct: float
+    ret_3d_pct: float
+    mom_20d_pct: float
+    ann_vol_20d_pct: float
+    above_ema20: bool
+    signal_tag: str  # "短线强共振" | "中性观察" | "短期过热回避"
+
+
+@dataclass(frozen=True)
+class ShortTermFactorSnapshot:
+    market: str
+    as_of_date: str
+    total_stocks: int
+    top_n: int
+    top_stocks: list[ShortTermFactorRow]
+    bottom_stocks: list[ShortTermFactorRow]
+    all_stocks: list[ShortTermFactorRow]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "market": self.market,
+            "as_of_date": self.as_of_date,
+            "total_stocks": self.total_stocks,
+            "top_n": self.top_n,
+            "top_stocks": [r.__dict__ for r in self.top_stocks],
+            "bottom_stocks": [r.__dict__ for r in self.bottom_stocks],
+            "all_stocks": [r.__dict__ for r in self.all_stocks],
+        }
+
+
+def score_short_term_factors(
+    market_store: Any,
+    *,
+    market: str = "US",
+    symbols: list[str] | None = None,
+    as_of_date: str | None = None,
+    top_n: int = 10,
+) -> ShortTermFactorSnapshot:
+    """Compute cross-sectional 3–5d short-term 4-factor score from MarketDataStore daily bars.
+
+    Composite (zero lookahead, rank-normalized in [-0.5, +0.5]):
+      0.35 * rank(on_minus_id_5d)   # 5d overnight minus intraday log return (institutional flow vs washout)
+      0.25 * rank(gap_vs_id_1d)     # today overnight minus intraday log return
+      0.25 * rank(trend_pullback)   # (mom_20d_skip3 - 2 * ret_3d) / ATR14%
+      0.15 * rank(-ret_3d)          # 3d short-term reversal
+    """
+    from cairn.core.models import AdjustMode, Period
+
+    mkt = market.upper().strip()
+    if mkt not in ("US", "HK"):
+        raise ValueError(f"Unsupported short-term scoring market '{market}'; expected US or HK.")
+
+    cutoff8 = as_of_date.replace("-", "").strip()[:8] if as_of_date else None
+    name_map: dict[str, str] = {}
+
+    if symbols:
+        target_syms = [s.upper().strip() for s in symbols if s.strip()]
+    else:
+        exclude = DEFAULT_US_SHORT_TERM_EXCLUDE if mkt == "US" else DEFAULT_HK_SHORT_TERM_EXCLUDE
+        cov_rows = market_store.state_db.list_sync_coverage()
+        seen: set[str] = set()
+        target_syms = []
+        suffix = f".{mkt}"
+        for row in cov_rows:
+            sym = str(row.get("symbol", "")).upper()
+            if row.get("period") != "day" or not sym.endswith(suffix):
+                continue
+            if sym.startswith(".") or sym in exclude or sym in seen:
+                continue
+            seen.add(sym)
+            target_syms.append(sym)
+        target_syms.sort()
+
+    # Load friendly display names from symbol_catalog when available
+    try:
+        with market_store.state_db._connect() as conn:  # noqa: SLF001
+            for sym_r, zh_r, en_r in conn.execute(
+                "SELECT symbol, name_zh, name_en FROM symbol_catalog WHERE market = ?",
+                (mkt,),
+            ).fetchall():
+                nm = str(zh_r or "").strip() or str(en_r or "").strip()
+                if nm:
+                    name_map[str(sym_r).upper()] = nm
+    except Exception:
+        pass
+
+    raw_rows: list[dict[str, Any]] = []
+    eps = 1e-9
+    for sym in target_syms:
+        df = market_store.load_bars_df(sym, Period.DAY, adjust=AdjustMode.FORWARD)
+        if df.is_empty():
+            continue
+        df = (
+            df.sort("timestamp")
+            .with_columns(pl.col("timestamp").dt.strftime("%Y%m%d").alias("trade_date"))
+            .unique(subset=["trade_date"], keep="last")
+            .sort("trade_date")
+        )
+        if cutoff8:
+            df = df.filter(pl.col("trade_date") <= cutoff8)
+        if df.height < 25:
+            continue
+
+        tail = df.tail(30)
+        dates = tail["trade_date"].to_list()
+        o = tail["open"].to_list()
+        h = tail["high"].to_list()
+        lo = tail["low"].to_list()
+        c = tail["close"].to_list()
+        if len(c) < 22 or any(v is None or v <= 0 for v in (c[-1], c[-4], c[-21], o[-1])):
+            continue
+
+        on5 = sum(math.log(max(o[i], eps) / max(c[i - 1], eps)) for i in range(-5, 0))
+        id5 = sum(math.log(max(c[i], eps) / max(o[i], eps)) for i in range(-5, 0))
+        on_minus_id_5d = on5 - id5
+        gap_vs_id_1d = math.log(max(o[-1], eps) / max(c[-2], eps)) - math.log(max(c[-1], eps) / max(o[-1], eps))
+        ret_3d = c[-1] / c[-4] - 1.0
+        mom_20_skip3 = c[-4] / c[-21] - 1.0
+        mom_20d = c[-1] / c[-21] - 1.0
+        atr14 = sum(
+            max(h[i] - lo[i], abs(h[i] - c[i - 1]), abs(lo[i] - c[i - 1])) / max(c[i - 1], eps)
+            for i in range(-14, 0)
+        ) / 14.0
+        trend_pullback = (mom_20_skip3 - 2.0 * ret_3d) / max(atr14, 0.005)
+
+        rets_20 = [c[i] / max(c[i - 1], eps) - 1.0 for i in range(-20, 0)]
+        mu20 = sum(rets_20) / len(rets_20)
+        ann_vol_20 = math.sqrt(sum((r - mu20) ** 2 for r in rets_20) / len(rets_20)) * math.sqrt(252.0)
+
+        # EMA20 check
+        alpha = 2.0 / 21.0
+        ema20 = c[0]
+        for px in c[1:]:
+            ema20 = alpha * px + (1.0 - alpha) * ema20
+
+        raw_rows.append(
+            {
+                "symbol": sym,
+                "trade_date": str(dates[-1]),
+                "close": float(c[-1]),
+                "on_minus_id_5d": on_minus_id_5d,
+                "gap_vs_id_1d": gap_vs_id_1d,
+                "trend_pullback": trend_pullback,
+                "rev_3d": -ret_3d,
+                "ret_3d": ret_3d,
+                "mom_20d": mom_20d,
+                "ann_vol_20": ann_vol_20,
+                "above_ema20": bool(c[-1] >= ema20),
+            }
+        )
+
+    if len(raw_rows) < 3:
+        raise ValueError(f"{mkt} 市场具备 25 日以上缓存日线的短线候选标的不足 3 只，请先运行 `cairn sync`。")
+
+    pdf = pl.DataFrame(raw_rows)
+
+    def _rn(col: str) -> pl.Expr:
+        r = pl.col(col).rank(method="average")
+        n = pl.len()
+        return pl.when(n > 1).then((r - 1.0) / (n - 1.0) - 0.5).otherwise(0.0)
+
+    scored = pdf.with_columns(
+        (
+            0.35 * _rn("on_minus_id_5d")
+            + 0.25 * _rn("gap_vs_id_1d")
+            + 0.25 * _rn("trend_pullback")
+            + 0.15 * _rn("rev_3d")
+        ).alias("score")
+    ).sort("score", descending=True)
+
+    latest_date = str(scored["trade_date"].max())
+    iso_date = f"{latest_date[:4]}-{latest_date[4:6]}-{latest_date[6:8]}" if len(latest_date) == 8 else latest_date
+    n_total = scored.height
+    eff_top = max(1, min(top_n, n_total))
+
+    rows: list[ShortTermFactorRow] = []
+    for idx, r in enumerate(scored.iter_rows(named=True), start=1):
+        sym = str(r["symbol"])
+        tag = "短线强共振" if idx <= eff_top else ("短期过热回避" if idx > n_total - eff_top else "中性观察")
+        rows.append(
+            ShortTermFactorRow(
+                rank=idx,
+                symbol=sym,
+                name=name_map.get(sym, sym.partition(".")[0]),
+                score=round(float(r["score"]), 3),
+                close=round(float(r["close"]), 2),
+                on_minus_id_5d_pct=round(float(r["on_minus_id_5d"]) * 100.0, 2),
+                gap_vs_id_1d_pct=round(float(r["gap_vs_id_1d"]) * 100.0, 2),
+                ret_3d_pct=round(float(r["ret_3d"]) * 100.0, 2),
+                mom_20d_pct=round(float(r["mom_20d"]) * 100.0, 2),
+                ann_vol_20d_pct=round(float(r["ann_vol_20"]) * 100.0, 1),
+                above_ema20=bool(r["above_ema20"]),
+                signal_tag=tag,
+            )
+        )
+
+    return ShortTermFactorSnapshot(
+        market=mkt,
+        as_of_date=iso_date,
+        total_stocks=n_total,
+        top_n=eff_top,
+        top_stocks=rows[:eff_top],
+        bottom_stocks=list(reversed(rows[-eff_top:])),
+        all_stocks=rows,
+    )

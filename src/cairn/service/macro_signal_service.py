@@ -24,7 +24,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from cairn.core.models import AdjustMode, Market, Period, Signal, SignalSide, TradeSessionFilter
+from cairn.core.models import AdjustMode, Market, Period, Position, Signal, SignalSide, TradeSessionFilter
 from cairn.data.cn_macro_free import refresh_cn_macro_free
 from cairn.data.quota import StateDatabase
 from cairn.data.storage import MARKET_TIMEZONES, MarketDataStore
@@ -78,9 +78,13 @@ def evaluate_macro_strategy_symbol(
         }
 
     ctx = StrategyContext(max_history=600, record_indicators=True)
-    ctx.state[stype] = macro_bundle
-    if stype == "gold_macro_all_weather":
-        ctx.state["us_macro_all_weather"] = macro_bundle
+    is_macro_strat = stype in SUPPORTED_DAILY_MACRO_STRATEGIES
+    if is_macro_strat:
+        ctx.state[stype] = macro_bundle
+        if stype == "gold_macro_all_weather":
+            ctx.state["us_macro_all_weather"] = macro_bundle
+    pos = Position(symbol=sym, market=Market.from_symbol(sym), quantity=0, available_quantity=0)
+    ctx.positions[sym] = pos
     strat = create_strategy(stype, name=stype, params=params or {})
     strat.on_init(ctx)
 
@@ -95,6 +99,15 @@ def evaluate_macro_strategy_symbol(
             all_signals.extend(emitted)
             if idx == len(bars) - 1:
                 latest_bar_signals = emitted
+            if not is_macro_strat:
+                last_em = emitted[-1]
+                if last_em.side == SignalSide.BUY:
+                    pos.quantity = 100
+                    pos.available_quantity = 100
+                    pos.avg_cost = bar.close
+                elif last_em.side == SignalSide.SELL:
+                    pos.quantity = 0
+                    pos.available_quantity = 0
 
     latest_bar = bars[-1]
     latest_date = latest_bar.timestamp.astimezone(tz).strftime("%Y-%m-%d")
@@ -104,8 +117,11 @@ def evaluate_macro_strategy_symbol(
         "us_macro_all_weather": f"_us_macro_aw_state:{stype}:{sym}",
         "gold_macro_all_weather": f"_gold_macro_aw_state:{stype}:{sym}",
     }
-    st = ctx.state.get(state_prefix_map.get(stype, "")) or {}
-    cur_weight_pct = round(float(st.get("last_weight", 0.0)) * 100.0, 1)
+    if is_macro_strat:
+        st = ctx.state.get(state_prefix_map.get(stype, "")) or {}
+        cur_weight_pct = round(float(st.get("last_weight", 0.0)) * 100.0, 1)
+    else:
+        cur_weight_pct = 100.0 if pos.quantity > 0 else 0.0
     latest_ind = {
         k: round(points[-1][1], 4)
         for k, points in ctx.get_indicator_series().items()
@@ -201,7 +217,10 @@ class MacroSignalService:
             r
             for r in rows
             if r.get("enabled")
-            and str(r.get("type") or "").lower() in SUPPORTED_DAILY_MACRO_STRATEGIES
+            and (
+                str(r.get("type") or "").lower() in SUPPORTED_DAILY_MACRO_STRATEGIES
+                or str(r.get("period") or "").lower() == Period.DAY.value
+            )
             and r.get("symbols")
         ]
 
@@ -247,8 +266,6 @@ class MacroSignalService:
         jobs: list[tuple[str, str, dict[str, Any], bool, list[str] | None]] = []
         if symbols:
             eff_stype = (strategy_type or "macro_all_weather").lower().strip()
-            if eff_stype not in SUPPORTED_DAILY_MACRO_STRATEGIES:
-                eff_stype = "macro_all_weather"
             eff_buy_only_default = bool(s.cairn_macro_buy_only) if buy_only is None else bool(buy_only)
             for raw in symbols:
                 clean = raw.strip().upper()
@@ -387,6 +404,37 @@ class MacroSignalService:
         dispatched_map: dict[str, str] = state.setdefault("dispatched", {})
         dispatcher = self.runtime_manager.build_dispatcher() if notify else None
 
+        # Optional isolated PAPER order execution for non-CN D1 signals when CAIRN_EXECUTION_MODE=paper & token auth
+        paper_order_mgr = None
+        if (
+            s.cairn_execution_mode.value == "paper"
+            and s.cairn_auth_mode.lower().strip() == "token"
+            and s.longbridge_app_key
+            and s.longbridge_app_secret
+            and s.longbridge_access_token
+        ):
+            try:
+                from longbridge.openapi import AsyncTradeContext
+
+                from cairn.core.models import ExecutionMode
+                from cairn.execution.oms import OrderManager
+                from cairn.execution.risk import RiskManager
+
+                paper_cfg, _ = await self.runtime_manager.auth_service.build_http_sdk_config(
+                    execution_mode=ExecutionMode.PAPER,
+                    allow_interactive_oauth=False,
+                )
+                paper_tctx = AsyncTradeContext.create(paper_cfg, loop_=asyncio.get_running_loop())
+                paper_order_mgr = OrderManager(
+                    mode=ExecutionMode.PAPER,
+                    risk_manager=RiskManager(),
+                    state_db=self.state_db,
+                    trade_ctx=paper_tctx,
+                )
+                await paper_order_mgr.verify_paper_channel()
+            except Exception:
+                paper_order_mgr = None
+
         results_summary: list[dict[str, Any]] = []
         sent_count = 0
 
@@ -456,6 +504,11 @@ class MacroSignalService:
                             dispatched_outcomes = await dispatcher.dispatch_message(msg, force=True)
                             if not is_snapshot:
                                 dispatched_map[state_key] = dedup_key
+                                if paper_order_mgr is not None and Market.from_symbol(sym) != Market.CN:
+                                    try:
+                                        eval_res["paper_order"] = await paper_order_mgr.submit_signal(signal_to_send)
+                                    except Exception as exc:
+                                        eval_res["paper_order"] = {"accepted": False, "status": "ERROR", "reason": str(exc)}
                             sent_count += 1
 
             eval_res["sync"] = sync_reports.get(sym, "skipped")

@@ -607,7 +607,7 @@ def test_ai_auto_backtest_verification_and_forward_accuracy_history(tmp_path: Pa
     bt = run_strategy_backtest_benchmark("700.HK", Period.MIN_1, bars_phase1)
     assert bt["bars_count"] == 120
     assert bt["skipped_reason"] is None
-    assert len(bt["strategies"]) == 6
+    assert len(bt["strategies"]) == 10
     assert bt["strategies"][0]["rank"] == 1
     assert bt["best_strategy"] == bt["strategies"][0]["strategy_type"]
 
@@ -683,7 +683,7 @@ def test_ai_auto_backtest_verification_and_forward_accuracy_history(tmp_path: Pa
     ad = r.json()
     assert ad["analysis_id"]
     assert ad["backtest_verification"] is not None
-    assert len(ad["backtest_verification"]["strategies"]) == 6
+    assert len(ad["backtest_verification"]["strategies"]) == 10
     assert ad["backtest_verification"]["recommended_strategy_metrics"]["strategy_type"] == "vpa_breakout"
     assert captured_prompts and "本地内置策略自动回测验证" in captured_prompts[0]
 

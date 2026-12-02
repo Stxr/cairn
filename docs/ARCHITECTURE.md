@@ -89,9 +89,9 @@ cairn/
 │   ├── core/                   # models.py (Bar/Signal/OrderIntent), config.py, errors.py (领域异常)
 │   ├── broker/                 # auth.py (OAuth/Token, 双向时区转换, 模拟盘守卫)
 │   ├── data/                   # quota.py (SQLite WAL + 双限流 + provider_daily_quota + symbol_catalog), catalog.py (三地目录同步/在线兜底), storage.py (Parquet+DuckDB), syncer.py, cn_macro_free.py (免费中国宏观刷新), us_macro_free.py (免费 FRED + 美联储 FOMC 官方声明刷新与美债双源兜底), jin10_mcp.py (标准 MCP Streamable HTTP 2025-11-25 零依赖客户端), tushare.py (零依赖 HTTP 客户端 + MacroDataStore + US/HK 拆股拼接校准与美股研究归档)
-│   ├── strategy/               # base.py + builtins/{macro_all_weather(中国五维全天候), us_macro_all_weather(美股五维利率全天候), gold_macro_all_weather(黄金五维宏观+Decision全天候), cross_asset_rotation(跨资产ETF抗溢价轮动), etf_flow_regime, vwap_reversion, vpa_breakout, mfi_flow, ai_fusion, ema_cross, rsi_reversion, orb_breakout}.py
-│   ├── backtest/               # market_rules.py, engine.py (含 target_weight 分仓), portfolio.py (多标的共享资金池与动态横截面轮动引擎), metrics.py, grid.py (参数网格寻优)
-│   ├── research/               # factor_lab.py (轻量 Polars 因子评估器与 RD-Agent 式量化防火墙), rotation_scores.py (申万 31 行业、跨资产 ETF、美股五维宏观、美股跨资产 ETF 与美股四维正交多因子离线打分)
+│   ├── strategy/               # base.py + builtins/{macro_all_weather(中国五维全天候), us_macro_all_weather(美股五维利率全天候), gold_macro_all_weather(黄金五维宏观+Decision全天候), cross_asset_rotation(跨资产ETF抗溢价轮动), etf_flow_regime, overnight_intraday_div(隔夜-日内背离低吸), trend_pullback_swing(强势趋势回踩短线), fast_trend_guard(高波防损耗快趋势), open_momentum_intraday(日内开盘动量零隔夜), vwap_reversion, vpa_breakout, mfi_flow, ai_fusion, ema_cross, rsi_reversion, orb_breakout}.py
+│   ├── backtest/               # market_rules.py (含 A 股与港股 ETF/L&I 杠杆产品免印花税规则), engine.py (含 target_weight 分仓), portfolio.py (多标的共享资金池与动态横截面轮动引擎), metrics.py, grid.py (参数网格寻优)
+│   ├── research/               # factor_lab.py (轻量 Polars 因子评估器与 RD-Agent 式量化防火墙), rotation_scores.py (申万 31 行业、跨资产 ETF、美股五维宏观、美股跨资产 ETF、美股四维正交多因子与美/港股 3~5 日短线四因子离线打分)
 │   ├── notify/                 # cards.py (Card 2.0 卡片/原生表格), slash_commands.py (斜杠命令清单与 v7 同步器), dispatcher.py, lark_bot.py (lark-oapi + WS)
 │   ├── execution/              # risk.py (A股硬禁/美股合规), oms.py (幂等下单/TradePush)
 │   ├── live/                   # quote_hub.py (单 WS 预热/实盘落盘/A股延迟告警), daemon.py (后台 start/stop/restart)
@@ -198,5 +198,5 @@ flowchart TB
 | **成交量口径转换** | SDK 返回**手** → 入库自动 `×100` 转为**股** | 原值即**股** | 原值即**股** |
 | **涨跌停限制** | 主板 ±10%，创业板（300/301）/科创板（688）±20% | 无 | 无 |
 | **扩展时段** | 无 | 无 | 盘前/盘后/夜盘（US LV1 免费包含） |
-| **默认回测费率模型** | 佣金万 2.5（最低 ¥5）+ 卖出印花税 0.05% | 佣金万 3 + 双边印花税 0.1% + 平台费 HK$15/笔 | 零佣 + 平台费 $0.0049/股（最低 $0.99） |
+| **默认回测费率模型** | 佣金万 2.5（最低 ¥5）+ 卖出印花税 0.05%（ETF 免征） | 佣金万 3 + 双边印花税 0.1%（ETF / 72xx·75xx·77xx 杠杆反向 ETP 免征）+ 平台费 HK$15/笔 | 零佣 + 平台费 $0.0049/股（最低 $0.99） |
 | **自动下单权限** | **硬锁定禁止（`SIGNAL_ONLY`）** | 支持（默认 `SIGNAL_ONLY`，按需切换） | 支持（非常规时段禁 `MO`，碎股强制 `RTH_ONLY`） |

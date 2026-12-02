@@ -48,6 +48,32 @@ class MarketRule:
         return price * (1.0 - factor)
 
 
+def _is_hk_etf_or_etp(symbol: str) -> bool:
+    """Return True for HKEX ETFs and Leveraged/Inverse ETPs exempt from HK stamp duty.
+
+    HKEX waived stamp duty on all ETFs & L&I products (effective Feb 2015):
+      - HKD ETFs: 2800-2849, 3000-3199, 3400-3499
+      - HKD Leveraged & Inverse ETPs (incl. single-stock 2x like 7709.HK / 7747.HK):
+        7200-7299, 7300-7399, 7500-7599, 7700-7799
+      - RMB dual-counter ETFs / ETPs: 82800-83499, 87200-87799
+    """
+    sym_up = symbol.upper().strip()
+    code, _, suffix = sym_up.partition(".")
+    if suffix != "HK" or not code.isdigit():
+        return False
+    num = int(code)
+    return (
+        2800 <= num <= 2849
+        or 3000 <= num <= 3199
+        or 3400 <= num <= 3499
+        or 7200 <= num <= 7399
+        or 7500 <= num <= 7599
+        or 7700 <= num <= 7799
+        or 82800 <= num <= 83499
+        or 87200 <= num <= 87799
+    )
+
+
 def get_market_rule(market: Market, symbol: str = "", slippage_bps: float = 2.0) -> MarketRule:
     if market == Market.CN:
         # ChiNext (300/301), STAR (688), and STAR ETFs (588) have 20% daily limit; main board 10%.
@@ -74,6 +100,7 @@ def get_market_rule(market: Market, symbol: str = "", slippage_bps: float = 2.0)
         )
 
     if market == Market.HK:
+        is_etf = _is_hk_etf_or_etp(symbol)
         return MarketRule(
             market=Market.HK,
             t_plus_one=False,
@@ -81,8 +108,8 @@ def get_market_rule(market: Market, symbol: str = "", slippage_bps: float = 2.0)
             slippage_bps=slippage_bps,
             commission_rate=0.0003,
             min_commission=0.0,
-            sell_stamp_duty_rate=0.001,  # HK stamp duty 0.1% both sides
-            buy_stamp_duty_rate=0.001,
+            sell_stamp_duty_rate=0.0 if is_etf else 0.001,  # HKEX ETFs/L&I ETPs exempt; stocks 0.1%
+            buy_stamp_duty_rate=0.0 if is_etf else 0.001,
             platform_fee_per_order=15.0,  # Longbridge HK platform fee 15 HKD/order
             platform_fee_per_share=0.0,
             min_platform_fee=0.0,

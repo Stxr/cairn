@@ -898,6 +898,8 @@ class RuntimeManager:
                         state_db=self.state_db,
                         trade_ctx=tctx,
                     )
+                    if mode == ExecutionMode.PAPER:
+                        await order_mgr.verify_paper_channel()
                     await order_mgr.start_trade_push()
                 else:
                     order_mgr = OrderManager(
@@ -1063,6 +1065,8 @@ class RuntimeManager:
                 if stype not in bundles:
                     if stype == "macro_all_weather":
                         bundles[stype] = await asyncio.to_thread(macro_store.get_macro_all_weather_bundle)
+                    elif stype == "etf_flow_regime":
+                        bundles[stype] = await asyncio.to_thread(macro_store.get_csi300_ratio_series_map)
                     elif stype == "us_macro_all_weather":
                         bundles[stype] = await asyncio.to_thread(macro_store.get_us_macro_bundle)
                     elif stype == "gold_macro_all_weather":

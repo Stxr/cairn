@@ -10,6 +10,7 @@ from cairn.core.models import Market, OrderIntent
 @dataclass
 class RiskConfig:
     max_order_notional: float = 10_000.0
+    max_order_notional_hkd: float = 80_000.0
     max_orders_per_day: int = 20
     max_daily_loss_pct: float = 3.0
 
@@ -62,10 +63,15 @@ class RiskManager:
         price = intent.price or ref_price
         if price is not None and price > 0:
             notional = intent.quantity * price
-            if notional > self.config.max_order_notional:
+            cap = (
+                self.config.max_order_notional_hkd
+                if intent.market == Market.HK
+                else self.config.max_order_notional
+            )
+            if notional > cap:
                 return RiskDecision(
                     False,
-                    f"单笔金额 {notional:.2f} 超过风控上限 {self.config.max_order_notional:.2f}",
+                    f"单笔金额 {notional:.2f} 超过风控上限 {cap:.2f}",
                 )
 
         return RiskDecision(True, "OK")

@@ -336,10 +336,30 @@ class QuoteHub:
                     self.order_manager is not None
                     and self.order_manager.mode != ExecutionMode.SIGNAL_ONLY
                 ):
-                    # OrderManager internally hard-blocks CN and enforces risk guardrails
-                    self.console.print(
-                        f"[dim]信号 {sig.signal_id} 已记录（执行模式: {self.order_manager.mode.value}）[/dim]"
-                    )
+                    try:
+                        order_res = await self.order_manager.submit_signal(sig)
+                        status_s = str(order_res.get("status", "UNKNOWN"))
+                        oid = order_res.get("order_id") or ""
+                        oqty = order_res.get("quantity") or 0
+                        msg_s = (
+                            f"[{self.order_manager.mode.value.upper()}] {sig.side.value} {sig.symbol} "
+                            f"x{oqty} -> {status_s}"
+                            + (f" (order_id={oid})" if oid else f" ({order_res.get('reason', '')})")
+                        )
+                        self.console.print(f"[cyan]{msg_s}[/cyan]")
+                        self._emit_event(
+                            "order",
+                            msg_s,
+                            symbol=sig.symbol,
+                            side=sig.side.value,
+                            strategy=sig.strategy,
+                            status=status_s,
+                            order_id=oid,
+                        )
+                    except Exception as exc:
+                        err_msg = f"自动委托失败 ({sig.symbol} {sig.side.value}): {exc}"
+                        self.console.print(f"[bold red]{err_msg}[/bold red]")
+                        self._emit_event("warning", err_msg, symbol=sig.symbol, strategy=sig.strategy)
         return True
 
     async def _handle_candlestick_push(self, symbol: str, event: PushCandlestick) -> None:

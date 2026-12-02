@@ -192,6 +192,41 @@ class StateDatabase:
                     last_called_at TEXT NOT NULL,
                     PRIMARY KEY (provider, tool_name, day_cst)
                 );
+
+                CREATE TABLE IF NOT EXISTS paper_positions (
+                    strategy TEXT NOT NULL,
+                    symbol TEXT NOT NULL,
+                    market TEXT NOT NULL,
+                    currency TEXT NOT NULL DEFAULT 'USD',
+                    quantity INTEGER NOT NULL DEFAULT 0,
+                    avg_cost REAL NOT NULL DEFAULT 0.0,
+                    entry_ts TEXT,
+                    last_price REAL NOT NULL DEFAULT 0.0,
+                    realized_pnl REAL NOT NULL DEFAULT 0.0,
+                    total_fees REAL NOT NULL DEFAULT 0.0,
+                    wins INTEGER NOT NULL DEFAULT 0,
+                    losses INTEGER NOT NULL DEFAULT 0,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (strategy, symbol)
+                );
+
+                CREATE TABLE IF NOT EXISTS paper_trades (
+                    trade_id TEXT PRIMARY KEY,
+                    strategy TEXT NOT NULL,
+                    symbol TEXT NOT NULL,
+                    market TEXT NOT NULL,
+                    currency TEXT NOT NULL DEFAULT 'USD',
+                    side TEXT NOT NULL,
+                    quantity INTEGER NOT NULL,
+                    fill_price REAL NOT NULL,
+                    fees REAL NOT NULL DEFAULT 0.0,
+                    realized_pnl REAL,
+                    return_pct REAL,
+                    broker_order_id TEXT,
+                    broker_status TEXT NOT NULL DEFAULT '',
+                    reason TEXT NOT NULL DEFAULT '',
+                    executed_at TEXT NOT NULL
+                );
                 """
             )
 
@@ -1256,6 +1291,212 @@ class StateDatabase:
                 (key, 1 if enabled else 0, now_iso),
             )
         return self.get_channel_prefs()
+
+    # --- Local Shadow Paper Trading Ledger (Dual-Write alongside Longbridge Paper Account) ---
+
+    def get_paper_position(self, strategy: str, symbol: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT strategy, symbol, market, currency, quantity, avg_cost, entry_ts,
+                       last_price, realized_pnl, total_fees, wins, losses, updated_at
+                FROM paper_positions
+                WHERE strategy = ? AND symbol = ?
+                """,
+                (strategy.strip(), symbol.upper().strip()),
+            ).fetchone()
+        return dict(row) if row is not None else None
+
+    def record_paper_ledger_trade(
+        self,
+        *,
+        trade_id: str,
+        strategy: str,
+        symbol: str,
+        market: str,
+        currency: str,
+        side: str,
+        quantity: int,
+        fill_price: float,
+        fees: float = 0.0,
+        broker_order_id: str | None = None,
+        broker_status: str = "",
+        reason: str = "",
+        executed_at: str | None = None,
+    ) -> dict[str, Any]:
+        """Atomically & idempotently record one dual-written paper trade and update strategy position/PnL."""
+        strat = strategy.strip()
+        sym = symbol.upper().strip()
+        mkt = market.upper().strip()
+        side_up = side.upper().strip()
+        now_iso = executed_at or datetime.now(timezone.utc).isoformat()
+        qty = max(int(quantity), 0)
+        px = float(fill_price)
+        fee = max(float(fees), 0.0)
+
+        with self._connect() as conn:
+            exists = conn.execute(
+                "SELECT trade_id, realized_pnl, return_pct FROM paper_trades WHERE trade_id = ?",
+                (trade_id,),
+            ).fetchone()
+            if exists is not None:
+                return {
+                    "recorded": False,
+                    "duplicate": True,
+                    "trade_id": trade_id,
+                    "realized_pnl": exists["realized_pnl"],
+                    "return_pct": exists["return_pct"],
+                }
+
+            pos = conn.execute(
+                """
+                SELECT quantity, avg_cost, entry_ts, realized_pnl, total_fees, wins, losses
+                FROM paper_positions
+                WHERE strategy = ? AND symbol = ?
+                """,
+                (strat, sym),
+            ).fetchone()
+            cur_qty = int(pos["quantity"]) if pos else 0
+            cur_avg = float(pos["avg_cost"]) if pos else 0.0
+            cur_entry_ts = str(pos["entry_ts"]) if (pos and pos["entry_ts"]) else None
+            cur_rpnl = float(pos["realized_pnl"]) if pos else 0.0
+            cur_fees = float(pos["total_fees"]) if pos else 0.0
+            cur_wins = int(pos["wins"]) if pos else 0
+            cur_losses = int(pos["losses"]) if pos else 0
+
+            trade_rpnl: float | None = None
+            trade_ret_pct: float | None = None
+
+            if side_up == "BUY":
+                if qty <= 0:
+                    return {"recorded": False, "reason": "qty_zero"}
+                new_qty = cur_qty + qty
+                new_cost = ((cur_qty * cur_avg) + (qty * px + fee)) / new_qty if new_qty > 0 else 0.0
+                new_entry_ts = cur_entry_ts or now_iso
+                new_rpnl = cur_rpnl
+                new_wins, new_losses = cur_wins, cur_losses
+            else:
+                sell_qty = min(qty, cur_qty) if cur_qty > 0 else 0
+                if sell_qty <= 0:
+                    return {"recorded": False, "reason": "no_local_position"}
+                qty = sell_qty
+                cost_basis = sell_qty * cur_avg
+                proceeds = sell_qty * px - fee
+                trade_rpnl = round(proceeds - cost_basis, 4)
+                trade_ret_pct = round((trade_rpnl / cost_basis) * 100.0, 3) if cost_basis > 0 else 0.0
+                new_qty = cur_qty - sell_qty
+                new_cost = cur_avg if new_qty > 0 else 0.0
+                new_entry_ts = cur_entry_ts if new_qty > 0 else None
+                new_rpnl = round(cur_rpnl + trade_rpnl, 4)
+                new_wins = cur_wins + (1 if trade_rpnl > 0 else 0)
+                new_losses = cur_losses + (1 if trade_rpnl <= 0 else 0)
+
+            new_fees = round(cur_fees + fee, 4)
+            conn.execute(
+                """
+                INSERT INTO paper_positions (
+                    strategy, symbol, market, currency, quantity, avg_cost, entry_ts,
+                    last_price, realized_pnl, total_fees, wins, losses, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(strategy, symbol) DO UPDATE SET
+                    quantity = excluded.quantity,
+                    avg_cost = excluded.avg_cost,
+                    entry_ts = excluded.entry_ts,
+                    last_price = excluded.last_price,
+                    realized_pnl = excluded.realized_pnl,
+                    total_fees = excluded.total_fees,
+                    wins = excluded.wins,
+                    losses = excluded.losses,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    strat,
+                    sym,
+                    mkt,
+                    currency.upper(),
+                    new_qty,
+                    round(new_cost, 6),
+                    new_entry_ts,
+                    round(px, 6),
+                    new_rpnl,
+                    new_fees,
+                    new_wins,
+                    new_losses,
+                    now_iso,
+                ),
+            )
+            conn.execute(
+                """
+                INSERT INTO paper_trades (
+                    trade_id, strategy, symbol, market, currency, side, quantity, fill_price,
+                    fees, realized_pnl, return_pct, broker_order_id, broker_status, reason, executed_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    trade_id,
+                    strat,
+                    sym,
+                    mkt,
+                    currency.upper(),
+                    side_up,
+                    qty,
+                    round(px, 6),
+                    round(fee, 4),
+                    trade_rpnl,
+                    trade_ret_pct,
+                    broker_order_id,
+                    broker_status,
+                    reason,
+                    now_iso,
+                ),
+            )
+
+        return {
+            "recorded": True,
+            "duplicate": False,
+            "trade_id": trade_id,
+            "quantity": qty,
+            "fill_price": round(px, 4),
+            "fees": round(fee, 4),
+            "realized_pnl": trade_rpnl,
+            "return_pct": trade_ret_pct,
+            "position_qty_after": new_qty,
+        }
+
+    def list_paper_positions(self, *, only_open: bool = False) -> list[dict[str, Any]]:
+        where = "WHERE quantity > 0" if only_open else ""
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT strategy, symbol, market, currency, quantity, avg_cost, entry_ts,
+                       last_price, realized_pnl, total_fees, wins, losses, updated_at
+                FROM paper_positions
+                {where}
+                ORDER BY (quantity > 0) DESC, updated_at DESC
+                """
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def list_paper_trades(self, limit: int = 50, strategy: str | None = None) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            if strategy:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM paper_trades
+                    WHERE strategy = ?
+                    ORDER BY executed_at DESC
+                    LIMIT ?
+                    """,
+                    (strategy.strip(), limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM paper_trades ORDER BY executed_at DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+        return [dict(r) for r in rows]
 
 
 class AsyncSlidingWindowLimiter:
