@@ -38,6 +38,7 @@ import type {
   NotificationChannelItem,
   NotifyTestResponse,
   OverviewResponse,
+  PaperSummaryResponse,
   OpsAlertTestResponse,
   OpsBackgroundTaskResponse,
   OpsErrorLogItem,
@@ -708,6 +709,13 @@ export const api = {
     if (params?.forceRefresh) q.set("force_refresh", "true");
     const qs = q.toString();
     return requestJson<Jin10CalendarResponse>(`/api/jin10/calendar${qs ? `?${qs}` : ""}`);
+  },
+  getPaperSummary: (params?: { tradeLimit?: number; includeBroker?: boolean }) => {
+    const q = new URLSearchParams();
+    if (params?.tradeLimit) q.set("trade_limit", String(params.tradeLimit));
+    if (params?.includeBroker) q.set("include_broker", "true");
+    const qs = q.toString();
+    return requestJson<PaperSummaryResponse>(`/api/paper/summary${qs ? `?${qs}` : ""}`);
   },
 };
 

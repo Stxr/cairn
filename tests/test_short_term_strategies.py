@@ -344,3 +344,209 @@ async def test_paper_order_manager_submit_signal_and_channel_guardrail(tmp_path:
 
     with pytest.raises(RuntimeError, match="非模拟账户通道"):
         await om_bad.submit_signal(us_buy)
+
+
+def test_open_momentum_mid_session_restart_recovers_open_and_blocks_false_buy() -> None:
+    """Reproduce 2026-12-02 09:50 ET restart bug: must NOT fire false BUY and must recover 09:30 day_open."""
+    from cairn.core.models import Position
+    from cairn.strategy.base import StrategyContext
+    from cairn.strategy.builtins.open_momentum_intraday import OpenMomentumIntradayStrategy
+
+    strat = OpenMomentumIntradayStrategy("st_sndk_open_mom_1m", {"opening_minutes": 15, "min_open_ret_pct": 0.8})
+    ctx = StrategyContext(max_history=300, record_indicators=True)
+
+    # Warmed-up bars 09:30..09:49 ET (14:30..14:49 UTC in EST): opened 89.01, at 09:44 closed 88.297 (-0.80%)
+    warm_bars = [
+        Bar(
+            symbol="SNDK.US",
+            market=Market.US,
+            period=Period.MIN_1,
+            timestamp=datetime(2026, 12, 2, 14, 30 + m, tzinfo=timezone.utc),
+            open=89.01 if m == 0 else 88.2,
+            high=89.5,
+            low=87.6,
+            close=88.297 if m == 14 else 88.4,
+            volume=300_000,
+            raw_volume=300_000,
+            turnover=26_000_000.0,
+        )
+        for m in range(20)
+    ]
+    for hb in warm_bars:
+        ctx.push_bar(hb)
+
+    # First live bar after restart at 09:50 ET (14:50 UTC) jumps +1.10% within 1 minute (90.23 -> 91.225)
+    bar_0950 = Bar(
+        symbol="SNDK.US",
+        market=Market.US,
+        period=Period.MIN_1,
+        timestamp=datetime(2026, 12, 2, 14, 50, tzinfo=timezone.utc),
+        open=90.23,
+        high=91.266,
+        low=90.20,
+        close=91.225,
+        volume=717_304,
+        raw_volume=717_304,
+        turnover=65_000_000.0,
+    )
+    ctx.push_bar(bar_0950)
+    sigs = strat.on_bar(bar_0950, ctx)
+    assert sigs == [], "Mid-session restart past opening window must NEVER fire a false BUY!"
+    # True day_open recovered from 09:30 bar (89.01), not 09:50 bar (90.23)
+    st = ctx.state["open_mom:st_sndk_open_mom_1m:SNDK.US"]
+    assert st["day_open"] == 89.01
+    assert st["evaluated"] is True
+
+    # Hydrated paper position survives restart -> triggers hard stop-loss & EOD 15:55 ET flat exit!
+    ctx.positions["SNDK.US"] = Position(
+        symbol="SNDK.US",
+        market=Market.US,
+        quantity=54,
+        available_quantity=54,
+        avg_cost=91.2433,
+        last_price=91.225,
+    )
+    # 15:55 ET = 20:55 UTC (EST) -> mandatory EOD flat exit
+    bar_eod = bar_0950.model_copy(
+        update={
+            "timestamp": datetime(2026, 12, 2, 20, 55, tzinfo=timezone.utc),
+            "open": 92.0,
+            "close": 92.1,
+        }
+    )
+    ctx.push_bar(bar_eod)
+    eod_sigs = strat.on_bar(bar_eod, ctx)
+    assert len(eod_sigs) == 1
+    assert eod_sigs[0].side == SignalSide.SELL
+    assert "尾盘强制平仓" in eod_sigs[0].reason
+
+    # Once QuoteHub syncs ctx.positions back to qty=0 after SELL, 15:56 ET must NOT double-SELL
+    ctx.positions["SNDK.US"] = Position(
+        symbol="SNDK.US",
+        market=Market.US,
+        quantity=0,
+        available_quantity=0,
+        avg_cost=0.0,
+        last_price=92.1,
+    )
+    bar_1556 = bar_eod.model_copy(update={"timestamp": datetime(2026, 12, 2, 20, 56, tzinfo=timezone.utc)})
+    ctx.push_bar(bar_1556)
+    assert strat.on_bar(bar_1556, ctx) == []
+
+
+def test_open_momentum_early_session_restart_still_evaluates_at_15m() -> None:
+    """Restarting BEFORE the 15m window closes (e.g. 09:38 ET) must still evaluate accurately at 09:44 ET."""
+    from cairn.strategy.base import StrategyContext
+    from cairn.strategy.builtins.open_momentum_intraday import OpenMomentumIntradayStrategy
+
+    strat = OpenMomentumIntradayStrategy("st_sndk_open_mom_1m", {"opening_minutes": 15, "min_open_ret_pct": 0.8})
+    ctx = StrategyContext(max_history=300)
+
+    # Warmed up 09:30..09:37 ET (8 bars), opened at 100.0
+    for m in range(8):
+        ctx.push_bar(
+            Bar(
+                symbol="SNDK.US",
+                market=Market.US,
+                period=Period.MIN_1,
+                timestamp=datetime(2026, 12, 2, 14, 30 + m, tzinfo=timezone.utc),
+                open=100.0 if m == 0 else 100.4,
+                high=100.6,
+                low=99.9,
+                close=100.5,
+                volume=100_000,
+                raw_volume=100_000,
+                turnover=10_000_000.0,
+            )
+        )
+
+    # Live bars resume at 09:38..09:44 ET; at 09:44 ET close=101.5 (+1.5% vs true 09:30 open 100.0)
+    fired = []
+    for m in range(8, 15):
+        b = Bar(
+            symbol="SNDK.US",
+            market=Market.US,
+            period=Period.MIN_1,
+            timestamp=datetime(2026, 12, 2, 14, 30 + m, tzinfo=timezone.utc),
+            open=101.2,
+            high=101.6,
+            low=101.1,
+            close=101.5,
+            volume=120_000,
+            raw_volume=120_000,
+            turnover=12_000_000.0,
+        )
+        ctx.push_bar(b)
+        fired.extend(strat.on_bar(b, ctx))
+    assert len(fired) == 1
+    assert fired[0].side == SignalSide.BUY
+    assert fired[0].indicators["day_open"] == 100.0
+    assert fired[0].indicators["open_window_ret_pct"] == 1.5
+
+
+def test_web_paper_summary_endpoint(tmp_path) -> None:
+    """GET /api/paper/summary returns strategy scorecard, MTM PnL, positions, trades, and safe broker guardrail."""
+    from fastapi.testclient import TestClient
+
+    from cairn.core.config import CairnSettings
+    from cairn.data.quota import StateDatabase
+    from cairn.data.storage import MarketDataStore
+    from cairn.web.app import create_app
+
+    data_dir = tmp_path / "data"
+    settings = CairnSettings(cairn_data_dir=data_dir)
+    app = create_app(settings=settings)
+    db = StateDatabase(data_dir / "cairn_state.sqlite")
+    store = MarketDataStore(data_dir, db)
+
+    # Seed one 1m bar so MTM picks up 92.50 vs avg_cost 91.2433
+    store.save_bars(
+        [
+            Bar(
+                symbol="SNDK.US",
+                market=Market.US,
+                period=Period.MIN_1,
+                timestamp=datetime(2026, 12, 2, 15, 0, tzinfo=timezone.utc),
+                open=92.0,
+                high=92.6,
+                low=91.9,
+                close=92.5,
+                volume=100_000,
+                raw_volume=100_000,
+                turnover=9_250_000.0,
+            )
+        ]
+    )
+    db.record_paper_ledger_trade(
+        trade_id="t1",
+        strategy="st_sndk_open_mom_1m",
+        symbol="SNDK.US",
+        market="US",
+        currency="USD",
+        side="BUY",
+        quantity=54,
+        fill_price=91.225,
+        fees=0.99,
+        broker_order_id="1312793096320192512",
+        broker_status="SUBMITTED",
+        reason="test buy",
+        executed_at="2026-12-02T14:50:00+00:00",
+    )
+
+    client = TestClient(app)
+    resp = client.get("/api/paper/summary")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["totals"]["open_positions_count"] == 1
+    assert body["totals"]["trades_count"] == 1
+    assert body["broker"]["status"] == "skipped"
+    assert len(body["positions"]) == 1
+    pos = body["positions"][0]
+    assert pos["symbol"] == "SNDK.US"
+    assert pos["last_price"] == 92.5
+    assert pos["unrealized_pnl"] > 0
+
+    # With include_broker=true outside PAPER+token mode -> safe not_paper_mode (never touches live account)
+    resp2 = client.get("/api/paper/summary?include_broker=true")
+    assert resp2.status_code == 200
+    assert resp2.json()["broker"]["status"] == "not_paper_mode"

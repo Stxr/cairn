@@ -21,6 +21,7 @@ export const ROUTES: readonly RouteDefinition[] = [
   { id: "compare", path: "/compare", title: "策略与标的横评" },
   { id: "grid", path: "/grid", title: "参数网格寻优" },
   { id: "monitor", path: "/monitor", title: "实时监控看板", aliases: ["/live"] },
+  { id: "paper", path: "/paper", title: "实时模拟交易", aliases: ["/paper-trading", "/sim"] },
   { id: "cache", path: "/cache", title: "缓存与配额", aliases: ["/quota"] },
   { id: "ops", path: "/ops", title: "运维中心" },
   { id: "system", path: "/system", title: "连接与体检", aliases: ["/doctor", "/connect"] },

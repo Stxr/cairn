@@ -130,6 +130,9 @@ pnpm --dir web dev
    - **SQLite 动态监控策略 CRUD + 五维宏观全天候 D1 盘后巡检**：所有盘中与 D1 监控策略统一持久化于 SQLite `monitor_strategies`（首次启动自动从 `config/strategies.yaml` 一次性迁移并补齐默认 `macro_all_weather_d1`），支持在界面动态新增、编辑、启停、删除策略，按策略自定义标的、周期、参数、推送渠道（可独立勾选飞书/微信/macOS）及仅推买入开关；顶部可直接按勾选开关全局通知渠道并触发盘后巡检或发送**当前状态快照（不污染实盘信号表）**。
    - 内置**三地观察池管理条**（基于统一 `WatchlistService`），支持按名称/代码**多选自动补全批量添加**与**统一批量管理模式**（单列全选 / 筛选后全选 / 一键选无缓存 / 跨市场勾选 + 批量移除，保留单行快捷移除），原子写入 `universe.yaml` 并强制 A 股只读，与 CLI `cairn watchlist`、飞书 `/watch` 三端完全同步。
    - 通过 SSE（`/api/monitor/stream`，默认 3 秒间隔）持续推送最新快照、三地观察池最新价与**实时确认 K 线 / 系统事件流**；点击任意历史信号可一键跳转 K 线复盘。
+8. **实时模拟交易（Paper Trading，`/paper`，只读）**
+   - 汇总全部已配置监控策略的模拟实盘成绩单（在持市值、基于本地最新 1m/D1 K 线的实时盯市浮盈亏、已实现盈亏、闭环胜率与最近触发信号），支持点击策略行过滤下方明细及点击标的直跳「单标的回测」复盘。
+   - 提供**当前持仓（SQLite 按策略隔离影子账本）**、**模拟成交流水（含券商委托号与触发理由）**与**长桥模拟盘（`lb_papertrading`）只读对账**三视图（强制仅在 `CAIRN_AUTH_MODE=token` + `CAIRN_EXECUTION_MODE=paper` 且核验通道含 `paper` 时拉取，绝不回显实盘账户，且 Web 端严格不暴露直连下单入口）。
 
 ### ⚙️ 数据与系统
 8. **缓存与配额（Cache & Quota）**
@@ -188,6 +191,7 @@ pnpm --dir web dev
 | `GET /api/channels` / `POST /api/channels/{channel_key}/toggle` / `POST /api/channels/feishu/config` | 统一查询通知渠道状态（飞书/微信/macOS 及其 Render 格式）、勾选启停渠道、在线保存飞书自建应用凭证 |
 | `GET /api/monitor/strategies` / `POST /api/monitor/strategies` / `DELETE /api/monitor/strategies/{name}` | SQLite 监控策略动态 CRUD（支持盘中与 D1 策略、按策略配置目标渠道与仅推买入） |
 | `GET /api/monitor/snapshot` / `GET /api/monitor/stream` | 实时监控看板快照与 SSE 推送流（含运行态、渠道状态、SQLite 策略、D1 宏观状态与实时日志流） |
+| `GET /api/paper/summary` | 实时模拟交易只读汇总（按策略成绩单、影子持仓实时盯市盈亏、成交流水及可选 `include_broker=true` 长桥模拟盘只读对账） |
 | `POST /api/monitor/start` / `POST /api/monitor/stop` | 启停 `QuoteHub` 单长连接监控（Web 强制锁定 `SIGNAL_ONLY`） |
 | `POST /api/monitor/bot/start` / `POST /api/monitor/bot/stop` | 独立启停飞书 WebSocket 长连接机器人 |
 | `POST /api/monitor/notify-test` | 发送带 `NotificationKind.TEST` 标识的通道联调测试（不写入 `signals_log`，支持指定 `channels`） |

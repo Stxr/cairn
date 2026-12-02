@@ -38,10 +38,10 @@ flowchart TB
         TYPES["types/api.ts<br/>前后端强类型契约"]
     end
 
-    subgraph PAGES["十一大业务工作区 (web/src/pages/)"]
+    subgraph PAGES["十二大业务工作区 (web/src/pages/)"]
         P_MKT["行情与投研<br/>GlobalMarkets / MarketResearch / NewsAi"]
         P_LAB["量化实验室<br/>Backtest / PortfolioBacktest / StrategyCompare / GridOptimizer"]
-        P_LIVE["实盘与信号<br/>LiveMonitor (SSE 实时流)"]
+        P_LIVE["实盘与信号<br/>LiveMonitor (SSE 实时流) / PaperTrading (只读模拟账本)"]
         P_SYS["数据与系统<br/>CacheQuota / OpsCenter / SystemConnect"]
     end
 
@@ -115,7 +115,7 @@ web/
     │   ├── backtestPrefs.ts          # 量化实验室共用参数持久化 Store (localStorage + URL 参数覆写)
     │   ├── api.ts                    # 统一 HTTP 客户端、ApiError、AUTH_REQUIRED 拦截与格式化工具
     │   └── glossary.ts               # 新手友好 ? 知识浮层文案（指标 / 策略 / KPI / 宏观资产）
-    ├── pages/                        # 11 个独立业务工作区（均接入 URL 路由与查询参数同步）
+    ├── pages/                        # 12 个独立业务工作区（均接入 URL 路由与查询参数同步）
     │   ├── GlobalMarketsView.tsx     # /markets   全球 6 大资产板块 + 时间轴回溯 + 宏观/情绪 + 收藏（默认首页）
     │   ├── MarketResearchView.tsx    # /research  大盘与个股纯看盘复盘 + 多指标自由叠加
     │   ├── NewsAiView.tsx            # /intel     长桥资讯/热议 + AI 研判台账 + 沪深300 ETF 占比
@@ -124,6 +124,7 @@ web/
     │   ├── StrategyCompareView.tsx   # /compare   同股比策略 / 同策略比标的横评 + 页内预览
     │   ├── GridOptimizer.tsx         # /grid      1D/2D 参数网格寻优与热力图
     │   ├── LiveMonitorView.tsx       # /monitor   QuoteHub & 飞书 WS 启停、观察池管理、SSE 信号流
+    │   ├── PaperTradingView.tsx      # /paper     实时模拟交易只读看板（策略成绩单、影子持仓、成交流水、长桥模拟盘对账）
     │   ├── CacheQuotaView.tsx        # /cache     Parquet 缓存水位线、在线回补、配额账本、GDrive 备份
     │   ├── OpsCenterView.tsx         # /ops       launchd 守护/定时任务、1m 缺口补洞、错误热点
     │   └── SystemConnectView.tsx     # /system    OAuth/Token 授权、Doctor 体检、AI 模型配置与推送联调

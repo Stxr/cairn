@@ -11,6 +11,7 @@ export type TabId =
   | "compare"
   | "grid"
   | "monitor"
+  | "paper"
   | "cache"
   | "ops"
   | "system";
@@ -1492,4 +1493,149 @@ export interface Jin10CalendarResponse {
   upcoming_high_impact_count: number;
   dates: string[];
   items: Jin10CalendarItem[];
+}
+
+export interface PaperCurrencySummary {
+  currency: string;
+  open_positions: number;
+  market_value: number;
+  cost_value: number;
+  unrealized_pnl: number;
+  unrealized_pnl_pct: number;
+  realized_pnl: number;
+  total_fees: number;
+}
+
+export interface PaperStrategyScorecard {
+  name: string;
+  strategy_type: string;
+  display_name: string;
+  period: Period;
+  enabled: boolean;
+  configured: boolean;
+  symbols: string[];
+  status: "holding" | "flat" | "disabled";
+  open_positions_count: number;
+  open_symbols: string[];
+  trades_count: number;
+  wins: number;
+  losses: number;
+  win_rate_pct: number | null;
+  market_value_by_ccy: Record<string, number>;
+  unrealized_pnl_by_ccy: Record<string, number>;
+  realized_pnl_by_ccy: Record<string, number>;
+  fees_by_ccy: Record<string, number>;
+  last_trade_at: string | null;
+  last_signal_at: string | null;
+  last_signal_side: string | null;
+  last_signal_symbol: string | null;
+  last_signal_price: number | null;
+}
+
+export interface PaperPositionItem {
+  strategy: string;
+  symbol: string;
+  symbol_name: string;
+  market: Market;
+  currency: string;
+  quantity: number;
+  avg_cost: number;
+  last_price: number;
+  last_price_ts: string | null;
+  cost_value: number;
+  market_value: number;
+  unrealized_pnl: number;
+  unrealized_pnl_pct: number;
+  realized_pnl: number;
+  total_fees: number;
+  wins: number;
+  losses: number;
+  win_rate_pct: number | null;
+  entry_ts: string | null;
+  updated_at: string | null;
+}
+
+export interface PaperTradeItem {
+  trade_id: string;
+  strategy: string;
+  symbol: string;
+  symbol_name: string;
+  market: Market;
+  currency: string;
+  side: "BUY" | "SELL";
+  quantity: number;
+  fill_price: number;
+  notional: number;
+  fees: number;
+  realized_pnl: number | null;
+  return_pct: number | null;
+  broker_order_id: string | null;
+  broker_status: string;
+  reason: string;
+  executed_at: string;
+}
+
+export interface PaperBrokerBalance {
+  currency: string;
+  total_cash: number;
+  net_assets: number;
+  buy_power: number;
+}
+
+export interface PaperBrokerPosition {
+  symbol: string;
+  symbol_name: string;
+  market: Market;
+  currency: string;
+  quantity: number;
+  available_quantity: number;
+  cost_price: number;
+  last_price: number;
+  market_value: number;
+  unrealized_pnl: number;
+  unrealized_pnl_pct: number;
+}
+
+export interface PaperBrokerOrder {
+  order_id: string;
+  symbol: string;
+  symbol_name: string;
+  side: string;
+  quantity: number;
+  executed_quantity: number;
+  price: number;
+  executed_price: number;
+  status: string;
+  submitted_at: string;
+}
+
+export interface PaperBrokerSnapshot {
+  status: "ok" | "skipped" | "not_paper_mode" | "blocked" | "error";
+  message: string;
+  channel: string | null;
+  balances: PaperBrokerBalance[];
+  positions: PaperBrokerPosition[];
+  today_orders: PaperBrokerOrder[];
+}
+
+export interface PaperSummaryResponse {
+  server_time: string;
+  execution_mode: string;
+  auth_mode: string;
+  runtime: RuntimeStatus;
+  totals: {
+    open_positions_count: number;
+    active_strategies_count: number;
+    holding_strategies_count: number;
+    trades_count: number;
+    wins: number;
+    losses: number;
+    win_rate_pct: number | null;
+    by_currency: PaperCurrencySummary[];
+  };
+  strategies: PaperStrategyScorecard[];
+  positions: PaperPositionItem[];
+  trades: PaperTradeItem[];
+  symbol_names: Record<string, string>;
+  broker: PaperBrokerSnapshot;
 }

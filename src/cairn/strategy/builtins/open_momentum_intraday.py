@@ -82,25 +82,55 @@ class OpenMomentumIntradayStrategy(BaseStrategy):
 
         state_key = f"open_mom:{self.name}:{bar.symbol}"
         st = ctx.state.get(state_key)
+        window_grace = max(bar_mins, 5)
         if st is None or st["day"] != day_key:
+            # Recover true session open and whether the opening window already elapsed
+            # from warmed-up ctx.history (critical for mid-session live restarts).
+            same_day_bars: list[Bar] = []
+            for hb in ctx.history(bar.symbol):
+                if hb.timestamp > bar.timestamp:
+                    continue
+                hb_local = hb.timestamp.astimezone(tz)
+                if hb_local.strftime("%Y-%m-%d") != day_key:
+                    continue
+                hb_mod = hb_local.hour * 60 + hb_local.minute
+                if session_open_mod <= hb_mod <= session_close_mod:
+                    same_day_bars.append(hb)
+            same_day_bars.sort(key=lambda b: b.timestamp)
+            first_bar = same_day_bars[0] if same_day_bars else bar
+            first_local = first_bar.timestamp.astimezone(tz)
+            first_mod = first_local.hour * 60 + first_local.minute
+
+            prior_bars = [b for b in same_day_bars if b.timestamp < bar.timestamp]
+            window_passed_before = any(
+                ((b.timestamp.astimezone(tz).hour * 60 + b.timestamp.astimezone(tz).minute) - session_open_mod)
+                + bar_mins
+                >= opening_min
+                for b in prior_bars
+            )
+            missed_open = first_mod > session_open_mod + window_grace
+            past_window = elapsed_after_close_of_bar > opening_min + window_grace
+
             st = {
                 "day": day_key,
-                "day_open": bar.open,
+                "day_open": first_bar.open,
                 "entered_today": False,
                 "virtual_holding": False,
                 "entry_ref": 0.0,
                 "open_ret": 0.0,
-                "evaluated": False,
+                "evaluated": bool(window_passed_before or missed_open or past_window),
+                "missed_open": bool(missed_open),
             }
             ctx.state[state_key] = st
 
         day_open = float(st["day_open"])
         cur_ret = (bar.close / day_open - 1.0) if day_open > 0 else 0.0
-        # BacktestEngine always seeds ctx.positions[sym]; QuoteHub SIGNAL_ONLY relies on virtual_holding
+        # BacktestEngine & QuoteHub(PAPER) seed ctx.positions[sym]; SIGNAL_ONLY relies on virtual_holding
         sym_key = bar.symbol.upper()
+        pos = ctx.positions.get(sym_key)
         holding = (
-            ctx.position_qty(sym_key) > 0
-            if sym_key in ctx.positions
+            pos.quantity > 0
+            if pos is not None
             else bool(st.get("virtual_holding", False))
         )
 
@@ -124,7 +154,11 @@ class OpenMomentumIntradayStrategy(BaseStrategy):
 
         # Intraday hard stop-loss while holding
         if holding and stop_loss > 0.0:
-            entry_ref = float(st.get("entry_ref") or day_open)
+            entry_ref = float(
+                st.get("entry_ref")
+                or (pos.avg_cost if pos is not None and pos.avg_cost > 0 else 0.0)
+                or day_open
+            )
             pnl = (bar.close / entry_ref - 1.0) if entry_ref > 0 else 0.0
             if pnl <= -stop_loss:
                 st["virtual_holding"] = False
@@ -141,7 +175,8 @@ class OpenMomentumIntradayStrategy(BaseStrategy):
         if (
             not holding
             and not st["evaluated"]
-            and elapsed_after_close_of_bar >= opening_min
+            and not st.get("missed_open")
+            and opening_min <= elapsed_after_close_of_bar <= opening_min + window_grace
             and mod < exit_mod - 15
         ):
             st["evaluated"] = True

@@ -2770,6 +2770,406 @@ def create_app(
     ) -> dict[str, Any]:
         return await asyncio.to_thread(_build_monitor_snapshot, signal_limit, order_limit)
 
+    def _resolve_latest_local_price(symbol: str) -> tuple[float | None, str | None]:
+        sym = symbol.upper()
+        for per in (Period.MIN_1, Period.DAY):
+            try:
+                tail_df = data_store.load_bars_df(
+                    sym,
+                    per,
+                    session=TradeSessionFilter.INTRADAY,
+                    adjust=AdjustMode.NONE,
+                )
+                if not tail_df.is_empty():
+                    last_row = tail_df.tail(1).to_dicts()[0]
+                    return round(float(last_row["close"]), 4), last_row["timestamp"].isoformat()
+            except Exception:
+                continue
+        return None, None
+
+    def _build_paper_summary_local(trade_limit: int = 100) -> dict[str, Any]:
+        s = auth_svc.settings
+        raw_positions = db.list_paper_positions(only_open=False)
+        raw_trades = db.list_paper_trades(limit=trade_limit)
+        configured = runtime_mgr.list_monitor_strategies()
+        recent_signals = db.list_signals(limit=250)
+        builtin_meta = {m["type"]: m for m in list_strategy_metadata()}
+
+        known_syms: set[str] = set()
+        for p in raw_positions:
+            known_syms.add(str(p["symbol"]).upper())
+        for t in raw_trades:
+            known_syms.add(str(t["symbol"]).upper())
+        for cfg_st in configured:
+            for sym in cfg_st.get("symbols") or []:
+                known_syms.add(str(sym).upper())
+
+        symbol_names = db.lookup_catalog_names(sorted(known_syms)) if known_syms else {}
+        statics = {st.symbol.upper(): st for st in db.list_all_statics()}
+        for sym in known_syms:
+            if sym not in symbol_names:
+                st = statics.get(sym)
+                if st and (st.name_zh or st.name_en):
+                    symbol_names[sym] = st.name_zh or st.name_en
+
+        # Latest signal per strategy name
+        latest_sig_by_strat: dict[str, dict[str, Any]] = {}
+        for sig in recent_signals:
+            sname = str(sig.get("strategy") or "")
+            if sname and sname not in latest_sig_by_strat:
+                latest_sig_by_strat[sname] = sig
+
+        # Enrich positions with real-time / cached mark-to-market price
+        price_cache: dict[str, tuple[float | None, str | None]] = {}
+        positions: list[dict[str, Any]] = []
+        ccy_agg: dict[str, dict[str, Any]] = {}
+
+        def _get_ccy_bucket(ccy: str) -> dict[str, Any]:
+            c = ccy.upper() or "USD"
+            if c not in ccy_agg:
+                ccy_agg[c] = {
+                    "currency": c,
+                    "open_positions": 0,
+                    "market_value": 0.0,
+                    "cost_value": 0.0,
+                    "unrealized_pnl": 0.0,
+                    "realized_pnl": 0.0,
+                    "total_fees": 0.0,
+                }
+            return ccy_agg[c]
+
+        for p in raw_positions:
+            sym = str(p["symbol"]).upper()
+            if sym not in price_cache:
+                price_cache[sym] = _resolve_latest_local_price(sym)
+            mtm_px, mtm_ts = price_cache[sym]
+            qty = int(p.get("quantity") or 0)
+            avg_cost = float(p.get("avg_cost") or 0.0)
+            last_px = float(mtm_px if mtm_px is not None else (p.get("last_price") or avg_cost))
+            cost_val = round(qty * avg_cost, 2) if qty > 0 else 0.0
+            mkt_val = round(qty * last_px, 2) if qty > 0 else 0.0
+            upnl = round((last_px - avg_cost) * qty, 2) if qty > 0 and avg_cost > 0 else 0.0
+            upnl_pct = round((last_px / avg_cost - 1.0) * 100.0, 2) if qty > 0 and avg_cost > 0 else 0.0
+            rpnl = round(float(p.get("realized_pnl") or 0.0), 2)
+            fees = round(float(p.get("total_fees") or 0.0), 2)
+            wins = int(p.get("wins") or 0)
+            losses = int(p.get("losses") or 0)
+            closed_n = wins + losses
+            ccy = str(p.get("currency") or "USD").upper()
+
+            bucket = _get_ccy_bucket(ccy)
+            if qty > 0:
+                bucket["open_positions"] += 1
+                bucket["market_value"] += mkt_val
+                bucket["cost_value"] += cost_val
+                bucket["unrealized_pnl"] += upnl
+            bucket["realized_pnl"] += rpnl
+            bucket["total_fees"] += fees
+
+            positions.append(
+                {
+                    "strategy": str(p["strategy"]),
+                    "symbol": sym,
+                    "symbol_name": symbol_names.get(sym, ""),
+                    "market": str(p.get("market") or Market.from_symbol(sym).value),
+                    "currency": ccy,
+                    "quantity": qty,
+                    "avg_cost": round(avg_cost, 4),
+                    "last_price": round(last_px, 4),
+                    "last_price_ts": mtm_ts or p.get("updated_at"),
+                    "cost_value": cost_val,
+                    "market_value": mkt_val,
+                    "unrealized_pnl": upnl,
+                    "unrealized_pnl_pct": upnl_pct,
+                    "realized_pnl": rpnl,
+                    "total_fees": fees,
+                    "wins": wins,
+                    "losses": losses,
+                    "win_rate_pct": round(wins / closed_n * 100.0, 1) if closed_n > 0 else None,
+                    "entry_ts": p.get("entry_ts"),
+                    "updated_at": p.get("updated_at"),
+                }
+            )
+
+        trades: list[dict[str, Any]] = []
+        trades_by_strat: dict[str, list[dict[str, Any]]] = {}
+        for t in raw_trades:
+            sym = str(t["symbol"]).upper()
+            item = {
+                "trade_id": str(t["trade_id"]),
+                "strategy": str(t["strategy"]),
+                "symbol": sym,
+                "symbol_name": symbol_names.get(sym, ""),
+                "market": str(t.get("market") or Market.from_symbol(sym).value),
+                "currency": str(t.get("currency") or "USD").upper(),
+                "side": str(t["side"]).upper(),
+                "quantity": int(t.get("quantity") or 0),
+                "fill_price": round(float(t.get("fill_price") or 0.0), 4),
+                "notional": round(int(t.get("quantity") or 0) * float(t.get("fill_price") or 0.0), 2),
+                "fees": round(float(t.get("fees") or 0.0), 4),
+                "realized_pnl": round(float(t["realized_pnl"]), 2) if t.get("realized_pnl") is not None else None,
+                "return_pct": round(float(t["return_pct"]), 2) if t.get("return_pct") is not None else None,
+                "broker_order_id": t.get("broker_order_id"),
+                "broker_status": str(t.get("broker_status") or "SHADOW_ONLY"),
+                "reason": str(t.get("reason") or ""),
+                "executed_at": str(t.get("executed_at") or ""),
+            }
+            trades.append(item)
+            trades_by_strat.setdefault(item["strategy"], []).append(item)
+
+        # Build per-strategy scorecard covering ALL configured strategies + any ledger-only strategies
+        pos_by_strat: dict[str, list[dict[str, Any]]] = {}
+        for pos in positions:
+            pos_by_strat.setdefault(pos["strategy"], []).append(pos)
+
+        strat_cfg_by_name = {str(st["name"]): st for st in configured}
+        ordered_names: list[str] = [str(st["name"]) for st in configured]
+        for extra_name in sorted(set(pos_by_strat.keys()) | set(trades_by_strat.keys())):
+            if extra_name not in strat_cfg_by_name:
+                ordered_names.append(extra_name)
+
+        strategies_summary: list[dict[str, Any]] = []
+        for sname in ordered_names:
+            cfg_st = strat_cfg_by_name.get(sname)
+            s_positions = pos_by_strat.get(sname, [])
+            s_trades = trades_by_strat.get(sname, [])
+            open_pos = [p for p in s_positions if p["quantity"] > 0]
+            mv_by_ccy: dict[str, float] = {}
+            upnl_by_ccy: dict[str, float] = {}
+            rpnl_by_ccy: dict[str, float] = {}
+            fees_by_ccy: dict[str, float] = {}
+            wins = 0
+            losses = 0
+            for p in s_positions:
+                c = p["currency"]
+                if p["quantity"] > 0:
+                    mv_by_ccy[c] = round(mv_by_ccy.get(c, 0.0) + p["market_value"], 2)
+                    upnl_by_ccy[c] = round(upnl_by_ccy.get(c, 0.0) + p["unrealized_pnl"], 2)
+                if p["realized_pnl"] != 0.0:
+                    rpnl_by_ccy[c] = round(rpnl_by_ccy.get(c, 0.0) + p["realized_pnl"], 2)
+                if p["total_fees"] != 0.0:
+                    fees_by_ccy[c] = round(fees_by_ccy.get(c, 0.0) + p["total_fees"], 2)
+                wins += p["wins"]
+                losses += p["losses"]
+
+            closed_n = wins + losses
+            enabled = bool(cfg_st.get("enabled", False)) if cfg_st else False
+            stype = str(cfg_st.get("strategy_type") or "") if cfg_st else ""
+            meta = builtin_meta.get(stype, {})
+            status = "holding" if open_pos else ("flat" if enabled else "disabled")
+            last_sig = latest_sig_by_strat.get(sname)
+
+            strategies_summary.append(
+                {
+                    "name": sname,
+                    "strategy_type": stype,
+                    "display_name": str(meta.get("display_name") or stype or sname),
+                    "period": str(cfg_st.get("period") or "day") if cfg_st else "day",
+                    "enabled": enabled,
+                    "configured": cfg_st is not None,
+                    "symbols": list(cfg_st.get("symbols") or []) if cfg_st else sorted({p["symbol"] for p in s_positions}),
+                    "status": status,
+                    "open_positions_count": len(open_pos),
+                    "open_symbols": [p["symbol"] for p in open_pos],
+                    "trades_count": len(s_trades),
+                    "wins": wins,
+                    "losses": losses,
+                    "win_rate_pct": round(wins / closed_n * 100.0, 1) if closed_n > 0 else None,
+                    "market_value_by_ccy": mv_by_ccy,
+                    "unrealized_pnl_by_ccy": upnl_by_ccy,
+                    "realized_pnl_by_ccy": rpnl_by_ccy,
+                    "fees_by_ccy": fees_by_ccy,
+                    "last_trade_at": s_trades[0]["executed_at"] if s_trades else None,
+                    "last_signal_at": last_sig.get("bar_ts") if last_sig else None,
+                    "last_signal_side": last_sig.get("side") if last_sig else None,
+                    "last_signal_symbol": last_sig.get("symbol") if last_sig else None,
+                    "last_signal_price": last_sig.get("price") if last_sig else None,
+                }
+            )
+
+        by_currency: list[dict[str, Any]] = []
+        for c in sorted(ccy_agg.keys()):
+            b = ccy_agg[c]
+            cost_v = b["cost_value"]
+            by_currency.append(
+                {
+                    "currency": c,
+                    "open_positions": b["open_positions"],
+                    "market_value": round(b["market_value"], 2),
+                    "cost_value": round(cost_v, 2),
+                    "unrealized_pnl": round(b["unrealized_pnl"], 2),
+                    "unrealized_pnl_pct": round(b["unrealized_pnl"] / cost_v * 100.0, 2) if cost_v > 0 else 0.0,
+                    "realized_pnl": round(b["realized_pnl"], 2),
+                    "total_fees": round(b["total_fees"], 2),
+                }
+            )
+
+        total_wins = sum(p["wins"] for p in positions)
+        total_losses = sum(p["losses"] for p in positions)
+        total_closed = total_wins + total_losses
+
+        return {
+            "server_time": datetime.now(timezone.utc).isoformat(),
+            "execution_mode": s.cairn_execution_mode.value,
+            "auth_mode": s.cairn_auth_mode,
+            "runtime": runtime_mgr.get_status(),
+            "totals": {
+                "open_positions_count": sum(1 for p in positions if p["quantity"] > 0),
+                "active_strategies_count": sum(1 for st in strategies_summary if st["enabled"]),
+                "holding_strategies_count": sum(1 for st in strategies_summary if st["open_positions_count"] > 0),
+                "trades_count": len(trades),
+                "wins": total_wins,
+                "losses": total_losses,
+                "win_rate_pct": round(total_wins / total_closed * 100.0, 1) if total_closed > 0 else None,
+                "by_currency": by_currency,
+            },
+            "strategies": strategies_summary,
+            "positions": positions,
+            "trades": trades,
+            "symbol_names": symbol_names,
+            "broker": {
+                "status": "skipped",
+                "message": "点击「同步券商模拟盘对账」可只读拉取长桥模拟盘资金、持仓与当日委托。",
+                "channel": None,
+                "balances": [],
+                "positions": [],
+                "today_orders": [],
+            },
+        }
+
+    async def _fetch_broker_paper_snapshot(symbol_names: dict[str, str]) -> dict[str, Any]:
+        s = auth_svc.settings
+        if s.cairn_execution_mode != ExecutionMode.PAPER or s.cairn_auth_mode.lower().strip() != "token":
+            return {
+                "status": "not_paper_mode",
+                "message": "当前非 Token 模拟盘模式（需 CAIRN_AUTH_MODE=token 且 CAIRN_EXECUTION_MODE=paper），为防止回显实盘资产已跳过券商拉取。",
+                "channel": None,
+                "balances": [],
+                "positions": [],
+                "today_orders": [],
+            }
+
+        async def _pull() -> dict[str, Any]:
+            from longbridge.openapi import AsyncTradeContext
+            from cairn.broker.auth import build_sdk_config_and_http
+
+            sdk_cfg, _ = await build_sdk_config_and_http(
+                s,
+                use_http_pull=True,
+                execution_mode=ExecutionMode.PAPER,
+                allow_interactive_oauth=False,
+            )
+            loop = asyncio.get_running_loop()
+            tctx = AsyncTradeContext.create(sdk_cfg, loop_=loop)
+            pos_resp, bal_resp, ord_resp = await asyncio.gather(
+                tctx.stock_positions(),
+                tctx.account_balance(),
+                tctx.today_orders(),
+            )
+            detected_channel: str | None = None
+            broker_positions: list[dict[str, Any]] = []
+            for ch in getattr(pos_resp, "channels", []):
+                ch_name = str(getattr(ch, "account_channel", "") or "")
+                if ch_name:
+                    if "paper" not in ch_name.lower():
+                        return {
+                            "status": "blocked",
+                            "message": f"安全拦截：检测到非模拟盘通道 '{ch_name}'，拒绝回显账户数据。",
+                            "channel": None,
+                            "balances": [],
+                            "positions": [],
+                            "today_orders": [],
+                        }
+                    detected_channel = ch_name
+                for p in getattr(ch, "positions", []):
+                    sym = str(p.symbol).upper()
+                    qty = int(float(str(p.quantity)))
+                    avail = int(float(str(p.available_quantity)))
+                    cost = float(str(p.cost_price))
+                    mtm_px, _ = await asyncio.to_thread(_resolve_latest_local_price, sym)
+                    last_px = float(mtm_px) if mtm_px is not None else cost
+                    mkt_val = round(qty * last_px, 2)
+                    upnl = round((last_px - cost) * qty, 2) if cost > 0 else 0.0
+                    upnl_pct = round((last_px / cost - 1.0) * 100.0, 2) if cost > 0 else 0.0
+                    broker_positions.append(
+                        {
+                            "symbol": sym,
+                            "symbol_name": str(getattr(p, "symbol_name", "") or symbol_names.get(sym, "")),
+                            "market": Market.from_symbol(sym).value,
+                            "currency": str(getattr(p, "currency", "") or "USD").upper(),
+                            "quantity": qty,
+                            "available_quantity": avail,
+                            "cost_price": round(cost, 4),
+                            "last_price": round(last_px, 4),
+                            "market_value": mkt_val,
+                            "unrealized_pnl": upnl,
+                            "unrealized_pnl_pct": upnl_pct,
+                        }
+                    )
+
+            balances: list[dict[str, Any]] = []
+            for b in bal_resp or []:
+                balances.append(
+                    {
+                        "currency": str(getattr(b, "currency", "") or "USD").upper(),
+                        "total_cash": round(float(str(getattr(b, "total_cash", 0) or 0)), 2),
+                        "net_assets": round(float(str(getattr(b, "net_assets", 0) or 0)), 2),
+                        "buy_power": round(float(str(getattr(b, "buy_power", 0) or 0)), 2),
+                    }
+                )
+
+            today_orders: list[dict[str, Any]] = []
+            for o in ord_resp or []:
+                sym = str(o.symbol).upper()
+                side_str = str(getattr(o, "side", "")).rsplit(".", 1)[-1].upper()
+                status_str = str(getattr(o, "status", "")).rsplit(".", 1)[-1]
+                sub_at = getattr(o, "submitted_at", None)
+                today_orders.append(
+                    {
+                        "order_id": str(o.order_id),
+                        "symbol": sym,
+                        "symbol_name": str(getattr(o, "stock_name", "") or symbol_names.get(sym, "")),
+                        "side": side_str,
+                        "quantity": int(float(str(getattr(o, "quantity", 0) or 0))),
+                        "executed_quantity": int(float(str(getattr(o, "executed_quantity", 0) or 0))),
+                        "price": round(float(str(getattr(o, "price", 0) or 0)), 4),
+                        "executed_price": round(float(str(getattr(o, "executed_price", 0) or 0)), 4),
+                        "status": status_str,
+                        "submitted_at": sub_at.isoformat() if hasattr(sub_at, "isoformat") else str(sub_at or ""),
+                    }
+                )
+
+            return {
+                "status": "ok",
+                "message": f"已只读同步长桥模拟盘（{detected_channel or 'lb_papertrading'}）",
+                "channel": detected_channel or "lb_papertrading",
+                "balances": balances,
+                "positions": broker_positions,
+                "today_orders": today_orders,
+            }
+
+        try:
+            return await asyncio.wait_for(_pull(), timeout=6.0)
+        except Exception as exc:
+            return {
+                "status": "error",
+                "message": f"长桥模拟盘只读拉取失败: {exc}",
+                "channel": None,
+                "balances": [],
+                "positions": [],
+                "today_orders": [],
+            }
+
+    @app.get("/api/paper/summary")
+    async def paper_summary(
+        trade_limit: int = Query(default=100, ge=1, le=500),
+        include_broker: bool = Query(default=False, description="是否同步只读拉取长桥模拟盘余额、持仓与当日委托"),
+    ) -> dict[str, Any]:
+        payload = await asyncio.to_thread(_build_paper_summary_local, trade_limit)
+        if include_broker:
+            payload["broker"] = await _fetch_broker_paper_snapshot(payload.get("symbol_names", {}))
+        return payload
+
     @app.get("/api/watchlist")
     async def get_watchlist(
         market: str | None = Query(default=None, description="可选按市场过滤: HK | US | CN"),

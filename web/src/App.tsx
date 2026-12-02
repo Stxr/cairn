@@ -19,6 +19,7 @@ import {
   Sparkles,
   Stethoscope,
   Trophy,
+  Wallet,
   X,
 } from "lucide-react";
 import { AuthConnectModal } from "./components/AuthConnectModal";
@@ -42,6 +43,7 @@ import { LiveMonitorView } from "./pages/LiveMonitorView";
 import { MarketResearchView } from "./pages/MarketResearchView";
 import { NewsAiView } from "./pages/NewsAiView";
 import { OpsCenterView } from "./pages/OpsCenterView";
+import { PaperTradingView } from "./pages/PaperTradingView";
 import { PortfolioBacktestView } from "./pages/PortfolioBacktestView";
 import { StrategyCompareView } from "./pages/StrategyCompareView";
 import { SystemConnectView } from "./pages/SystemConnectView";
@@ -129,6 +131,12 @@ const NAV_GROUPS: NavGroup[] = [
         label: "实时监控看板",
         desc: "QuoteHub 监控启停、飞书机器人、三地观察池与信号风控流",
         icon: Radio,
+      },
+      {
+        id: "paper",
+        label: "实时模拟交易",
+        desc: "监控策略模拟持仓、实时盯市浮盈亏、双写成交流水与长桥模拟盘对账（只读）",
+        icon: Wallet,
       },
     ],
   },
@@ -688,6 +696,16 @@ export default function App() {
                 onInspectSignal={handleOpenInWorkbench}
                 onResolveSymbolName={rememberSymbolName}
                 onDataChanged={() => void loadBootstrap()}
+              />
+            </div>
+          )}
+
+          {mountedTabs.includes("paper") && (
+            <div className={activeTab === "paper" ? "" : "hidden"}>
+              <PaperTradingView
+                active={activeTab === "paper"}
+                symbolNames={symbolNameMap}
+                onInspectBacktest={handleOpenInWorkbench}
               />
             </div>
           )}

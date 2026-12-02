@@ -13,7 +13,7 @@ from longbridge.openapi import AdjustType, AsyncQuoteContext, Config, PushCandle
 from rich.console import Console
 
 from cairn.broker.auth import from_lb_candlestick, to_lb_period, to_lb_session
-from cairn.core.models import Bar, ExecutionMode, Market, Period, TradeSessionFilter
+from cairn.core.models import Bar, ExecutionMode, Market, Period, Position, TradeSessionFilter
 from cairn.data.cn_intraday_feed import CnIntradayFeed
 from cairn.data.storage import MarketDataStore
 from cairn.execution.oms import OrderManager
@@ -176,6 +176,74 @@ class QuoteHub:
         except Exception:
             pass
 
+    def _hydrate_strategy_position(self, strategy_name: str, symbol: str, last_price: float = 0.0) -> None:
+        """Sync isolated SQLite paper position for (strategy, symbol) into ctx.positions in PAPER mode."""
+        if self.order_manager is None or self.order_manager.mode != ExecutionMode.PAPER:
+            return
+        sym = symbol.upper()
+        try:
+            rows = self.order_manager.state_db.list_paper_positions(only_open=True)
+        except Exception:
+            return
+        matched = next(
+            (r for r in rows if str(r.get("strategy", "")) == strategy_name and str(r.get("symbol", "")).upper() == sym),
+            None,
+        )
+        mkt = Market.from_symbol(sym)
+        if matched is not None and int(matched.get("quantity") or 0) > 0:
+            qty = int(matched["quantity"])
+            avg_cost = float(matched.get("avg_cost") or 0.0)
+            px = float(last_price or matched.get("last_price") or avg_cost)
+            self.ctx.positions[sym] = Position(
+                symbol=sym,
+                market=mkt,
+                quantity=qty,
+                available_quantity=qty,
+                avg_cost=avg_cost,
+                last_price=px,
+            )
+        else:
+            self.ctx.positions[sym] = Position(
+                symbol=sym,
+                market=mkt,
+                quantity=0,
+                available_quantity=0,
+                avg_cost=0.0,
+                last_price=float(last_price or 0.0),
+            )
+
+    def _log_hydrated_paper_positions(self) -> int:
+        if self.order_manager is None or self.order_manager.mode != ExecutionMode.PAPER:
+            return 0
+        managed_strats = {strat.name for strat, _, _ in self.strategies}
+        if not managed_strats:
+            return 0
+        try:
+            rows = [
+                r
+                for r in self.order_manager.state_db.list_paper_positions(only_open=True)
+                if str(r.get("strategy", "")) in managed_strats
+            ]
+        except Exception:
+            return 0
+        for r in rows:
+            sym = str(r["symbol"]).upper()
+            qty = int(r["quantity"])
+            avg_cost = float(r.get("avg_cost") or 0.0)
+            self.ctx.positions[sym] = Position(
+                symbol=sym,
+                market=Market.from_symbol(sym),
+                quantity=qty,
+                available_quantity=qty,
+                avg_cost=avg_cost,
+                last_price=float(r.get("last_price") or avg_cost),
+            )
+            self.console.print(
+                f"  [cyan]↻[/cyan] 已从模拟影子账本恢复持仓：[bold]{r['strategy']}[/bold] "
+                f"{sym} x{qty} (均价 {avg_cost:.4f})"
+            )
+        return len(rows)
+
     def _collect_subscriptions(self) -> list[tuple[str, Period, TradeSessionFilter]]:
         pairs: dict[tuple[str, Period], TradeSessionFilter] = {}
         for _, period, syms in self.strategies:
@@ -322,6 +390,7 @@ class QuoteHub:
         for strat, strat_period, syms in self.strategies:
             if strat_period != period or sym not in [s.upper() for s in syms]:
                 continue
+            self._hydrate_strategy_position(strat.name, sym, last_price=bar.close)
             signals = strat.on_bar(bar, self.ctx)
             for sig in signals:
                 await self.dispatcher.dispatch(sig)
@@ -338,6 +407,7 @@ class QuoteHub:
                 ):
                     try:
                         order_res = await self.order_manager.submit_signal(sig)
+                        self._hydrate_strategy_position(strat.name, sym, last_price=bar.close)
                         status_s = str(order_res.get("status", "UNKNOWN"))
                         oid = order_res.get("order_id") or ""
                         oqty = order_res.get("quantity") or 0
@@ -529,6 +599,7 @@ class QuoteHub:
             return
 
         self.console.print(f"[bold green]Cairn QuoteHub 启动[/bold green] — 准备预热并订阅 {len(subs)} 路实时 K 线...")
+        self._log_hydrated_paper_positions()
         quote_ctx.set_on_candlestick(self._handle_candlestick_push)
 
         for sym, period, sess in subs:
