@@ -13,7 +13,7 @@ from longbridge.openapi import AdjustType, AsyncQuoteContext, Config, PushCandle
 from rich.console import Console
 
 from cairn.broker.auth import from_lb_candlestick, to_lb_period, to_lb_session
-from cairn.core.models import Bar, ExecutionMode, Market, Period, Position, TradeSessionFilter
+from cairn.core.models import Bar, ExecutionMode, Market, Period, Position, SignalSide, TradeSessionFilter
 from cairn.data.cn_intraday_feed import CnIntradayFeed
 from cairn.data.storage import MarketDataStore
 from cairn.execution.oms import OrderManager
@@ -426,6 +426,29 @@ class QuoteHub:
                             status=status_s,
                             order_id=oid,
                         )
+                        if order_res.get("accepted") and self.order_manager.mode != ExecutionMode.PAPER:
+                            sym_u = sig.symbol.upper()
+                            pos_obj = self.ctx.positions.get(sym_u)
+                            if sig.side == SignalSide.BUY:
+                                prev_q = pos_obj.quantity if pos_obj else 0
+                                new_q = prev_q + int(oqty)
+                                self.ctx.positions[sym_u] = Position(
+                                    symbol=sym_u,
+                                    market=sig.market,
+                                    quantity=new_q,
+                                    available_quantity=new_q,
+                                    avg_cost=float(sig.price),
+                                )
+                            else:
+                                prev_q = pos_obj.quantity if pos_obj else 0
+                                rem_q = max(0, prev_q - int(oqty))
+                                self.ctx.positions[sym_u] = Position(
+                                    symbol=sym_u,
+                                    market=sig.market,
+                                    quantity=rem_q,
+                                    available_quantity=rem_q,
+                                    avg_cost=pos_obj.avg_cost if pos_obj else 0.0,
+                                )
                     except Exception as exc:
                         err_msg = f"自动委托失败 ({sig.symbol} {sig.side.value}): {exc}"
                         self.console.print(f"[bold red]{err_msg}[/bold red]")
@@ -585,6 +608,39 @@ class QuoteHub:
             except Exception as exc:
                 self.console.print(f"[yellow]A 股兜底轮询循环异常（将自动重试）: {exc}[/yellow]")
 
+    async def _sync_broker_positions_into_ctx(self, subs: list[tuple[str, Period, TradeSessionFilter]]) -> None:
+        """Seed `self.ctx.positions` from broker positions on startup so restarts never drop open-trade tracking."""
+        if (
+            self.order_manager is None
+            or self.order_manager.mode == ExecutionMode.SIGNAL_ONLY
+            or self.order_manager.trade_ctx is None
+        ):
+            return
+        sub_syms = {sym.upper() for sym, _, _ in subs}
+        for sym in sub_syms:
+            self.ctx.positions.setdefault(
+                sym,
+                Position(symbol=sym, market=Market.from_symbol(sym), quantity=0, available_quantity=0),
+            )
+        try:
+            resp = await self.order_manager.trade_ctx.stock_positions(sorted(sub_syms))
+            for ch in getattr(resp, "channels", []):
+                for p in getattr(ch, "positions", []):
+                    sym = str(p.symbol).upper()
+                    if sym in sub_syms:
+                        qty = int(float(p.quantity))
+                        avail = int(float(p.available_quantity))
+                        cost = float(getattr(p, "cost_price", 0.0) or 0.0)
+                        self.ctx.positions[sym] = Position(
+                            symbol=sym,
+                            market=Market.from_symbol(sym),
+                            quantity=qty,
+                            available_quantity=avail,
+                            avg_cost=cost,
+                        )
+        except Exception as exc:
+            self.console.print(f"[yellow]同步账户持仓到策略上下文失败（继续运行）: {exc}[/yellow]")
+
     async def run(self, duration_seconds: float | None = None) -> None:
         loop = asyncio.get_running_loop()
         quote_ctx = AsyncQuoteContext.create(self.sdk_config, loop_=loop)
@@ -597,6 +653,8 @@ class QuoteHub:
         if not subs:
             self.console.print("[yellow]没有启用的策略标的，QuoteHub 退出。[/yellow]")
             return
+
+        await self._sync_broker_positions_into_ctx(subs)
 
         self.console.print(f"[bold green]Cairn QuoteHub 启动[/bold green] — 准备预热并订阅 {len(subs)} 路实时 K 线...")
         self._log_hydrated_paper_positions()

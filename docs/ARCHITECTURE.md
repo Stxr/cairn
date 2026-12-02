@@ -91,13 +91,13 @@ cairn/
 │   ├── data/                   # quota.py (SQLite WAL + 双限流 + provider_daily_quota + symbol_catalog), catalog.py (三地目录同步/在线兜底), storage.py (Parquet+DuckDB), syncer.py, cn_macro_free.py (免费中国宏观刷新), us_macro_free.py (免费 FRED + 美联储 FOMC 官方声明刷新与美债双源兜底), jin10_mcp.py (标准 MCP Streamable HTTP 2025-11-25 零依赖客户端), tushare.py (零依赖 HTTP 客户端 + MacroDataStore + US/HK 拆股拼接校准与美股研究归档)
 │   ├── strategy/               # base.py + builtins/{macro_all_weather(中国五维全天候), us_macro_all_weather(美股五维利率全天候), gold_macro_all_weather(黄金五维宏观+Decision全天候), cross_asset_rotation(跨资产ETF抗溢价轮动), etf_flow_regime, overnight_intraday_div(隔夜-日内背离低吸), trend_pullback_swing(强势趋势回踩短线), fast_trend_guard(高波防损耗快趋势), open_momentum_intraday(日内开盘动量零隔夜), vwap_reversion, vpa_breakout, mfi_flow, ai_fusion, ema_cross, rsi_reversion, orb_breakout}.py
 │   ├── backtest/               # market_rules.py (含 A 股与港股 ETF/L&I 杠杆产品免印花税规则), engine.py (含 target_weight 分仓), portfolio.py (多标的共享资金池与动态横截面轮动引擎), metrics.py, grid.py (参数网格寻优)
-│   ├── research/               # factor_lab.py (轻量 Polars 因子评估器与 RD-Agent 式量化防火墙), rotation_scores.py (申万 31 行业、跨资产 ETF、美股五维宏观、美股跨资产 ETF、美股四维正交多因子与美/港股 3~5 日短线四因子离线打分)
+│   ├── research/               # factor_lab.py (轻量 Polars 因子评估器与 RD-Agent 式量化防火墙), rotation_scores.py (申万 31 行业、跨资产 ETF、美股五维宏观、美股跨资产 ETF、美股四维正交多因子与美/港股 3~5 日短线四因子离线打分), alpha_campaign.py (美/港多袖子正交因子打分、美股半导体领先联动港股免印花税 2x ETP 与滚动因子 IC 审计)
 │   ├── notify/                 # cards.py (Card 2.0 卡片/原生表格), slash_commands.py (斜杠命令清单与 v7 同步器), dispatcher.py, lark_bot.py (lark-oapi + WS)
-│   ├── execution/              # risk.py (A股硬禁/美股合规), oms.py (幂等下单/TradePush)
-│   ├── live/                   # quote_hub.py (单 WS 预热/实盘落盘/A股延迟告警), daemon.py (后台 start/stop/restart)
+│   ├── execution/              # risk.py (A股硬禁/美股合规), oms.py (幂等下单/TradePush), paper_rebalancer.py (严格模拟盘隔离的目标权重调仓器、可空/额度核验与回撤刹车)
+│   ├── live/                   # quote_hub.py (单 WS 预热/启动持仓同步/实盘落盘/A股延迟告警), daemon.py (后台 start/stop/restart)
 │   ├── service/                # auth_service.py, runtime_manager.py, backup_service.py (rclone+launchd 云端增量备份), news_service.py (长桥资讯/社区/市场温度), jin10_service.py (金十 MCP 7x24 快讯/深度资讯/本周财经日历/宏观行情 + TTL 缓存与北京时间日配额保护), gold_radar_service.py (FRED/FOMC + Gemini Decision 1 + 金十 MCP 黄金实时雷达), ai_service.py (LLMProvider 抽象 + GeminiProvider 含 Decisions API + AiService)
 │   ├── web/                    # app.py, schemas.py (FastAPI REST+SSE 与 web/dist 托管)
-│   └── cli/                    # main.py (cairn 命令入口，含 init/upgrade/daemon/web/factor，与 Web 共享 service/)
+│   └── cli/                    # main.py (cairn 命令入口，含 init/upgrade/daemon/web/factor/campaign，与 Web 共享 service/)
 └── tests/                      # 全链路离线单元测试（零外部网络依赖）
 ```
 

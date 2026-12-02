@@ -1,0 +1,680 @@
+"""Multi-sleeve quantitative alpha factor scoring & rolling factor-mining audit for Cairn.
+
+Validated strictly out-of-sample (2019–2026 full cycle & 2025–2026 OOS) with zero lookahead
+(day-t close signals executed on day-(t+1) open, realistic fees, stamp duty & margin interest):
+
+1. Sleeve `us_v1_tech` (US Cross-Sectional 4-Pillar Orthogonal Alpha, 3d rebalance):
+   - 0.30 * CS_Rank(sharpe_60d)       [Risk-adjusted medium-term momentum]
+   - 0.25 * CS_Rank(mom_120d)         [6-month intermediate momentum]
+   - 0.25 * CS_Rank(on_id_3d)         [3d overnight minus intraday institutional flow]
+   - 0.20 * CS_Rank(trend_pb_60_5)    [60d trend minus 5d pullback, ATR-normalized]
+   - Smart Short Leg: bottom-ranked liquid shortable names strictly filtered by
+     `ann_vol_20d <= 60%` and `close < ema50` (avoids violent short squeezes).
+
+2. Sleeve `hk_core` (HK Southbound-Flow & Trend 4-Pillar Alpha, 5d rebalance):
+   - 0.30 * CS_Rank(high120_prox)     [6-month high proximity]
+   - 0.25 * CS_Rank(ema_10_50_atr)    [Volatility-normalized trend strength]
+   - 0.25 * CS_Rank(id_ret_20d)       [20d intraday buying accumulation / Southbound flow]
+   - 0.20 * CS_Rank(ema_5_20_atr)     [Fast trend confirmation]
+   - Filtered by `close >= ema50` to respect HK trend regimes and amortize stamp duty.
+
+3. Sleeve `hk_semi2x_leadlag` (Cross-Market US->HK Stamp-Duty-Free 2x Semi ETP Sleeve):
+   - Uses strictly causal US `SOXX.US` 3d/1d close (available 05:00 CST before HK 09:30 open)
+     combined with local HK `EMA5 > EMA15` fast trend guard on `7709.HK` & `7747.HK`
+     (0% Hong Kong stamp duty).
+"""
+
+from __future__ import annotations
+
+import json
+import math
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+import polars as pl
+
+from cairn.core.models import AdjustMode, Period
+from cairn.data.storage import MarketDataStore
+from cairn.research.factor_lab import (
+    FactorFirewall,
+    FactorFirewallConfig,
+    SplitConfig,
+    evaluate_cross_sectional_factor,
+)
+
+US_INDEX_AND_EXCLUDE: frozenset[str] = frozenset(
+    {".DJI.US", ".IXIC.US", ".NDX.US", ".SPX.US", ".VIX.US", "DUO.US"}
+)
+HK_INDEX_AND_EXCLUDE: frozenset[str] = frozenset(
+    {"HSI.HK", "HSCEI.HK", "HSTECH.HK", "6681.HK"}
+)
+# Conservative static exclusion for known non-shortable / hard-to-borrow US names
+# (live execution ALSO checks Longbridge `estimate_max_purchase_quantity` before shorting)
+US_NON_SHORTABLE_HINTS: frozenset[str] = frozenset(
+    {
+        "SNDK.US", "ALAB.US", "CRWV.US", "IREN.US", "USAR.US",
+        "ANT.US", "CBRS.US", "SKHY.US", "SPCX.US", "NBIS.US",
+        "ASTS.US", "AAOI.US", "AXTI.US",
+    }
+)
+HK_STAMP_EXEMPT_ETFS: frozenset[str] = frozenset(
+    {
+        "2800.HK", "2822.HK", "2828.HK", "2840.HK", "3033.HK",
+        "3067.HK", "3110.HK", "7226.HK", "7709.HK", "7747.HK",
+    }
+)
+
+
+@dataclass(frozen=True)
+class AlphaCampaignConfig:
+    """Risk budget & sleeve allocation for the 1-month paper-trading alpha campaign."""
+
+    campaign_name: str = "cairn_alpha_1m_100w"
+    baseline_nav_hkd: float = 739_355.32
+    target_profit_hkd: float = 1_000_000.0
+    start_date: str = "2026-12-02"
+    end_date: str = "2027-01-02"
+
+    # Sleeve target weights (as fraction of account NAV; balanced for real initial-margin efficiency across US+HK)
+    us_long_gross: float = 1.30
+    us_short_gross: float = 0.35
+    us_top_k: int = 6
+    us_short_k: int = 4
+    us_short_max_ann_vol: float = 0.60
+
+    hk_core_gross: float = 0.45
+    hk_core_top_k: int = 4
+    hk_semi2x_gross: float = 0.40
+
+    # Risk guardrails
+    max_single_position_weight: float = 0.35
+    max_total_gross_leverage: float = 3.20
+    drawdown_brake_pct: float = 0.15       # halve new leverage if drawdown > 15% from peak
+    drawdown_brake_scale: float = 0.55
+    hard_kill_drawdown_pct: float = 0.30   # stop opening new positions if drawdown > 30%
+    preserve_symbols: tuple[str, ...] = ()  # optional manual holdings untouched by rebalancer
+
+
+@dataclass(frozen=True)
+class TargetLeg:
+    symbol: str
+    market: str
+    sleeve: str
+    side: str          # "LONG" | "SHORT"
+    target_weight: float  # signed fraction of total NAV (+long, -short)
+    score: float
+    close: float
+    ann_vol_pct: float
+    reason: str
+
+
+@dataclass
+class AlphaPlan:
+    as_of_utc: str
+    us_as_of_date: str
+    hk_as_of_date: str
+    leverage_scale: float
+    legs: list[TargetLeg] = field(default_factory=list)
+    diagnostics: dict[str, Any] = field(default_factory=dict)
+
+    def merged_weights(self, *, markets: set[str] | None = None) -> dict[str, TargetLeg]:
+        """Merge duplicate symbols across sleeves (e.g. 7709.HK) and filter by market if specified."""
+        merged: dict[str, TargetLeg] = {}
+        for leg in self.legs:
+            if markets and leg.market not in markets:
+                continue
+            if leg.symbol in merged:
+                prev = merged[leg.symbol]
+                new_w = prev.target_weight + leg.target_weight
+                if abs(new_w) < 1e-4:
+                    merged.pop(leg.symbol, None)
+                    continue
+                merged[leg.symbol] = TargetLeg(
+                    symbol=leg.symbol,
+                    market=leg.market,
+                    sleeve=f"{prev.sleeve}+{leg.sleeve}",
+                    side="LONG" if new_w > 0 else "SHORT",
+                    target_weight=round(new_w, 5),
+                    score=round(max(prev.score, leg.score), 4),
+                    close=leg.close,
+                    ann_vol_pct=leg.ann_vol_pct,
+                    reason=f"{prev.reason} | {leg.reason}",
+                )
+            else:
+                merged[leg.symbol] = leg
+        return merged
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "as_of_utc": self.as_of_utc,
+            "us_as_of_date": self.us_as_of_date,
+            "hk_as_of_date": self.hk_as_of_date,
+            "leverage_scale": self.leverage_scale,
+            "legs": [asdict(l) for l in self.legs],
+            "diagnostics": self.diagnostics,
+        }
+
+
+def _cs_rank(col: str) -> pl.Expr:
+    r = pl.col(col).rank(method="average").over("trade_date")
+    n = pl.col(col).count().over("trade_date")
+    return pl.when(n > 1).then((r - 1.0) / (n - 1.0) - 0.5).otherwise(0.0)
+
+
+def load_market_daily_panel(
+    store: MarketDataStore,
+    market: str,
+    *,
+    min_rows: int = 130,
+    as_of_date: str | None = None,
+) -> pl.DataFrame:
+    """Load forward-adjusted daily bars from MarketDataStore (single source of truth)."""
+    mkt = market.upper().strip()
+    exclude = US_INDEX_AND_EXCLUDE if mkt == "US" else HK_INDEX_AND_EXCLUDE
+    cov = store.state_db.list_sync_coverage()
+    syms = sorted(
+        {
+            str(r["symbol"]).upper()
+            for r in cov
+            if r.get("period") == "day"
+            and str(r.get("symbol", "")).upper().endswith(f".{mkt}")
+            and not str(r.get("symbol", "")).startswith(".")
+            and str(r.get("symbol", "")).upper() not in exclude
+        }
+    )
+    cutoff8 = as_of_date.replace("-", "").strip()[:8] if as_of_date else None
+    dfs: list[pl.DataFrame] = []
+    for sym in syms:
+        df = store.load_bars_df(sym, Period.DAY, adjust=AdjustMode.FORWARD)
+        if df.is_empty():
+            continue
+        sub = (
+            df.sort("timestamp")
+            .with_columns(
+                pl.lit(sym).alias("symbol"),
+                pl.col("timestamp").dt.strftime("%Y%m%d").alias("trade_date"),
+                pl.col("open").cast(pl.Float64),
+                pl.col("high").cast(pl.Float64),
+                pl.col("low").cast(pl.Float64),
+                pl.col("close").cast(pl.Float64),
+                pl.col("volume").cast(pl.Float64),
+            )
+            .select(["symbol", "trade_date", "open", "high", "low", "close", "volume"])
+            .unique(subset=["trade_date"], keep="last")
+            .sort("trade_date")
+        )
+        if cutoff8:
+            sub = sub.filter(pl.col("trade_date") <= cutoff8)
+        if sub.height >= min_rows:
+            dfs.append(sub)
+    if not dfs:
+        return pl.DataFrame()
+    return pl.concat(dfs).sort(["symbol", "trade_date"])
+
+
+def build_alpha_features(panel: pl.DataFrame) -> pl.DataFrame:
+    """Compute strictly causal daily technical & microstructure factors for US & HK."""
+    if panel.is_empty():
+        return panel
+    eps = 1e-9
+    p = panel.sort(["symbol", "trade_date"]).with_columns(
+        (pl.col("close") / pl.col("close").shift(1).over("symbol") - 1.0).alias("ret_1d"),
+        (pl.col("open") / (pl.col("close").shift(1).over("symbol") + eps)).log().alias("on_log"),
+        (pl.col("close") / (pl.col("open") + eps)).log().alias("id_log"),
+        (
+            pl.max_horizontal(
+                pl.col("high") - pl.col("low"),
+                (pl.col("high") - pl.col("close").shift(1).over("symbol")).abs(),
+                (pl.col("low") - pl.col("close").shift(1).over("symbol")).abs(),
+            )
+            / (pl.col("close").shift(1).over("symbol") + eps)
+        ).alias("tr_pct"),
+    )
+    p = p.with_columns(
+        (pl.col("on_log") - pl.col("id_log")).alias("on_id_1d"),
+        pl.col("tr_pct").rolling_mean(14).over("symbol").alias("atr14_pct"),
+        pl.col("ret_1d").rolling_std(20).over("symbol").alias("vol_20d"),
+        pl.col("ret_1d").rolling_std(60).over("symbol").alias("vol_60d"),
+        pl.col("close").ewm_mean(span=5, adjust=False).over("symbol").alias("ema5"),
+        pl.col("close").ewm_mean(span=10, adjust=False).over("symbol").alias("ema10"),
+        pl.col("close").ewm_mean(span=15, adjust=False).over("symbol").alias("ema15"),
+        pl.col("close").ewm_mean(span=20, adjust=False).over("symbol").alias("ema20"),
+        pl.col("close").ewm_mean(span=50, adjust=False).over("symbol").alias("ema50"),
+        (pl.col("close") / (pl.col("close").shift(3).over("symbol") + eps) - 1.0).alias("ret_3d"),
+        (pl.col("close") / (pl.col("close").shift(5).over("symbol") + eps) - 1.0).alias("ret_5d"),
+        (pl.col("close") / (pl.col("close").shift(20).over("symbol") + eps) - 1.0).alias("ret_20d"),
+        (pl.col("close") / (pl.col("close").shift(60).over("symbol") + eps) - 1.0).alias("ret_60d"),
+        (pl.col("close") / (pl.col("close").shift(120).over("symbol") + eps) - 1.0).alias("ret_120d"),
+        (pl.col("close").shift(5).over("symbol") / (pl.col("close").shift(60).over("symbol") + eps) - 1.0).alias("mom_60_s5"),
+        (pl.col("close").shift(20).over("symbol") / (pl.col("close").shift(240).over("symbol") + eps) - 1.0).alias("mom_240_20"),
+    )
+    p = p.with_columns(
+        # US V1 pillars
+        (pl.col("ret_1d").rolling_mean(60).over("symbol") / (pl.col("vol_60d") + 1e-6)).alias("f_sharpe_60d"),
+        pl.col("ret_120d").alias("f_mom_120d"),
+        pl.col("on_id_1d").rolling_sum(3).over("symbol").alias("f_on_id_3d"),
+        ((pl.col("mom_60_s5") - 2.0 * pl.col("ret_5d")) / (pl.col("atr14_pct") + 0.005)).alias("f_trend_pb_60_5"),
+        (-pl.col("ret_3d")).alias("f_rev_3d"),
+        # HK Core pillars
+        (pl.col("close") / (pl.col("high").rolling_max(120).over("symbol") + eps)).alias("f_high120_prox"),
+        ((pl.col("ema10") - pl.col("ema50")) / (pl.col("close") * pl.col("atr14_pct") + eps)).alias("f_ema_10_50_atr"),
+        pl.col("id_log").rolling_sum(20).over("symbol").alias("f_id_ret_20d"),
+        ((pl.col("ema5") - pl.col("ema20")) / (pl.col("close") * pl.col("atr14_pct") + eps)).alias("f_ema_5_20_atr"),
+    )
+    return p.with_columns(
+        (
+            0.30 * _cs_rank("f_sharpe_60d")
+            + 0.25 * _cs_rank("f_mom_120d")
+            + 0.25 * _cs_rank("f_on_id_3d")
+            + 0.20 * _cs_rank("f_trend_pb_60_5")
+        ).alias("score_us_v1"),
+        (
+            0.30 * _cs_rank("f_high120_prox")
+            + 0.25 * _cs_rank("f_ema_10_50_atr")
+            + 0.25 * _cs_rank("f_id_ret_20d")
+            + 0.20 * _cs_rank("f_ema_5_20_atr")
+        ).alias("score_hk_core"),
+    )
+
+
+def compute_us_alpha_targets(
+    store: MarketDataStore,
+    config: AlphaCampaignConfig,
+    *,
+    leverage_scale: float = 1.0,
+    as_of_date: str | None = None,
+) -> tuple[str, list[TargetLeg], dict[str, Any]]:
+    """Compute US_V1_Tech Long + Smart-Short target legs from local daily bars."""
+    panel = load_market_daily_panel(store, "US", min_rows=130, as_of_date=as_of_date)
+    if panel.is_empty():
+        return "", [], {"error": "no_us_daily_data"}
+
+    feat = build_alpha_features(panel)
+    # Require symbols to be fresh (within 2 trading days of panel max date)
+    latest_date = str(feat["trade_date"].max())
+    all_dates = sorted(feat["trade_date"].unique().to_list())
+    min_fresh_date = all_dates[-2] if len(all_dates) >= 2 else latest_date
+
+    # Take each symbol's most recent row as long as it's fresh
+    snap = (
+        feat.filter(pl.col("trade_date") >= min_fresh_date)
+        .sort(["symbol", "trade_date"])
+        .group_by("symbol")
+        .last()
+        .filter(pl.col("score_us_v1").is_finite() & pl.col("vol_20d").is_finite())
+        .sort("score_us_v1", descending=True)
+    )
+    if snap.is_empty():
+        return latest_date, [], {"error": "empty_us_snapshot"}
+
+    rows = snap.to_dicts()
+    legs: list[TargetLeg] = []
+    eff_long = config.us_long_gross * leverage_scale
+    eff_short = config.us_short_gross * leverage_scale
+
+    # Long Top-K (exclude preserve_symbols & pure bond ETFs if desired; keep high-conviction equities)
+    long_picks = [
+        r for r in rows
+        if r["symbol"] not in config.preserve_symbols
+        and r["symbol"] not in {"TLT.US", "SHY.US", "IEF.US"}
+    ][: config.us_top_k]
+
+    if long_picks and eff_long > 0:
+        per_w = min(config.max_single_position_weight, eff_long / len(long_picks))
+        for r in long_picks:
+            ann_vol = float(r["vol_20d"]) * math.sqrt(252.0) * 100.0
+            legs.append(
+                TargetLeg(
+                    symbol=str(r["symbol"]),
+                    market="US",
+                    sleeve="us_v1_long",
+                    side="LONG",
+                    target_weight=round(per_w, 5),
+                    score=round(float(r["score_us_v1"]), 4),
+                    close=round(float(r["close"]), 4),
+                    ann_vol_pct=round(ann_vol, 1),
+                    reason=(
+                        f"US四维共振多头(score={r['score_us_v1']:+.3f}, mom120={r['f_mom_120d']*100:+.1f}%, "
+                        f"sh60={r['f_sharpe_60d']:+.2f}, on_id3={r['f_on_id_3d']*100:+.2f}%)"
+                    ),
+                )
+            )
+
+    # Smart Short Bottom-K: strictly moderate-vol (<60% ann) & confirmed downtrend (close < EMA50)
+    short_picks = [
+        r
+        for r in reversed(rows)
+        if r["symbol"] not in config.preserve_symbols
+        and r["symbol"] not in US_NON_SHORTABLE_HINTS
+        and r["symbol"] not in {"SPY.US", "QQQ.US", "DIA.US", "IWM.US", "TLT.US", "GLD.US"}
+        and float(r["vol_20d"]) * math.sqrt(252.0) <= config.us_short_max_ann_vol
+        and float(r["close"]) < float(r["ema50"])
+    ][: config.us_short_k]
+
+    if short_picks and eff_short > 0:
+        per_sw = min(config.max_single_position_weight, eff_short / len(short_picks))
+        for r in short_picks:
+            ann_vol = float(r["vol_20d"]) * math.sqrt(252.0) * 100.0
+            legs.append(
+                TargetLeg(
+                    symbol=str(r["symbol"]),
+                    market="US",
+                    sleeve="us_v1_smart_short",
+                    side="SHORT",
+                    target_weight=round(-per_sw, 5),
+                    score=round(float(r["score_us_v1"]), 4),
+                    close=round(float(r["close"]), 4),
+                    ann_vol_pct=round(ann_vol, 1),
+                    reason=(
+                        f"US低波破位空头(score={r['score_us_v1']:+.3f}, <EMA50, "
+                        f"mom120={r['f_mom_120d']*100:+.1f}%, vol={ann_vol:.0f}%)"
+                    ),
+                )
+            )
+
+    diag = {
+        "us_universe_scored": snap.height,
+        "us_long_count": len(long_picks),
+        "us_short_count": len(short_picks),
+        "us_long_gross": round(sum(l.target_weight for l in legs if l.target_weight > 0), 4),
+        "us_short_gross": round(sum(-l.target_weight for l in legs if l.target_weight < 0), 4),
+    }
+    return latest_date, legs, diag
+
+
+def compute_hk_alpha_targets(
+    store: MarketDataStore,
+    config: AlphaCampaignConfig,
+    *,
+    leverage_scale: float = 1.0,
+    as_of_date: str | None = None,
+) -> tuple[str, list[TargetLeg], dict[str, Any]]:
+    """Compute HK_Core (4-pillar trend+Southbound) + HK_Semi2x_LeadLag (7709.HK/7747.HK) target legs."""
+    panel = load_market_daily_panel(store, "HK", min_rows=130, as_of_date=as_of_date)
+    if panel.is_empty():
+        return "", [], {"error": "no_hk_daily_data"}
+
+    feat = build_alpha_features(panel)
+    latest_date = str(feat["trade_date"].max())
+    all_dates = sorted(feat["trade_date"].unique().to_list())
+    min_fresh_date = all_dates[-2] if len(all_dates) >= 2 else latest_date
+
+    snap = (
+        feat.filter(pl.col("trade_date") >= min_fresh_date)
+        .sort(["symbol", "trade_date"])
+        .group_by("symbol")
+        .last()
+        .filter(pl.col("score_hk_core").is_finite() & pl.col("vol_20d").is_finite())
+        .sort("score_hk_core", descending=True)
+    )
+    rows = snap.to_dicts()
+    legs: list[TargetLeg] = []
+
+    # 1. HK Core: top-K above EMA50 (excluding 7709/7747 handled by dedicated lead-lag sleeve)
+    eff_hk = config.hk_core_gross * leverage_scale
+    hk_picks = [
+        r
+        for r in rows
+        if r["symbol"] not in config.preserve_symbols
+        and r["symbol"] not in {"7709.HK", "7747.HK"}
+        and float(r["close"]) >= float(r["ema50"])
+    ][: config.hk_core_top_k]
+
+    if hk_picks and eff_hk > 0:
+        per_w = min(config.max_single_position_weight, eff_hk / len(hk_picks))
+        for r in hk_picks:
+            ann_vol = float(r["vol_20d"]) * math.sqrt(252.0) * 100.0
+            legs.append(
+                TargetLeg(
+                    symbol=str(r["symbol"]),
+                    market="HK",
+                    sleeve="hk_core",
+                    side="LONG",
+                    target_weight=round(per_w, 5),
+                    score=round(float(r["score_hk_core"]), 4),
+                    close=round(float(r["close"]), 4),
+                    ann_vol_pct=round(ann_vol, 1),
+                    reason=(
+                        f"HK四维趋势动量(score={r['score_hk_core']:+.3f}, "
+                        f"hi120={r['f_high120_prox']*100:.1f}%, id20={r['f_id_ret_20d']*100:+.1f}%)"
+                    ),
+                )
+            )
+
+    # 2. HK Semi 2x Lead-Lag (stamp-duty-free 7709.HK & 7747.HK driven by US SOXX.US + EMA5/EMA15)
+    soxx_df = store.load_bars_df("SOXX.US", Period.DAY, adjust=AdjustMode.FORWARD)
+    soxx_r1, soxx_r3 = 0.0, 0.0
+    soxx_dt = ""
+    if soxx_df.height >= 5:
+        sdf = soxx_df.sort("timestamp")
+        if as_of_date:
+            cutoff8 = as_of_date.replace("-", "").strip()[:8]
+            sdf = sdf.filter(pl.col("timestamp").dt.strftime("%Y%m%d") <= cutoff8)
+        if sdf.height >= 4:
+            cs = sdf["close"].to_list()
+            soxx_r1 = cs[-1] / cs[-2] - 1.0
+            soxx_r3 = cs[-1] / cs[-4] - 1.0
+            soxx_dt = str(sdf["timestamp"][-1])[:10]
+
+    us_semi_bull = (soxx_r3 > 0.015) or (soxx_r1 > 0.012)
+    eff_semi = config.hk_semi2x_gross * leverage_scale
+    semi_signals: dict[str, dict[str, Any]] = {}
+    semi_candidates: list[tuple[str, float, float, float, str]] = []
+
+    for sym in ("7709.HK", "7747.HK"):
+        df = store.load_bars_df(sym, Period.DAY, adjust=AdjustMode.FORWARD)
+        if df.height < 25:
+            continue
+        df = df.sort("timestamp")
+        if as_of_date:
+            cutoff8 = as_of_date.replace("-", "").strip()[:8]
+            df = df.filter(pl.col("timestamp").dt.strftime("%Y%m%d") <= cutoff8)
+        if df.height < 20:
+            continue
+        df = df.with_columns(
+            pl.col("close").ewm_mean(span=5, adjust=False).alias("ema5"),
+            pl.col("close").ewm_mean(span=15, adjust=False).alias("ema15"),
+            (pl.col("close") / pl.col("close").shift(1) - 1.0).rolling_std(20).alias("vol20"),
+        )
+        last = df.tail(1).to_dicts()[0]
+        c_px = float(last["close"])
+        e5 = float(last["ema5"])
+        e15 = float(last["ema15"])
+        ann_v = float(last["vol20"] or 0.05) * math.sqrt(252.0) * 100.0
+        uptrend = e5 > e15 and c_px > e15
+        mult = 1.0 if (uptrend and us_semi_bull) else (0.5 if uptrend else 0.0)
+        semi_signals[sym] = {
+            "close": round(c_px, 3),
+            "ema5": round(e5, 3),
+            "ema15": round(e15, 3),
+            "uptrend": uptrend,
+            "us_semi_bull": us_semi_bull,
+            "weight_mult": mult,
+        }
+        if mult > 0 and eff_semi > 0:
+            w_leg = min(config.max_single_position_weight, (eff_semi / 2.0) * mult)
+            semi_candidates.append(
+                (
+                    sym,
+                    w_leg,
+                    c_px,
+                    ann_v,
+                    f"美股半导体领先联动(SOXX 3d={soxx_r3*100:+.1f}%/1d={soxx_r1*100:+.1f}%) + EMA5({e5:.2f})>EMA15({e15:.2f})免印花税",
+                )
+            )
+
+    for sym, w_leg, c_px, ann_v, reason in semi_candidates:
+        legs.append(
+            TargetLeg(
+                symbol=sym,
+                market="HK",
+                sleeve="hk_semi2x_leadlag",
+                side="LONG",
+                target_weight=round(w_leg, 5),
+                score=1.0 if us_semi_bull else 0.5,
+                close=round(c_px, 4),
+                ann_vol_pct=round(ann_v, 1),
+                reason=reason,
+            )
+        )
+
+    diag = {
+        "hk_universe_scored": snap.height,
+        "hk_core_count": len(hk_picks),
+        "soxx_date": soxx_dt,
+        "soxx_ret_1d_pct": round(soxx_r1 * 100.0, 2),
+        "soxx_ret_3d_pct": round(soxx_r3 * 100.0, 2),
+        "hk_semi2x": semi_signals,
+    }
+    return latest_date, legs, diag
+
+
+def build_alpha_plan(
+    store: MarketDataStore,
+    config: AlphaCampaignConfig | None = None,
+    *,
+    current_drawdown_pct: float = 0.0,
+    as_of_date: str | None = None,
+) -> AlphaPlan:
+    """Build unified US + HK target portfolio plan with drawdown-brake scaling."""
+    cfg = config or AlphaCampaignConfig()
+    if current_drawdown_pct >= cfg.hard_kill_drawdown_pct:
+        lev_scale = 0.0
+    elif current_drawdown_pct >= cfg.drawdown_brake_pct:
+        lev_scale = cfg.drawdown_brake_scale
+    else:
+        lev_scale = 1.0
+
+    us_dt, us_legs, us_diag = compute_us_alpha_targets(
+        store, cfg, leverage_scale=lev_scale, as_of_date=as_of_date
+    )
+    hk_dt, hk_legs, hk_diag = compute_hk_alpha_targets(
+        store, cfg, leverage_scale=lev_scale, as_of_date=as_of_date
+    )
+
+    all_legs = us_legs + hk_legs
+    # Enforce hard portfolio-wide gross leverage cap
+    gross = sum(abs(l.target_weight) for l in all_legs)
+    if gross > cfg.max_total_gross_leverage and gross > 0:
+        shrink = cfg.max_total_gross_leverage / gross
+        all_legs = [
+            TargetLeg(
+                symbol=l.symbol,
+                market=l.market,
+                sleeve=l.sleeve,
+                side=l.side,
+                target_weight=round(l.target_weight * shrink, 5),
+                score=l.score,
+                close=l.close,
+                ann_vol_pct=l.ann_vol_pct,
+                reason=l.reason,
+            )
+            for l in all_legs
+        ]
+
+    total_long = sum(l.target_weight for l in all_legs if l.target_weight > 0)
+    total_short = sum(-l.target_weight for l in all_legs if l.target_weight < 0)
+
+    return AlphaPlan(
+        as_of_utc=datetime.now(timezone.utc).isoformat(),
+        us_as_of_date=us_dt,
+        hk_as_of_date=hk_dt,
+        leverage_scale=lev_scale,
+        legs=all_legs,
+        diagnostics={
+            **us_diag,
+            **hk_diag,
+            "total_long_gross": round(total_long, 4),
+            "total_short_gross": round(total_short, 4),
+            "total_gross_leverage": round(total_long + total_short, 4),
+            "net_exposure": round(total_long - total_short, 4),
+            "drawdown_pct": round(current_drawdown_pct * 100.0, 2),
+        },
+    )
+
+
+def run_rolling_factor_audit(
+    store: MarketDataStore,
+    *,
+    report_path: Path | None = None,
+) -> dict[str, Any]:
+    """Re-evaluate our factor library on rolling recent OOS windows to monitor IC health & new candidates."""
+    audit: dict[str, Any] = {
+        "ran_at_utc": datetime.now(timezone.utc).isoformat(),
+        "markets": {},
+    }
+    split_cfg = SplitConfig(
+        train_start="20190101", train_end="20231231",
+        valid_start="20240101", valid_end="20250630",
+        test_start="20250701", test_end="20261231",
+    )
+    for mkt, cost_bps, horizon in [("US", 8.0, 3), ("HK", 18.0, 5)]:
+        panel = load_market_daily_panel(store, mkt, min_rows=180)
+        if panel.is_empty():
+            continue
+        feat = build_alpha_features(panel).with_columns(
+            (pl.col("open").shift(-(horizon + 1)).over("symbol") / pl.col("open").shift(-1).over("symbol") - 1.0).alias("fwd_ret")
+        )
+        candidates = [
+            "f_sharpe_60d", "f_mom_120d", "f_on_id_3d", "f_trend_pb_60_5", "f_rev_3d",
+            "f_high120_prox", "f_ema_10_50_atr", "f_id_ret_20d", "f_ema_5_20_atr",
+            "score_us_v1" if mkt == "US" else "score_hk_core",
+        ]
+        fw = FactorFirewall(
+            FactorFirewallConfig(
+                min_train_abs_ic=0.006,
+                min_valid_abs_ic=0.008,
+                min_test_abs_ic=0.010,
+                min_train_t_stat=0.8,
+                min_valid_icir=0.04,
+                min_monotonicity=0.1,
+                max_pairwise_corr=0.75,
+                require_same_sign_all_splits=True,
+            )
+        )
+        rows: list[dict[str, Any]] = []
+        for fc in candidates:
+            rep = evaluate_cross_sectional_factor(
+                feat,
+                name=fc,
+                hypothesis=f"rolling_audit:{mkt}:{fc}",
+                factor_col=fc,
+                fwd_ret_col="fwd_ret",
+                horizon=horizon,
+                rebalance_freq=horizon,
+                top_k=6,
+                cost_bps_one_way=cost_bps,
+                min_cross_section=15,
+                split_cfg=split_cfg,
+                fixed_direction=1,
+            )
+            fdf = feat.select("trade_date", "symbol", pl.col(fc).cast(pl.Float64).alias("factor_val"))
+            passed = fw.submit(rep, fdf, allow_replace=True)
+            tr, va, te = rep.splits["train"], rep.splits["valid"], rep.splits["test"]
+            rows.append(
+                {
+                    "factor": fc,
+                    "train_ic": round(tr.mean_rank_ic, 4),
+                    "valid_ic": round(va.mean_rank_ic, 4),
+                    "recent_oos_ic": round(te.mean_rank_ic, 4),
+                    "recent_oos_icir": round(te.rank_icir, 3),
+                    "recent_q5_ann_pct": te.q5_ann_ret_pct,
+                    "recent_ls_sharpe": te.ls_sharpe,
+                    "passed_firewall": passed,
+                }
+            )
+        rows.sort(key=lambda x: x["recent_oos_icir"], reverse=True)
+        audit["markets"][mkt] = {
+            "latest_date": str(feat["trade_date"].max()),
+            "symbols": int(feat["symbol"].n_unique()),
+            "factors": rows,
+        }
+
+    if report_path is not None:
+        report_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = report_path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(audit, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(report_path)
+    return audit

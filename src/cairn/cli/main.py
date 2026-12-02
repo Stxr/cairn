@@ -114,6 +114,12 @@ factor_app = typer.Typer(
 )
 app.add_typer(factor_app, name="factor")
 
+campaign_app = typer.Typer(
+    help="模拟盘多因子自动调仓与滚动因子挖掘战役（严格仅限 PAPER 模拟盘）",
+    no_args_is_help=True,
+)
+app.add_typer(campaign_app, name="campaign")
+
 jin10_app = typer.Typer(
     help="金十数据 MCP 财经数据服务（7x24 快讯 / 深度资讯 / 本周财经日历 / 宏观行情 / 配额管理）",
     no_args_is_help=True,
@@ -3586,6 +3592,364 @@ def jin10_codes(
     for r in rows:
         table.add_row(r["code"], r["name"], r["group"])
     console.print(table)
+
+
+@campaign_app.command("plan")
+def campaign_plan_cmd(
+    markets: str = typer.Option("US,HK", "--markets", "-m", help="目标市场（逗号分隔：US,HK）"),
+    as_json: bool = typer.Option(False, "--json", help="以 JSON 格式输出"),
+) -> None:
+    """离线预览当前多因子战役目标组合权重与仓位计划（零交易下单）。"""
+    from cairn.execution.paper_rebalancer import compute_current_drawdown_pct, load_campaign_state
+    from cairn.research.alpha_campaign import AlphaCampaignConfig, build_alpha_plan
+
+    settings, _, store, _, _ = _load_runtime()
+    cfg = AlphaCampaignConfig()
+    state = load_campaign_state(settings.cairn_data_dir / "alpha_campaign_state.json", cfg)
+    dd = compute_current_drawdown_pct(state, float(state.get("latest_nav_hkd") or cfg.baseline_nav_hkd))
+    plan = build_alpha_plan(store, cfg, current_drawdown_pct=dd)
+    mkt_set = {m.strip().upper() for m in markets.split(",") if m.strip()}
+    merged = plan.merged_weights(markets=mkt_set or None)
+
+    if as_json:
+        typer.echo(json.dumps(plan.to_dict(), ensure_ascii=False, indent=2))
+        return
+
+    table = Table(
+        title=(
+            f"Cairn Alpha 战役目标组合（US={plan.us_as_of_date} · HK={plan.hk_as_of_date} · "
+            f"杠杆系数={plan.leverage_scale:.2f}x · 总敞口={plan.diagnostics.get('total_gross_leverage', 0):.2f}x）"
+        )
+    )
+    table.add_column("标的", style="bold cyan")
+    table.add_column("市场", justify="center")
+    table.add_column("袖子", style="dim")
+    table.add_column("方向", justify="center")
+    table.add_column("目标权重", justify="right")
+    table.add_column("评分", justify="right")
+    table.add_column("收盘价", justify="right")
+    table.add_column("年化波动", justify="right")
+    table.add_column("因子依据")
+    for leg in sorted(merged.values(), key=lambda x: x.target_weight, reverse=True):
+        side_s = "[green]LONG[/green]" if leg.target_weight > 0 else "[red]SHORT[/red]"
+        table.add_row(
+            leg.symbol,
+            leg.market,
+            leg.sleeve,
+            side_s,
+            f"{leg.target_weight * 100:+.1f}%",
+            f"{leg.score:+.3f}",
+            f"{leg.close:.2f}",
+            f"{leg.ann_vol_pct:.0f}%",
+            leg.reason,
+        )
+    console.print(table)
+
+
+@campaign_app.command("rebalance")
+def campaign_rebalance_cmd(
+    markets: str = typer.Option("US,HK", "--markets", "-m", help="执行调仓市场（US / HK / US,HK）"),
+    execute: bool = typer.Option(False, "--execute", help="真实提交至长桥模拟盘（默认仅演练预览）"),
+    semi_only: bool = typer.Option(False, "--semi-only", help="仅调整港股免印花税半导体 2x ETP 袖子（7709.HK/7747.HK），不动 HK Core 个股"),
+    force_close: Optional[str] = typer.Option(None, "--force-close", help="强制平仓指定标的（逗号分隔）"),
+    as_json: bool = typer.Option(False, "--json", help="以 JSON 格式输出"),
+) -> None:
+    """对齐长桥模拟盘实时持仓并执行多因子目标权重调仓（默认 dry-run，加 --execute 真实下模拟单）。"""
+    from longbridge.openapi import AsyncQuoteContext, AsyncTradeContext
+
+    from cairn.broker.auth import build_sdk_config_and_http
+    from cairn.core.models import ExecutionMode
+    from cairn.execution.paper_rebalancer import PaperPortfolioRebalancer
+    from cairn.research.alpha_campaign import AlphaCampaignConfig
+
+    settings, state_db, store, _, _ = _load_runtime()
+    mkt_set = {m.strip().upper() for m in markets.split(",") if m.strip()}
+    fc_set = {s.strip().upper() for s in (force_close or "").split(",") if s.strip()}
+
+    async def _run() -> dict[str, Any]:
+        cfg_sdk, _ = await build_sdk_config_and_http(
+            settings,
+            use_http_pull=True,
+            execution_mode=ExecutionMode.PAPER,
+            allow_interactive_oauth=False,
+        )
+        tctx = AsyncTradeContext.create(cfg_sdk, loop_=asyncio.get_running_loop())
+        qctx = AsyncQuoteContext.create(cfg_sdk, loop_=asyncio.get_running_loop())
+        rebal = PaperPortfolioRebalancer(
+            settings=settings,
+            state_db=state_db,
+            store=store,
+            trade_ctx=tctx,
+            quote_ctx=qctx,
+            config=AlphaCampaignConfig(),
+        )
+        return await rebal.execute_rebalance(
+            markets=mkt_set,
+            execute=execute,
+            force_close_symbols=fc_set or None,
+            only_symbols={"7709.HK", "7747.HK"} if semi_only else None,
+        )
+
+    res = asyncio.run(_run())
+    if as_json:
+        typer.echo(json.dumps(res, ensure_ascii=False, indent=2))
+        return
+
+    acct = res["account"]
+    console.print(
+        f"[bold]Cairn 模拟盘战役[/bold] · 模式={'[bold green]EXECUTE[/bold green]' if execute else '[yellow]DRY-RUN[/yellow]'} "
+        f"· 市场={','.join(res['markets'])}\n"
+        f"净资产: [bold cyan]{acct['nav_hkd']:,.2f} HKD[/bold cyan] · "
+        f"累计盈亏: [{'green' if res['profit_hkd'] >= 0 else 'red'}]{res['profit_hkd']:+,.2f} HKD[/{'green' if res['profit_hkd'] >= 0 else 'red'}] "
+        f"(目标进度 {res['progress_pct']:+.2f}% / 100万) · 回撤 {res['drawdown_pct']:.2f}%"
+    )
+    items = res["execution_results"] if execute else res["orders_plan"]
+    if not items:
+        console.print("[dim]当前组合已与目标权重对齐，无需调仓。[/dim]")
+        return
+    tbl = Table(title="模拟盘调仓清单" + ("（已提交）" if execute else "（预览）"))
+    tbl.add_column("标的", style="bold")
+    tbl.add_column("方向", justify="center")
+    tbl.add_column("现有", justify="right")
+    tbl.add_column("目标", justify="right")
+    tbl.add_column("变动", justify="right")
+    tbl.add_column("参考价", justify="right")
+    tbl.add_column("估算金额(HKD)", justify="right")
+    if execute:
+        tbl.add_column("状态", style="cyan")
+    for it in items:
+        sd = "[green]BUY[/green]" if it["side"] == "BUY" else "[red]SELL[/red]"
+        row = [
+            str(it["symbol"]),
+            sd,
+            str(it["current_qty"]),
+            str(it["target_qty"]),
+            f"{it['delta_qty']:+d}",
+            f"{float(it['ref_price']):.2f}",
+            f"{float(it['est_notional_hkd']):,.0f}",
+        ]
+        if execute:
+            st = str(it.get("status", ""))
+            oid = it.get("order_id") or it.get("reason") or ""
+            row.append(f"{st} {oid}".strip())
+        tbl.add_row(*row)
+    console.print(tbl)
+
+
+@campaign_app.command("status")
+def campaign_status_cmd(
+    as_json: bool = typer.Option(False, "--json", help="以 JSON 格式输出"),
+) -> None:
+    """查看模拟盘战役实时净值、累计收益、目标进度与当前持仓。"""
+    from longbridge.openapi import AsyncQuoteContext, AsyncTradeContext
+
+    from cairn.broker.auth import build_sdk_config_and_http
+    from cairn.core.models import ExecutionMode
+    from cairn.execution.paper_rebalancer import (
+        PaperPortfolioRebalancer,
+        compute_current_drawdown_pct,
+        load_campaign_state,
+    )
+    from cairn.research.alpha_campaign import AlphaCampaignConfig
+
+    settings, state_db, store, _, _ = _load_runtime()
+    cfg = AlphaCampaignConfig()
+
+    async def _snap() -> dict[str, Any]:
+        cfg_sdk, _ = await build_sdk_config_and_http(
+            settings,
+            use_http_pull=True,
+            execution_mode=ExecutionMode.PAPER,
+            allow_interactive_oauth=False,
+        )
+        tctx = AsyncTradeContext.create(cfg_sdk, loop_=asyncio.get_running_loop())
+        qctx = AsyncQuoteContext.create(cfg_sdk, loop_=asyncio.get_running_loop())
+        rebal = PaperPortfolioRebalancer(
+            settings=settings,
+            state_db=state_db,
+            store=store,
+            trade_ctx=tctx,
+            quote_ctx=qctx,
+            config=cfg,
+        )
+        return await rebal.fetch_account_snapshot()
+
+    acct = asyncio.run(_snap())
+    state = load_campaign_state(settings.cairn_data_dir / "alpha_campaign_state.json", cfg)
+    nav = float(acct["nav_hkd"])
+    base = float(state.get("baseline_nav_hkd") or cfg.baseline_nav_hkd)
+    profit = nav - base
+    prog = (profit / cfg.target_profit_hkd) * 100.0
+    dd = compute_current_drawdown_pct(state, nav) * 100.0
+    out = {
+        "campaign": cfg.campaign_name,
+        "window": f"{cfg.start_date} -> {cfg.end_date}",
+        "baseline_nav_hkd": base,
+        "current_nav_hkd": nav,
+        "profit_hkd": round(profit, 2),
+        "target_profit_hkd": cfg.target_profit_hkd,
+        "progress_pct": round(prog, 2),
+        "drawdown_pct": round(dd, 2),
+        "buy_power_hkd": acct["buy_power_hkd"],
+        "max_finance_hkd": acct["max_finance_hkd"],
+        "positions": acct["positions"],
+        "last_rebalance_by_market": state.get("last_rebalance_by_market", {}),
+    }
+    if as_json:
+        typer.echo(json.dumps(out, ensure_ascii=False, indent=2))
+        return
+
+    console.print(
+        f"[bold]Cairn 1个月100万模拟盘战役[/bold] ({cfg.start_date} → {cfg.end_date})\n"
+        f"起始净值: {base:,.2f} HKD · 当前净值: [bold cyan]{nav:,.2f} HKD[/bold cyan] · "
+        f"累计盈亏: [{'green' if profit >= 0 else 'red'}]{profit:+,.2f} HKD[/{'green' if profit >= 0 else 'red'}] "
+        f"([bold]{prog:+.2f}%[/bold] / 100万) · 回撤: {dd:.2f}%\n"
+        f"购买力: {acct['buy_power_hkd']:,.2f} HKD · 融资额度: {acct['max_finance_hkd']:,.2f} HKD"
+    )
+    pt = Table(title=f"长桥模拟盘实时持仓 ({len(acct['positions'])} 只)")
+    pt.add_column("标的", style="bold")
+    pt.add_column("数量", justify="right")
+    pt.add_column("可用", justify="right")
+    pt.add_column("成本价", justify="right")
+    pt.add_column("币种", justify="center")
+    for p in acct["positions"].values():
+        pt.add_row(p["symbol"], str(p["quantity"]), str(p["available_quantity"]), f"{p['cost_price']:.3f}", p["currency"])
+    console.print(pt)
+
+
+@campaign_app.command("mine")
+def campaign_mine_cmd(
+    as_json: bool = typer.Option(False, "--json", help="以 JSON 格式输出"),
+) -> None:
+    """运行滚动因子健康度体检与样本外 IC 追踪审计，写入 ~/.cairn/reports/alpha_campaign/。"""
+    from cairn.research.alpha_campaign import run_rolling_factor_audit
+
+    settings, _, store, _, _ = _load_runtime()
+    rep_path = settings.cairn_reports_dir / "alpha_campaign" / "factor_audit_latest.json"
+    audit = run_rolling_factor_audit(store, report_path=rep_path)
+    if as_json:
+        typer.echo(json.dumps(audit, ensure_ascii=False, indent=2))
+        return
+    for mkt, info in audit.get("markets", {}).items():
+        tbl = Table(title=f"{mkt} 滚动因子审计（截至 {info['latest_date']} · {info['symbols']} 标的）")
+        tbl.add_column("因子", style="cyan")
+        tbl.add_column("Train IC", justify="right")
+        tbl.add_column("Valid IC", justify="right")
+        tbl.add_column("近期 OOS IC", justify="right")
+        tbl.add_column("近期 ICIR", justify="right")
+        tbl.add_column("近期 Q5 年化", justify="right")
+        tbl.add_column("L/S Sharpe", justify="right")
+        tbl.add_column("防火墙", justify="center")
+        for r in info["factors"]:
+            fw_s = "[green]PASS[/green]" if r["passed_firewall"] else "[yellow]WATCH[/yellow]"
+            tbl.add_row(
+                r["factor"],
+                f"{r['train_ic']:+.4f}",
+                f"{r['valid_ic']:+.4f}",
+                f"{r['recent_oos_ic']:+.4f}",
+                f"{r['recent_oos_icir']:+.3f}",
+                f"{r['recent_q5_ann_pct']:+.1f}%",
+                f"{r['recent_ls_sharpe']:+.2f}",
+                fw_s,
+            )
+        console.print(tbl)
+    console.print(f"[dim]已归档至 {rep_path}[/dim]")
+
+
+@campaign_app.command("schedule")
+def campaign_schedule_cmd(
+    install: bool = typer.Option(False, "--install", help="安装并加载 macOS launchd 模拟盘自动调仓与因子挖掘定时任务"),
+    uninstall: bool = typer.Option(False, "--uninstall", help="卸载并移除模拟盘战役 launchd 定时任务"),
+) -> None:
+    """管理模拟盘战役的 macOS launchd 定时任务（美股周一/四 22:35、港股周一 09:35 全量 + 周二~五 09:35 半导体2x联动、每日因子体检）。"""
+    import plistlib
+    import shutil
+    import subprocess
+
+    settings, _, _, _, _ = _load_runtime()
+    la_dir = Path.home() / "Library" / "LaunchAgents"
+    la_dir.mkdir(parents=True, exist_ok=True)
+    cairn_bin = shutil.which("cairn") or str(Path.home() / ".local" / "bin" / "cairn")
+    logs_dir = settings.cairn_logs_dir
+    logs_dir.mkdir(parents=True, exist_ok=True)
+
+    jobs: list[tuple[str, list[str], list[dict[str, int]], str]] = [
+        (
+            "com.cairn.campaign-us",
+            ["/usr/bin/caffeinate", "-i", cairn_bin, "campaign", "rebalance", "--markets", "US", "--execute"],
+            [{"Weekday": 1, "Hour": 22, "Minute": 35}, {"Weekday": 4, "Hour": 22, "Minute": 35}],
+            str(logs_dir / "campaign-us.log"),
+        ),
+        (
+            "com.cairn.campaign-hk-core",
+            ["/usr/bin/caffeinate", "-i", cairn_bin, "campaign", "rebalance", "--markets", "HK", "--execute"],
+            [{"Weekday": 1, "Hour": 9, "Minute": 35}],
+            str(logs_dir / "campaign-hk.log"),
+        ),
+        (
+            "com.cairn.campaign-hk-semi",
+            ["/usr/bin/caffeinate", "-i", cairn_bin, "campaign", "rebalance", "--markets", "HK", "--semi-only", "--execute"],
+            [{"Weekday": d, "Hour": 9, "Minute": 35} for d in (2, 3, 4, 5)],
+            str(logs_dir / "campaign-hk.log"),
+        ),
+        (
+            "com.cairn.campaign-mine",
+            ["/usr/bin/caffeinate", "-i", cairn_bin, "campaign", "mine"],
+            [
+                *[{"Weekday": d, "Hour": 7, "Minute": 15} for d in (1, 2, 3, 4, 5)],
+                *[{"Weekday": d, "Hour": 17, "Minute": 15} for d in (1, 2, 3, 4, 5)],
+            ],
+            str(logs_dir / "campaign-mine.log"),
+        ),
+    ]
+
+    if uninstall:
+        for label, _, _, _ in jobs:
+            plist_path = la_dir / f"{label}.plist"
+            subprocess.run(["launchctl", "unload", str(plist_path)], check=False, capture_output=True)
+            if plist_path.exists():
+                plist_path.unlink()
+            console.print(f"[yellow]已卸载 {label}[/yellow]")
+        return
+
+    if install:
+        env = {
+            "CAIRN_HOME": str(settings.cairn_home),
+            "HOME": str(Path.home()),
+            "PATH": f"{Path.home()}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+            "PYTHONUNBUFFERED": "1",
+        }
+        for label, args, cal, log_file in jobs:
+            plist_path = la_dir / f"{label}.plist"
+            payload = {
+                "Label": label,
+                "ProgramArguments": args,
+                "EnvironmentVariables": env,
+                "WorkingDirectory": str(settings.cairn_home),
+                "StartCalendarInterval": cal,
+                "RunAtLoad": False,
+                "KeepAlive": False,
+                "Nice": 10,
+                "ProcessType": "Background",
+                "StandardOutPath": log_file,
+                "StandardErrorPath": log_file,
+            }
+            tmp = plist_path.with_suffix(".plist.tmp")
+            tmp.write_bytes(plistlib.dumps(payload))
+            os.replace(tmp, plist_path)
+            subprocess.run(["launchctl", "unload", str(plist_path)], check=False, capture_output=True)
+            subprocess.run(["launchctl", "load", str(plist_path)], check=False, capture_output=True)
+            console.print(f"[green]✓ 已安装并加载 {label}[/green] -> {plist_path}")
+        return
+
+    tbl = Table(title="Cairn 模拟盘战役 launchd 定时任务")
+    tbl.add_column("Label", style="cyan")
+    tbl.add_column("已安装", justify="center")
+    tbl.add_column("日志路径", style="dim")
+    for label, _, _, log_file in jobs:
+        exists = (la_dir / f"{label}.plist").exists()
+        tbl.add_row(label, "[green]YES[/green]" if exists else "[dim]NO[/dim]", log_file)
+    console.print(tbl)
 
 
 if __name__ == "__main__":
