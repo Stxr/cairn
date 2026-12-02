@@ -1,11 +1,14 @@
-import { useEffect, useMemo, useState } from "react";
+import { Fragment, useEffect, useId, useMemo, useState } from "react";
 import {
   Activity,
   ArrowUpRight,
   Bell,
+  Bookmark,
   Bot,
   Check,
   CheckSquare,
+  ChevronDown,
+  ChevronRight,
   Clock,
   Edit3,
   Loader2,
@@ -133,6 +136,25 @@ export function LiveMonitorView({
   const [channelBusyKey, setChannelBusyKey] = useState<string | null>(null);
   const [macroBusy, setMacroBusy] = useState(false);
   const [macroSchedBusy, setMacroSchedBusy] = useState(false);
+
+  // Compact strategy table filters & row expansion state
+  const strategyTableHeadingId = useId();
+  const [strategySearch, setStrategySearch] = useState<string>("");
+  const [strategyPeriodFilter, setStrategyPeriodFilter] = useState<"ALL" | "D1" | "INTRADAY">("ALL");
+  const [strategyStatusFilter, setStrategyStatusFilter] = useState<"ALL" | "ENABLED" | "DISABLED">("ALL");
+  const [expandedStrategies, setExpandedStrategies] = useState<Record<string, boolean>>({});
+
+  const toggleStrategyExpanded = (name: string) => {
+    setExpandedStrategies((prev) => ({ ...prev, [name]: !prev[name] }));
+  };
+
+  const strategyMetaByType = useMemo(() => {
+    const map: Record<string, StrategyMeta> = {};
+    for (const b of strategyBuiltins) {
+      map[b.type] = b;
+    }
+    return map;
+  }, [strategyBuiltins]);
 
   const editingStrategyMeta = useMemo<StrategyMeta | null>(() => {
     if (!editingStrategy) return null;
@@ -678,6 +700,46 @@ export function LiveMonitorView({
     [visibleWatchlistItems]
   );
 
+  const strategyStats = useMemo(() => {
+    const all = snapshot?.strategies ?? [];
+    let enabled = 0;
+    let d1 = 0;
+    let intraday = 0;
+    for (const st of all) {
+      if (st.enabled) enabled += 1;
+      if (st.period === "day") d1 += 1;
+      else intraday += 1;
+    }
+    return { total: all.length, enabled, disabled: all.length - enabled, d1, intraday };
+  }, [snapshot?.strategies]);
+
+  const filteredStrategies = useMemo(() => {
+    const all = snapshot?.strategies ?? [];
+    const q = strategySearch.trim().toLowerCase();
+    return all.filter((st) => {
+      if (strategyPeriodFilter === "D1" && st.period !== "day") return false;
+      if (strategyPeriodFilter === "INTRADAY" && st.period === "day") return false;
+      if (strategyStatusFilter === "ENABLED" && !st.enabled) return false;
+      if (strategyStatusFilter === "DISABLED" && st.enabled) return false;
+      if (!q) return true;
+      const displayName = (strategyMetaByType[st.type]?.display_name ?? st.type).toLowerCase();
+      if (st.name.toLowerCase().includes(q) || st.type.toLowerCase().includes(q) || displayName.includes(q)) {
+        return true;
+      }
+      return st.symbols.some((sym) => {
+        const symName = (mergedSymbolNames[sym.toUpperCase()] ?? "").toLowerCase();
+        return sym.toLowerCase().includes(q) || symName.includes(q);
+      });
+    });
+  }, [
+    snapshot?.strategies,
+    strategySearch,
+    strategyPeriodFilter,
+    strategyStatusFilter,
+    strategyMetaByType,
+    mergedSymbolNames,
+  ]);
+
   const modeBadge =
     snapshot?.execution_mode === "live"
       ? "bg-rose-500/15 text-rose-300 border-rose-500/40"
@@ -817,340 +879,372 @@ export function LiveMonitorView({
         )}
       </div>
 
-      {/* Watchlist Management Toolbar (Unified with CLI `cairn watchlist` & Feishu `/watch`) */}
-      <div className="rounded-xl border border-slate-800/80 bg-[#0d1424]/95 px-4 py-3 space-y-2.5">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex flex-wrap items-center gap-2.5 flex-1 min-w-[280px]">
-            <span className="text-xs font-semibold text-slate-200 shrink-0">管理三地观察池</span>
-            <SymbolMultiInput
-              className="flex-1 min-w-[260px] max-w-xl"
-              symbols={newWatchSymbols}
-              symbolNames={{ ...symbolNames, ...pendingWatchNames }}
-              onChange={setNewWatchSymbols}
-              onResolveName={(sym, name) => {
-                setPendingWatchNames((prev) => ({ ...prev, [sym]: name }));
-                onResolveSymbolName?.(sym, name);
-              }}
-              onCatalogSynced={onDataChanged}
-              placeholder="搜索并多选添加，如 工业富联 / NVDA / 腾讯（支持逗号粘贴多代码）"
-            />
-            <button
-              type="button"
-              disabled={actionBusy === "watch_add" || newWatchSymbols.length === 0}
-              onClick={() => void handleBatchAddWatchlist()}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-cyan-500/20 border border-cyan-500/40 px-3 py-1.5 text-xs font-semibold text-cyan-200 hover:bg-cyan-500/30 disabled:opacity-45 transition cursor-pointer shrink-0"
-            >
-              {actionBusy === "watch_add" ? (
-                <Loader2 className="w-3.5 h-3.5 animate-spin" />
-              ) : (
-                <Plus className="w-3.5 h-3.5" />
-              )}
-              {newWatchSymbols.length > 1
-                ? `批量添加 (${newWatchSymbols.length})`
-                : "添加到观察池"}
-            </button>
+      {/* Collapsible Watchlist Bar (Default collapsed: background sync already covers cached 1m corpus + enabled strategies) */}
+      <details className="group rounded-xl border border-slate-800/80 bg-[#0d1424]/95">
+        <summary className="list-none [&::-webkit-details-marker]:hidden cursor-pointer select-none px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 hover:bg-slate-900/40 rounded-xl transition">
+          <div className="flex flex-wrap items-center gap-2 min-w-0">
+            <ChevronRight className="w-3.5 h-3.5 text-slate-400 transition-transform group-open:rotate-90 shrink-0" />
+            <Bookmark className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+            <span className="text-xs font-semibold text-slate-200 shrink-0">三地自选观察池</span>
+            <span className="px-2 py-0.5 rounded-full border border-slate-700/80 bg-slate-900/80 text-[10px] font-mono-num text-slate-300 shrink-0">
+              {(snapshot?.watchlist ?? []).length} 只
+              {(snapshot?.watchlist ?? []).length > 0 &&
+                ` · HK ${groupedWatchlist.HK.length} · US ${groupedWatchlist.US.length} · CN ${groupedWatchlist.CN.length}`}
+            </span>
+            {(snapshot?.watchlist ?? []).length > 0 && (
+              <div className="hidden sm:flex items-center gap-1.5 min-w-0">
+                {(snapshot?.watchlist ?? []).slice(0, 4).map((w) => (
+                  <span
+                    key={w.symbol}
+                    className="inline-flex items-center gap-1 rounded border border-slate-800 bg-slate-900/75 px-1.5 py-0.5 text-[10px] font-mono-num text-slate-300"
+                  >
+                    <span className="text-slate-100">{w.symbol}</span>
+                    {w.latest_close !== null && (
+                      <span className="text-slate-400">{w.latest_close.toFixed(3)}</span>
+                    )}
+                  </span>
+                ))}
+                {(snapshot?.watchlist ?? []).length > 4 && (
+                  <span className="text-[10px] text-slate-500 font-mono-num">
+                    +{(snapshot?.watchlist ?? []).length - 4}
+                  </span>
+                )}
+              </div>
+            )}
           </div>
+          <div className="flex items-center gap-2 text-[11px] text-slate-400 shrink-0">
+            <span className="hidden md:inline text-slate-500">
+              后台同步已默认覆盖全量已缓存 1m 语料与启用策略标的
+            </span>
+            <span className="text-cyan-400/90 group-open:hidden">展开管理</span>
+            <span className="text-slate-400 hidden group-open:inline">收起</span>
+          </div>
+        </summary>
 
-          <div className="flex items-center gap-2 shrink-0">
-            <div className="relative w-52">
-              <Search className="w-3.5 h-3.5 text-slate-500 pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2" />
-              <input
-                type="text"
-                value={watchFilter}
-                onChange={(e) => setWatchFilter(e.target.value)}
-                placeholder="筛选观察池标的或名称..."
-                className="w-full rounded-lg border border-slate-700/80 bg-slate-900/90 pl-8 pr-3 py-1.5 text-xs text-slate-100 placeholder:text-slate-500 focus:border-cyan-500 focus:outline-none"
+        <div className="border-t border-slate-800/80 px-4 py-3 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2.5">
+            <div className="flex flex-wrap items-center gap-2 flex-1 min-w-[260px]">
+              <SymbolMultiInput
+                className="flex-1 min-w-[240px] max-w-xl"
+                symbols={newWatchSymbols}
+                symbolNames={{ ...symbolNames, ...pendingWatchNames }}
+                onChange={setNewWatchSymbols}
+                onResolveName={(sym, name) => {
+                  setPendingWatchNames((prev) => ({ ...prev, [sym]: name }));
+                  onResolveSymbolName?.(sym, name);
+                }}
+                onCatalogSynced={onDataChanged}
+                placeholder="搜索并多选添加自选标的，如 工业富联 / NVDA / 腾讯（与 CLI/飞书 /watch 同步）"
               />
-            </div>
-            <button
-              type="button"
-              onClick={toggleManageMode}
-              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition cursor-pointer ${
-                manageMode
-                  ? "border-cyan-500/45 bg-cyan-500/15 text-cyan-200 hover:bg-cyan-500/25"
-                  : "border-slate-700 bg-slate-900 text-slate-300 hover:text-slate-100 hover:bg-slate-800"
-              }`}
-            >
-              {manageMode ? <X className="w-3.5 h-3.5" /> : <CheckSquare className="w-3.5 h-3.5" />}
-              {manageMode ? "退出管理" : "批量管理"}
-            </button>
-          </div>
-        </div>
-
-        {/* Unified Batch Management Bar */}
-        {manageMode && (
-          <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-lg border border-cyan-500/25 bg-cyan-500/8 px-3 py-2 text-xs">
-            <div className="flex flex-wrap items-center gap-2.5">
-              <span className="font-semibold text-cyan-200 font-mono-num">
-                已选 {selectedSymbols.length} 只
-              </span>
-              {selectedSymbols.length > 0 && (
-                <span className="text-[11px] text-slate-400 font-mono-num">
-                  HK {selectedBreakdown.HK} · US {selectedBreakdown.US} · CN {selectedBreakdown.CN}
-                </span>
-              )}
-              <span className="text-slate-700">|</span>
               <button
                 type="button"
-                onClick={() => {
-                  setConfirmBatchDelete(false);
-                  const allVisible = visibleWatchlistItems.map((w) => w.symbol);
-                  const allSelected =
-                    allVisible.length > 0 && allVisible.every((s) => selectedSet.has(s));
-                  if (allSelected) {
-                    const visibleSet = new Set(allVisible);
-                    setSelectedSymbols((prev) => prev.filter((s) => !visibleSet.has(s)));
-                  } else {
-                    setSelectedSymbols((prev) => Array.from(new Set([...prev, ...allVisible])));
-                  }
-                }}
-                className="text-[11px] text-cyan-300 hover:text-cyan-200 cursor-pointer"
+                disabled={actionBusy === "watch_add" || newWatchSymbols.length === 0}
+                onClick={() => void handleBatchAddWatchlist()}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-cyan-500/20 border border-cyan-500/40 px-3 py-1.5 text-xs font-semibold text-cyan-200 hover:bg-cyan-500/30 disabled:opacity-45 transition cursor-pointer shrink-0"
               >
-                {visibleWatchlistItems.length > 0 &&
-                visibleWatchlistItems.every((w) => selectedSet.has(w.symbol))
-                  ? `取消全选可见 (${visibleWatchlistItems.length})`
-                  : `全选当前可见 (${visibleWatchlistItems.length})`}
+                {actionBusy === "watch_add" ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Plus className="w-3.5 h-3.5" />
+                )}
+                {newWatchSymbols.length > 1
+                  ? `批量添加 (${newWatchSymbols.length})`
+                  : "添加到观察池"}
               </button>
-              {uncachedVisibleSymbols.length > 0 && (
-                <>
-                  <span className="text-slate-700">·</span>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setConfirmBatchDelete(false);
-                      setSelectedSymbols((prev) =>
-                        Array.from(new Set([...prev, ...uncachedVisibleSymbols]))
-                      );
-                    }}
-                    className="text-[11px] text-amber-300 hover:text-amber-200 cursor-pointer"
-                  >
-                    选无缓存 ({uncachedVisibleSymbols.length})
-                  </button>
-                </>
-              )}
-              {selectedSymbols.length > 0 && (
-                <>
-                  <span className="text-slate-700">·</span>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setConfirmBatchDelete(false);
-                      setSelectedSymbols([]);
-                    }}
-                    className="text-[11px] text-slate-400 hover:text-slate-200 cursor-pointer"
-                  >
-                    清空已选
-                  </button>
-                </>
-              )}
             </div>
 
-            <div className="flex items-center gap-2">
-              {confirmBatchDelete && selectedSymbols.length > 0 ? (
-                <>
-                  <button
-                    type="button"
-                    disabled={actionBusy === "watch_batch_remove"}
-                    onClick={() => void handleBatchRemoveWatchlist()}
-                    className="inline-flex items-center gap-1.5 rounded-lg bg-rose-500/25 border border-rose-500/50 px-3 py-1 text-xs font-semibold text-rose-100 hover:bg-rose-500/35 disabled:opacity-50 transition cursor-pointer"
-                  >
-                    {actionBusy === "watch_batch_remove" ? (
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                    ) : (
-                      <Trash2 className="w-3.5 h-3.5" />
-                    )}
-                    确认移除 {selectedSymbols.length} 只
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setConfirmBatchDelete(false)}
-                    className="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-xs text-slate-300 hover:bg-slate-800 cursor-pointer"
-                  >
-                    取消
-                  </button>
-                </>
-              ) : (
-                <button
-                  type="button"
-                  disabled={selectedSymbols.length === 0 || actionBusy === "watch_batch_remove"}
-                  onClick={() => setConfirmBatchDelete(true)}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-rose-500/15 border border-rose-500/35 px-3 py-1 text-xs font-semibold text-rose-200 hover:bg-rose-500/25 disabled:opacity-40 transition cursor-pointer"
-                >
-                  <Trash2 className="w-3.5 h-3.5" />
-                  批量移除 ({selectedSymbols.length})
-                </button>
-              )}
+            <div className="flex items-center gap-2 shrink-0">
+              <div className="relative w-48">
+                <Search className="w-3.5 h-3.5 text-slate-500 pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={watchFilter}
+                  onChange={(e) => setWatchFilter(e.target.value)}
+                  placeholder="筛选自选标的或名称..."
+                  className="w-full rounded-lg border border-slate-700/80 bg-slate-900/90 pl-8 pr-3 py-1.5 text-xs text-slate-100 placeholder:text-slate-500 focus:border-cyan-500 focus:outline-none"
+                />
+              </div>
+              <button
+                type="button"
+                onClick={toggleManageMode}
+                className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition cursor-pointer ${
+                  manageMode
+                    ? "border-cyan-500/45 bg-cyan-500/15 text-cyan-200 hover:bg-cyan-500/25"
+                    : "border-slate-700 bg-slate-900 text-slate-300 hover:text-slate-100 hover:bg-slate-800"
+                }`}
+              >
+                {manageMode ? <X className="w-3.5 h-3.5" /> : <CheckSquare className="w-3.5 h-3.5" />}
+                {manageMode ? "退出管理" : "批量管理"}
+              </button>
             </div>
           </div>
-        )}
-      </div>
 
-      {/* Three-Market Watchlist Matrix */}
-      <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
-        {(["HK", "US", "CN"] as const).map((mkt) => {
-          const allItems = groupedWatchlist[mkt] ?? [];
-          const q = watchFilter.trim().toLowerCase();
-          const items = filteredGroupedWatchlist[mkt];
-          const mktTitle = mkt === "HK" ? "港股观察池 (HK)" : mkt === "US" ? "美股观察池 (US)" : "A 股观察池 (CN · 15m 延迟)";
-          const mktSelectedCount = items.filter((w) => selectedSet.has(w.symbol)).length;
-          const allMktSelected = items.length > 0 && mktSelectedCount === items.length;
-          return (
-            <div key={mkt} className="rounded-xl border border-slate-800/80 bg-[#0d1424] p-4 space-y-3">
-              <div className="flex items-center justify-between gap-2 border-b border-slate-800/70 pb-2.5">
-                <div className="flex items-center gap-2 min-w-0">
-                  <span className={`px-1.5 py-0.5 rounded border text-[10px] font-semibold shrink-0 ${marketBadgeStyle(mkt)}`}>
-                    {mkt}
+          {manageMode && (
+            <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-lg border border-cyan-500/25 bg-cyan-500/8 px-3 py-2 text-xs">
+              <div className="flex flex-wrap items-center gap-2.5">
+                <span className="font-semibold text-cyan-200 font-mono-num">
+                  已选 {selectedSymbols.length} 只
+                </span>
+                {selectedSymbols.length > 0 && (
+                  <span className="text-[11px] text-slate-400 font-mono-num">
+                    HK {selectedBreakdown.HK} · US {selectedBreakdown.US} · CN {selectedBreakdown.CN}
                   </span>
-                  <h3 className="text-xs font-semibold text-slate-100 truncate">{mktTitle}</h3>
-                </div>
-                <div className="flex items-center gap-2 shrink-0">
-                  {manageMode ? (
+                )}
+                <span className="text-slate-700">|</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setConfirmBatchDelete(false);
+                    const allVisible = visibleWatchlistItems.map((w) => w.symbol);
+                    const allSelected =
+                      allVisible.length > 0 && allVisible.every((s) => selectedSet.has(s));
+                    if (allSelected) {
+                      const visibleSet = new Set(allVisible);
+                      setSelectedSymbols((prev) => prev.filter((s) => !visibleSet.has(s)));
+                    } else {
+                      setSelectedSymbols((prev) => Array.from(new Set([...prev, ...allVisible])));
+                    }
+                  }}
+                  className="text-[11px] text-cyan-300 hover:text-cyan-200 cursor-pointer"
+                >
+                  {visibleWatchlistItems.length > 0 &&
+                  visibleWatchlistItems.every((w) => selectedSet.has(w.symbol))
+                    ? `取消全选可见 (${visibleWatchlistItems.length})`
+                    : `全选当前可见 (${visibleWatchlistItems.length})`}
+                </button>
+                {uncachedVisibleSymbols.length > 0 && (
+                  <>
+                    <span className="text-slate-700">·</span>
                     <button
                       type="button"
-                      disabled={items.length === 0}
                       onClick={() => {
                         setConfirmBatchDelete(false);
-                        const mktSyms = items.map((w) => w.symbol);
-                        if (allMktSelected) {
-                          const mktSet = new Set(mktSyms);
-                          setSelectedSymbols((prev) => prev.filter((s) => !mktSet.has(s)));
-                        } else {
-                          setSelectedSymbols((prev) => Array.from(new Set([...prev, ...mktSyms])));
-                        }
+                        setSelectedSymbols((prev) =>
+                          Array.from(new Set([...prev, ...uncachedVisibleSymbols]))
+                        );
                       }}
-                      className="text-[11px] font-medium text-cyan-400 hover:text-cyan-300 disabled:opacity-40 cursor-pointer"
+                      className="text-[11px] text-amber-300 hover:text-amber-200 cursor-pointer"
                     >
-                      {allMktSelected ? "取消全选" : "全选本列"}
+                      选无缓存 ({uncachedVisibleSymbols.length})
                     </button>
-                  ) : (
-                    allItems.length > 0 && (
-                      <button
-                        type="button"
-                        onClick={() => setManageMode(true)}
-                        className="text-[11px] text-slate-400 hover:text-cyan-300 transition cursor-pointer"
-                      >
-                        管理
-                      </button>
-                    )
-                  )}
-                  <span className="text-[11px] text-slate-500 font-mono-num">
-                    {manageMode && mktSelectedCount > 0
-                      ? `${mktSelectedCount} / ${items.length} 只`
-                      : q
-                      ? `${items.length} / ${allItems.length} 只`
-                      : `${allItems.length} 只`}
-                  </span>
-                </div>
+                  </>
+                )}
+                {selectedSymbols.length > 0 && (
+                  <>
+                    <span className="text-slate-700">·</span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setConfirmBatchDelete(false);
+                        setSelectedSymbols([]);
+                      }}
+                      className="text-[11px] text-slate-400 hover:text-slate-200 cursor-pointer"
+                    >
+                      清空已选
+                    </button>
+                  </>
+                )}
               </div>
 
-              <div className="space-y-2 max-h-[460px] overflow-y-auto pr-1">
-                {items.length === 0 ? (
-                  <p className="text-xs text-slate-500 py-3 text-center">
-                    {q ? "无匹配标的" : "暂无观察池标的，可在上方搜索添加"}
-                  </p>
+              <div className="flex items-center gap-2">
+                {confirmBatchDelete && selectedSymbols.length > 0 ? (
+                  <>
+                    <button
+                      type="button"
+                      disabled={actionBusy === "watch_batch_remove"}
+                      onClick={() => void handleBatchRemoveWatchlist()}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-rose-500/25 border border-rose-500/50 px-3 py-1 text-xs font-semibold text-rose-100 hover:bg-rose-500/35 disabled:opacity-50 transition cursor-pointer"
+                    >
+                      {actionBusy === "watch_batch_remove" ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Trash2 className="w-3.5 h-3.5" />
+                      )}
+                      确认移除 {selectedSymbols.length} 只
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmBatchDelete(false)}
+                      className="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-xs text-slate-300 hover:bg-slate-800 cursor-pointer"
+                    >
+                      取消
+                    </button>
+                  </>
                 ) : (
-                  items.map((w) => {
-                    const isDeleting = removingSymbol === w.symbol;
-                    const isChecked = selectedSet.has(w.symbol);
-                    return (
-                      <div
-                        key={w.symbol}
-                        onClick={manageMode ? () => toggleSelectSymbol(w.symbol) : undefined}
-                        className={`group rounded-lg border px-3 py-2.5 flex items-center justify-between gap-2 transition ${
-                          manageMode ? "cursor-pointer select-none" : ""
-                        } ${
-                          manageMode && isChecked
-                            ? "border-cyan-500/45 bg-cyan-500/10"
-                            : "border-slate-800/80 bg-slate-900/55 hover:border-slate-700"
-                        }`}
-                      >
-                        <div className="flex items-center gap-2.5 min-w-0">
-                          {manageMode && (
-                            <span
-                              className={`inline-flex h-4 w-4 shrink-0 items-center justify-center rounded border transition ${
-                                isChecked
-                                  ? "border-cyan-400 bg-cyan-500/25 text-cyan-200"
-                                  : "border-slate-600 bg-slate-950/70"
-                              }`}
-                            >
-                              {isChecked && <Check className="w-3 h-3" />}
-                            </span>
-                          )}
-                          <div className="min-w-0 flex-1">
-                            <div className="flex items-center gap-1.5 flex-wrap">
-                              <span className="font-mono-num text-xs font-semibold text-slate-100 shrink-0">{w.symbol}</span>
-                              {w.cn_hard_locked && (
-                                <span className="text-[10px] px-1 py-0.2 rounded bg-amber-500/10 text-amber-300 border border-amber-500/25 shrink-0">
-                                  只读
-                                </span>
-                              )}
-                            </div>
-                            {w.name && (
-                              <div className="text-[11px] text-slate-300 truncate mt-0.5" title={w.name}>
-                                {w.name}
-                              </div>
-                            )}
-                            <div className="text-[11px] text-slate-500 font-mono-num mt-0.5 truncate">
-                              {w.cached_period
-                                ? `${w.cached_period} · ${w.bar_count.toLocaleString()} bars · ${formatIsoShort(w.latest_bar_ts)}`
-                                : "尚未同步本地缓存"}
-                            </div>
-                          </div>
-                        </div>
-                        <div className="flex items-center gap-2 shrink-0">
-                          <div className="text-right">
-                            <div className="font-mono-num text-sm font-semibold text-slate-100">
-                              {w.latest_close !== null ? w.latest_close.toFixed(3) : "—"}
-                            </div>
-                            {w.cached_period && (
-                              <button
-                                type="button"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  onInspectSignal({
-                                    symbol: w.symbol,
-                                    period: w.cached_period as Period,
-                                  });
-                                }}
-                                className="text-[11px] text-cyan-400 hover:text-cyan-300 inline-flex items-center gap-0.5 cursor-pointer"
-                              >
-                                看图 <ArrowUpRight className="w-3 h-3" />
-                              </button>
-                            )}
-                          </div>
-                          {!manageMode && (
-                            <button
-                              type="button"
-                              disabled={isDeleting}
-                              onClick={() => void handleRemoveWatchlist(w.symbol)}
-                              title={`从观察池移除 ${w.symbol}`}
-                              aria-label={`移除 ${w.symbol}`}
-                              className="p-1.5 rounded-md text-slate-500 hover:text-rose-300 hover:bg-rose-500/15 opacity-70 group-hover:opacity-100 disabled:opacity-40 transition cursor-pointer"
-                            >
-                              {isDeleting ? (
-                                <Loader2 className="w-3.5 h-3.5 animate-spin text-rose-400" />
-                              ) : (
-                                <Trash2 className="w-3.5 h-3.5" />
-                              )}
-                            </button>
-                          )}
-                        </div>
-                      </div>
-                    );
-                  })
+                  <button
+                    type="button"
+                    disabled={selectedSymbols.length === 0 || actionBusy === "watch_batch_remove"}
+                    onClick={() => setConfirmBatchDelete(true)}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-rose-500/15 border border-rose-500/35 px-3 py-1 text-xs font-semibold text-rose-200 hover:bg-rose-500/25 disabled:opacity-40 transition cursor-pointer"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    批量移除 ({selectedSymbols.length})
+                  </button>
                 )}
               </div>
             </div>
-          );
-        })}
-      </div>
+          )}
+
+          {/* Compact 3-Market List Inside Collapsible Panel */}
+          <div className="grid grid-cols-1 lg:grid-cols-3 gap-3">
+            {(["HK", "US", "CN"] as const).map((mkt) => {
+              const allItems = groupedWatchlist[mkt] ?? [];
+              const q = watchFilter.trim().toLowerCase();
+              const items = filteredGroupedWatchlist[mkt];
+              const mktTitle = mkt === "HK" ? "港股 (HK)" : mkt === "US" ? "美股 (US)" : "A 股 (CN · 15m 延迟)";
+              const mktSelectedCount = items.filter((w) => selectedSet.has(w.symbol)).length;
+              const allMktSelected = items.length > 0 && mktSelectedCount === items.length;
+              return (
+                <div key={mkt} className="rounded-lg border border-slate-800/80 bg-slate-950/45 p-2.5 space-y-2">
+                  <div className="flex items-center justify-between gap-2 pb-1.5 border-b border-slate-800/60">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <span className={`px-1.5 py-0.5 rounded border text-[10px] font-semibold shrink-0 ${marketBadgeStyle(mkt)}`}>
+                        {mkt}
+                      </span>
+                      <span className="text-[11px] font-semibold text-slate-200 truncate">{mktTitle}</span>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      {manageMode && items.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setConfirmBatchDelete(false);
+                            const mktSyms = items.map((w) => w.symbol);
+                            if (allMktSelected) {
+                              const mktSet = new Set(mktSyms);
+                              setSelectedSymbols((prev) => prev.filter((s) => !mktSet.has(s)));
+                            } else {
+                              setSelectedSymbols((prev) => Array.from(new Set([...prev, ...mktSyms])));
+                            }
+                          }}
+                          className="text-[10px] font-medium text-cyan-400 hover:text-cyan-300 cursor-pointer"
+                        >
+                          {allMktSelected ? "取消全选" : "全选"}
+                        </button>
+                      )}
+                      <span className="text-[10px] text-slate-500 font-mono-num">
+                        {q ? `${items.length}/${allItems.length}` : `${allItems.length} 只`}
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="space-y-1.5 max-h-[220px] overflow-y-auto pr-0.5">
+                    {items.length === 0 ? (
+                      <p className="text-[11px] text-slate-500 py-2 text-center">
+                        {q ? "无匹配标的" : "暂无自选"}
+                      </p>
+                    ) : (
+                      items.map((w) => {
+                        const isDeleting = removingSymbol === w.symbol;
+                        const isChecked = selectedSet.has(w.symbol);
+                        return (
+                          <div
+                            key={w.symbol}
+                            onClick={manageMode ? () => toggleSelectSymbol(w.symbol) : undefined}
+                            className={`group/item rounded-md border px-2.5 py-1.5 flex items-center justify-between gap-2 transition ${
+                              manageMode ? "cursor-pointer select-none" : ""
+                            } ${
+                              manageMode && isChecked
+                                ? "border-cyan-500/45 bg-cyan-500/10"
+                                : "border-slate-800/70 bg-slate-900/55 hover:border-slate-700"
+                            }`}
+                          >
+                            <div className="flex items-center gap-2 min-w-0">
+                              {manageMode && (
+                                <span
+                                  className={`inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded border transition ${
+                                    isChecked
+                                      ? "border-cyan-400 bg-cyan-500/25 text-cyan-200"
+                                      : "border-slate-600 bg-slate-950/70"
+                                  }`}
+                                >
+                                  {isChecked && <Check className="w-2.5 h-2.5" />}
+                                </span>
+                              )}
+                              <div className="min-w-0">
+                                <div className="flex items-center gap-1.5">
+                                  <span className="font-mono-num text-xs font-semibold text-slate-100 shrink-0">
+                                    {w.symbol}
+                                  </span>
+                                  {w.name && (
+                                    <span className="text-[11px] text-slate-400 truncate" title={w.name}>
+                                      {w.name}
+                                    </span>
+                                  )}
+                                  {w.cn_hard_locked && (
+                                    <span className="text-[9px] px-1 rounded bg-amber-500/10 text-amber-300 border border-amber-500/25 shrink-0">
+                                      只读
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="text-[10px] text-slate-500 font-mono-num truncate">
+                                  {w.cached_period
+                                    ? `${w.cached_period} · ${w.bar_count.toLocaleString()} bars · ${formatIsoShort(w.latest_bar_ts)}`
+                                    : "尚未同步本地缓存"}
+                                </div>
+                              </div>
+                            </div>
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              <span className="font-mono-num text-xs font-semibold text-slate-100">
+                                {w.latest_close !== null ? w.latest_close.toFixed(3) : "—"}
+                              </span>
+                              {w.cached_period && (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    onInspectSignal({
+                                      symbol: w.symbol,
+                                      period: w.cached_period as Period,
+                                    });
+                                  }}
+                                  className="text-[10px] text-cyan-400 hover:text-cyan-300 inline-flex items-center cursor-pointer"
+                                  title="打开 K 线图"
+                                >
+                                  看图<ArrowUpRight className="w-2.5 h-2.5" />
+                                </button>
+                              )}
+                              {!manageMode && (
+                                <button
+                                  type="button"
+                                  disabled={isDeleting}
+                                  onClick={() => void handleRemoveWatchlist(w.symbol)}
+                                  title={`从观察池移除 ${w.symbol}`}
+                                  aria-label={`移除 ${w.symbol}`}
+                                  className="p-1 rounded text-slate-500 hover:text-rose-300 hover:bg-rose-500/15 opacity-70 group-hover/item:opacity-100 disabled:opacity-40 transition cursor-pointer"
+                                >
+                                  {isDeleting ? (
+                                    <Loader2 className="w-3 h-3 animate-spin text-rose-400" />
+                                  ) : (
+                                    <Trash2 className="w-3 h-3" />
+                                  )}
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      </details>
 
       {/* Dynamic Monitor Strategies & Post-Close Macro Signal Control (SQLite CRUD) */}
-      <div className="rounded-xl border border-slate-800/80 bg-[#0d1424] p-4 space-y-3.5">
+      <div className="rounded-xl border border-slate-800/80 bg-[#0d1424] p-4 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2.5">
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <Radio className="w-4 h-4 text-cyan-400" />
-            <h3 className="text-sm font-semibold text-slate-100">监控策略与推送渠道（数据库动态管理）</h3>
+            <h3 id={strategyTableHeadingId} className="text-sm font-semibold text-slate-100">
+              监控策略与推送渠道
+            </h3>
+            <span className="px-2 py-0.5 rounded-full border border-slate-700/80 bg-slate-900/80 text-[10px] font-mono-num text-slate-300">
+              共 {strategyStats.total} · 启用 {strategyStats.enabled}
+              {strategyStats.total > 0 && ` · D1 ${strategyStats.d1} · 盘中 ${strategyStats.intraday}`}
+            </span>
           </div>
           <div className="flex flex-wrap items-center gap-2">
             {/* Global Outbound Notification Channel Checkboxes */}
@@ -1184,6 +1278,85 @@ export function LiveMonitorView({
               <Plus className="w-3.5 h-3.5" />
               新增策略
             </button>
+          </div>
+        </div>
+
+        {/* Compact Filter & Search Toolbar for Strategies */}
+        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="inline-flex items-center rounded-lg border border-slate-800 bg-slate-900/70 p-0.5">
+              {(
+                [
+                  { id: "ALL", label: `全部 (${strategyStats.total})` },
+                  { id: "D1", label: `D1 盘后 (${strategyStats.d1})` },
+                  { id: "INTRADAY", label: `盘中实时 (${strategyStats.intraday})` },
+                ] as const
+              ).map((tab) => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setStrategyPeriodFilter(tab.id)}
+                  className={`px-2 py-1 rounded-md font-medium transition cursor-pointer ${
+                    strategyPeriodFilter === tab.id
+                      ? "bg-cyan-500/20 text-cyan-200"
+                      : "text-slate-400 hover:text-slate-200"
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </div>
+
+            <div className="inline-flex items-center rounded-lg border border-slate-800 bg-slate-900/70 p-0.5">
+              {(
+                [
+                  { id: "ALL", label: "全部状态" },
+                  { id: "ENABLED", label: `已启用 (${strategyStats.enabled})` },
+                  { id: "DISABLED", label: `已停用 (${strategyStats.disabled})` },
+                ] as const
+              ).map((tab) => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setStrategyStatusFilter(tab.id)}
+                  className={`px-2 py-1 rounded-md font-medium transition cursor-pointer ${
+                    strategyStatusFilter === tab.id
+                      ? "bg-slate-800 text-slate-100"
+                      : "text-slate-400 hover:text-slate-200"
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2">
+            {(strategySearch.trim() || strategyPeriodFilter !== "ALL" || strategyStatusFilter !== "ALL") && (
+              <span className="text-slate-500 font-mono-num">
+                显示 {filteredStrategies.length} / {strategyStats.total}
+              </span>
+            )}
+            <div className="relative w-56">
+              <Search className="w-3.5 h-3.5 text-slate-500 pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                value={strategySearch}
+                onChange={(e) => setStrategySearch(e.target.value)}
+                placeholder="搜索策略名、类型或标的..."
+                className="w-full rounded-lg border border-slate-700/80 bg-slate-900/90 pl-8 pr-7 py-1 text-xs text-slate-100 placeholder:text-slate-500 focus:border-cyan-500 focus:outline-none"
+              />
+              {strategySearch && (
+                <button
+                  type="button"
+                  onClick={() => setStrategySearch("")}
+                  aria-label="清空策略搜索"
+                  className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-500 hover:text-slate-200 cursor-pointer"
+                >
+                  <X className="w-3 h-3" />
+                </button>
+              )}
+            </div>
           </div>
         </div>
 
@@ -1369,113 +1542,294 @@ export function LiveMonitorView({
           </div>
         )}
 
-        {/* Strategy Cards Grid */}
-        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
-          {(snapshot?.strategies ?? []).map((st) => {
-            const isD1 = st.period === "day";
-            const chList = st.channels ?? [];
-            return (
-              <div
-                key={st.name}
-                className={`rounded-lg border p-3 flex flex-col justify-between gap-2.5 ${
-                  st.enabled
-                    ? isD1
-                      ? "border-cyan-500/40 bg-slate-900/70"
-                      : "border-slate-700/80 bg-slate-900/60"
-                    : "border-slate-800/60 bg-slate-950/40 opacity-65"
-                }`}
-              >
-                <div className="space-y-2">
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-1.5">
-                        <span className="text-xs font-semibold text-slate-100 font-mono-num truncate">{st.name}</span>
-                        <span
-                          className={`px-1.5 py-0.5 rounded text-[10px] font-medium border ${
-                            isD1
-                              ? "bg-cyan-500/15 text-cyan-300 border-cyan-500/30"
-                              : "bg-slate-800/90 text-slate-300 border-slate-700"
-                          }`}
+        {/* Compact Strategy Table with Expandable Parameter Details */}
+        <div
+          tabIndex={0}
+          role="region"
+          aria-labelledby={strategyTableHeadingId}
+          className="overflow-auto max-h-[min(420px,55vh)] rounded-lg border border-slate-800/80 focus:outline-none focus:ring-1 focus:ring-cyan-500/50"
+        >
+          <table className="w-full text-left text-xs border-separate border-spacing-0">
+            <thead className="sticky top-0 z-10 bg-[#0d1424]/95 backdrop-blur text-[11px] text-slate-400">
+              <tr>
+                <th scope="col" className="px-3 py-2 font-medium border-b border-slate-800/90 whitespace-nowrap">
+                  策略实例 / 类型
+                </th>
+                <th scope="col" className="px-2.5 py-2 font-medium border-b border-slate-800/90 whitespace-nowrap">
+                  周期
+                </th>
+                <th scope="col" className="px-2.5 py-2 font-medium border-b border-slate-800/90 whitespace-nowrap">
+                  监听标的
+                </th>
+                <th scope="col" className="px-2.5 py-2 font-medium border-b border-slate-800/90 whitespace-nowrap">
+                  推送渠道
+                </th>
+                <th scope="col" className="px-2.5 py-2 font-medium border-b border-slate-800/90 whitespace-nowrap">
+                  参数
+                </th>
+                <th scope="col" className="px-3 py-2 font-medium border-b border-slate-800/90 text-right whitespace-nowrap">
+                  状态 / 操作
+                </th>
+              </tr>
+            </thead>
+            <tbody>
+              {filteredStrategies.length === 0 ? (
+                <tr>
+                  <td colSpan={6} className="px-4 py-8 text-center text-slate-500">
+                    {(snapshot?.strategies ?? []).length === 0
+                      ? "暂无监控策略，点击右上角「新增策略」创建"
+                      : "没有符合筛选条件的策略"}
+                  </td>
+                </tr>
+              ) : (
+                filteredStrategies.map((st) => {
+                  const isD1 = st.period === "day";
+                  const chList = st.channels ?? [];
+                  const meta = strategyMetaByType[st.type];
+                  const displayName = meta?.display_name ?? st.type;
+                  const specs = meta?.params ?? [];
+                  const paramEntries = Object.entries(st.params ?? {});
+                  const customCount = specs.length > 0 ? countCustomizedParams(specs, st.params ?? {}) : 0;
+                  const isExpanded = Boolean(expandedStrategies[st.name]);
+                  const visibleSyms = st.symbols.slice(0, 3);
+                  const extraSymCount = Math.max(0, st.symbols.length - visibleSyms.length);
+                  const specByName = new Map(specs.map((sp) => [sp.name, sp]));
+
+                  return (
+                    <Fragment key={st.name}>
+                      <tr
+                        onClick={() => toggleStrategyExpanded(st.name)}
+                        className={`cursor-pointer transition hover:bg-slate-800/40 ${
+                          st.enabled ? "" : "opacity-55"
+                        } ${isExpanded ? "bg-slate-900/75" : ""}`}
+                      >
+                        <th
+                          scope="row"
+                          className="px-3 py-2 border-b border-slate-800/60 font-normal align-middle"
                         >
-                          {isD1 ? "D1 盘后" : `${st.period} 盘中`}
-                        </span>
-                      </div>
-                      <div className="text-[11px] text-slate-400 mt-0.5">
-                        {strategyBuiltins.find((b) => b.type === st.type)?.display_name ?? st.type}
-                      </div>
-                    </div>
-                    <div className="flex items-center gap-1 shrink-0">
-                      <button
-                        type="button"
-                        disabled={strategySaving}
-                        onClick={() => void handleToggleStrategyEnabled(st)}
-                        className={`px-2 py-0.5 rounded-full text-[10px] font-semibold border transition cursor-pointer ${
-                          st.enabled
-                            ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/35 hover:bg-emerald-500/25"
-                            : "bg-slate-800 text-slate-400 border-slate-700 hover:text-slate-200"
-                        }`}
-                      >
-                        {st.enabled ? "已启用" : "已停用"}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => openEditStrategyEditor(st)}
-                        className="p-1 rounded text-slate-400 hover:text-cyan-300 hover:bg-slate-800 cursor-pointer"
-                        title="编辑策略"
-                      >
-                        <Edit3 className="w-3.5 h-3.5" />
-                      </button>
-                      <button
-                        type="button"
-                        disabled={strategySaving}
-                        onClick={() => void handleDeleteStrategy(st.name)}
-                        className="p-1 rounded text-slate-500 hover:text-rose-400 hover:bg-slate-800 cursor-pointer"
-                        title="删除策略"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
-                  </div>
+                          <div className="flex items-center gap-2 min-w-[180px] max-w-[280px]">
+                            <button
+                              type="button"
+                              aria-expanded={isExpanded}
+                              aria-label={`${isExpanded ? "收起" : "展开"} ${st.name} 详情`}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                toggleStrategyExpanded(st.name);
+                              }}
+                              className="p-0.5 rounded text-slate-400 hover:text-cyan-300 shrink-0 cursor-pointer"
+                            >
+                              {isExpanded ? (
+                                <ChevronDown className="w-3.5 h-3.5" />
+                              ) : (
+                                <ChevronRight className="w-3.5 h-3.5" />
+                              )}
+                            </button>
+                            <div className="min-w-0">
+                              <div className="text-xs font-semibold text-slate-100 font-mono-num truncate" title={st.name}>
+                                {st.name}
+                              </div>
+                              <div className="text-[10px] text-slate-400 truncate" title={displayName}>
+                                {displayName}
+                              </div>
+                            </div>
+                          </div>
+                        </th>
 
-                  {/* Watched Symbols */}
-                  <div className="flex flex-wrap gap-1">
-                    {st.symbols.map((sym) => (
-                      <span
-                        key={sym}
-                        className="px-1.5 py-0.5 rounded bg-slate-950/80 border border-slate-800 text-[10px] font-mono-num text-slate-200"
-                      >
-                        {sym}
-                        {symbolNames?.[sym] ? <span className="ml-1 text-slate-400 font-sans">{symbolNames[sym]}</span> : null}
-                      </span>
-                    ))}
-                  </div>
+                        <td className="px-2.5 py-2 border-b border-slate-800/60 whitespace-nowrap align-middle">
+                          <span
+                            className={`px-1.5 py-0.5 rounded text-[10px] font-medium border ${
+                              isD1
+                                ? "bg-cyan-500/15 text-cyan-300 border-cyan-500/30"
+                                : "bg-indigo-500/15 text-indigo-200 border-indigo-500/30"
+                            }`}
+                          >
+                            {isD1 ? "D1 盘后" : `${st.period} 盘中`}
+                          </span>
+                        </td>
 
-                  {/* Channels & Buy-Only Badges */}
-                  <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
-                    <span className="px-1.5 py-0.5 rounded bg-slate-950 border border-slate-800 text-slate-400">
-                      渠道:{" "}
-                      <span className="text-cyan-300">
-                        {chList.length > 0 ? chList.map((c) => CHANNEL_LABELS[c] ?? c).join(" · ") : "跟随全局勾选"}
-                      </span>
-                    </span>
-                    {st.buy_only && (
-                      <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/30 text-emerald-300">
-                        仅推买入/加仓
-                      </span>
-                    )}
-                    {Object.entries(st.params).map(([k, v]) => (
-                      <span
-                        key={k}
-                        className="px-1.5 py-0.5 rounded bg-slate-950/80 border border-slate-800 font-mono-num text-slate-400"
-                      >
-                        {k}:{v}
-                      </span>
-                    ))}
-                  </div>
-                </div>
-              </div>
-            );
-          })}
+                        <td className="px-2.5 py-2 border-b border-slate-800/60 align-middle">
+                          <div className="flex items-center gap-1 flex-nowrap min-w-[160px]">
+                            {visibleSyms.map((sym) => {
+                              const symName = mergedSymbolNames[sym.toUpperCase()] ?? "";
+                              return (
+                                <button
+                                  key={sym}
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    onInspectSignal({ symbol: sym, period: st.period });
+                                  }}
+                                  title={symName ? `${sym} ${symName}（点击看图）` : `${sym}（点击看图）`}
+                                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-slate-950/85 border border-slate-800 hover:border-cyan-500/50 text-[10px] font-mono-num text-slate-200 hover:text-cyan-200 whitespace-nowrap transition cursor-pointer"
+                                >
+                                  <span>{sym}</span>
+                                  {st.symbols.length === 1 && symName && (
+                                    <span className="text-slate-400 font-sans max-w-[96px] truncate">
+                                      {symName}
+                                    </span>
+                                  )}
+                                </button>
+                              );
+                            })}
+                            {extraSymCount > 0 && (
+                              <span
+                                className="px-1.5 py-0.5 rounded bg-slate-900 border border-slate-700/80 text-[10px] font-mono-num text-slate-300 whitespace-nowrap"
+                                title={st.symbols.slice(3).join(", ")}
+                              >
+                                +{extraSymCount}
+                              </span>
+                            )}
+                          </div>
+                        </td>
+
+                        <td className="px-2.5 py-2 border-b border-slate-800/60 whitespace-nowrap align-middle">
+                          <div className="flex items-center gap-1.5">
+                            <span className="text-[11px] text-cyan-300/90">
+                              {chList.length > 0 ? chList.map((c) => CHANNEL_LABELS[c] ?? c).join("·") : "跟随全局"}
+                            </span>
+                            {st.buy_only && (
+                              <span className="px-1.5 py-0.2 rounded bg-emerald-500/15 border border-emerald-500/30 text-[10px] text-emerald-300">
+                                仅买入
+                              </span>
+                            )}
+                          </div>
+                        </td>
+
+                        <td className="px-2.5 py-2 border-b border-slate-800/60 whitespace-nowrap align-middle">
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              toggleStrategyExpanded(st.name);
+                            }}
+                            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[10px] font-mono-num transition cursor-pointer ${
+                              isExpanded
+                                ? "border-cyan-500/45 bg-cyan-500/15 text-cyan-200"
+                                : customCount > 0
+                                ? "border-slate-700 bg-slate-900/90 text-slate-200 hover:border-cyan-500/40"
+                                : "border-slate-800 bg-slate-950/70 text-slate-400 hover:text-slate-200"
+                            }`}
+                            title="点击展开或收起策略参数详情"
+                          >
+                            <SlidersHorizontal className="w-2.5 h-2.5" />
+                            {paramEntries.length === 0
+                              ? "默认"
+                              : customCount > 0
+                              ? `已调 ${customCount}/${Math.max(specs.length, paramEntries.length)}`
+                              : `${paramEntries.length} 项`}
+                          </button>
+                        </td>
+
+                        <td
+                          className="px-3 py-2 border-b border-slate-800/60 whitespace-nowrap text-right align-middle"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          <div className="inline-flex items-center justify-end gap-1">
+                            <button
+                              type="button"
+                              disabled={strategySaving}
+                              onClick={() => void handleToggleStrategyEnabled(st)}
+                              className={`px-2 py-0.5 rounded-full text-[10px] font-semibold border transition cursor-pointer ${
+                                st.enabled
+                                  ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/35 hover:bg-emerald-500/25"
+                                  : "bg-slate-800 text-slate-400 border-slate-700 hover:text-slate-200"
+                              }`}
+                            >
+                              {st.enabled ? "已启用" : "已停用"}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => openEditStrategyEditor(st)}
+                              className="p-1 rounded text-slate-400 hover:text-cyan-300 hover:bg-slate-800 cursor-pointer"
+                              title="编辑策略"
+                              aria-label={`编辑策略 ${st.name}`}
+                            >
+                              <Edit3 className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              disabled={strategySaving}
+                              onClick={() => void handleDeleteStrategy(st.name)}
+                              className="p-1 rounded text-slate-500 hover:text-rose-400 hover:bg-slate-800 cursor-pointer"
+                              title="删除策略"
+                              aria-label={`删除策略 ${st.name}`}
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+
+                      {isExpanded && (
+                        <tr className="bg-slate-950/65">
+                          <td colSpan={6} className="px-4 py-2.5 border-b border-slate-800/80">
+                            <div className="space-y-2 text-[11px]">
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span className="text-slate-400 shrink-0">全部标的 ({st.symbols.length}):</span>
+                                  {st.symbols.map((sym) => {
+                                    const symName = mergedSymbolNames[sym.toUpperCase()] ?? "";
+                                    return (
+                                      <button
+                                        key={sym}
+                                        type="button"
+                                        onClick={() => onInspectSignal({ symbol: sym, period: st.period })}
+                                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-900 border border-slate-700/80 hover:border-cyan-500/50 text-[10px] font-mono-num text-slate-200 hover:text-cyan-200 transition cursor-pointer"
+                                      >
+                                        <span>{sym}</span>
+                                        {symName && <span className="text-slate-400 font-sans">{symName}</span>}
+                                        <ArrowUpRight className="w-2.5 h-2.5 text-cyan-400/80" />
+                                      </button>
+                                    );
+                                  })}
+                                </div>
+                                <button
+                                  type="button"
+                                  onClick={() => openEditStrategyEditor(st)}
+                                  className="inline-flex items-center gap-1 text-[11px] text-cyan-400 hover:text-cyan-300 shrink-0 cursor-pointer"
+                                >
+                                  <SlidersHorizontal className="w-3 h-3" />
+                                  编辑参数与标的
+                                </button>
+                              </div>
+
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span className="text-slate-400 shrink-0">参数快照:</span>
+                                {paramEntries.length === 0 ? (
+                                  <span className="text-slate-500">使用策略默认参数</span>
+                                ) : (
+                                  paramEntries.map(([k, v]) => {
+                                    const sp = specByName.get(k);
+                                    const isCustom =
+                                      sp !== undefined && Math.abs(Number(v) - sp.default) > 1e-9;
+                                    return (
+                                      <span
+                                        key={k}
+                                        title={sp ? `${sp.label} (${k}) · 默认 ${sp.default}` : k}
+                                        className={`px-1.5 py-0.5 rounded border text-[10px] font-mono-num ${
+                                          isCustom
+                                            ? "bg-cyan-500/10 border-cyan-500/35 text-cyan-200"
+                                            : "bg-slate-900/85 border-slate-800 text-slate-400"
+                                        }`}
+                                      >
+                                        {sp ? <span className="font-sans mr-1 text-slate-300">{sp.label}</span> : null}
+                                        <span className="text-slate-500">{sp ? "" : `${k}:`}</span>
+                                        {String(v)}
+                                      </span>
+                                    );
+                                  })
+                                )}
+                              </div>
+                            </div>
+                          </td>
+                        </tr>
+                      )}
+                    </Fragment>
+                  );
+                })
+              )}
+            </tbody>
+          </table>
         </div>
 
         {/* Post-Close D1 Macro All-Weather Execution Bar (Lives inside Live Monitor!) */}
@@ -1540,7 +1894,7 @@ export function LiveMonitorView({
               </div>
             </div>
             {snapshot.macro_signal.last_results.length > 0 && (
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-2 max-h-[180px] overflow-y-auto pr-0.5">
                 {snapshot.macro_signal.last_results.map((r) => (
                   <div
                     key={`${r.strategy ?? "macro"}-${r.symbol}`}
