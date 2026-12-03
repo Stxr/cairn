@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useDebounce } from "ahooks";
-import { Check, Database, RefreshCw, Search, X } from "lucide-react";
+import { Check, ChevronDown, Database, RefreshCw, Search, X } from "lucide-react";
 import { api, marketBadgeStyle } from "../../lib/api";
 import { toast } from "./Toast";
 import type { SymbolSearchItem } from "../../types/api";
@@ -543,25 +543,31 @@ export function SymbolInput({
       {showCleanDisplay ? (
         <button
           type="button"
+          aria-haspopup="listbox"
+          aria-expanded={false}
           onClick={() => {
             setDraft("");
             setFocused(true);
             setOpen(true);
             window.requestAnimationFrame(() => inputRef.current?.focus());
           }}
-          className={`w-full flex items-center gap-2 rounded-lg border border-slate-700/80 bg-slate-900/90 px-3 py-2 text-xs text-left hover:border-slate-600/90 transition cursor-text ${inputClassName}`}
+          className={`w-full inline-flex items-center justify-between gap-2 rounded-lg border border-slate-700/80 bg-slate-900/90 px-3 py-2 text-xs text-left hover:border-slate-600/90 hover:bg-slate-900 transition cursor-text ${inputClassName}`}
         >
-          {resolvedName ? (
-            <>
-              <span className="font-medium text-slate-100 font-sans truncate">{resolvedName}</span>
-              <span className="font-mono-num text-[11px] text-slate-400/90 shrink-0">{value}</span>
-            </>
-          ) : (
-            <span className="font-mono-num font-medium text-slate-100 shrink-0">{value}</span>
-          )}
+          <span className="inline-flex items-center gap-2 min-w-0">
+            {resolvedName ? (
+              <>
+                <span className="font-medium text-slate-100 font-sans truncate">{resolvedName}</span>
+                <span className="font-mono-num text-[11px] text-slate-400/90 shrink-0">{value}</span>
+              </>
+            ) : (
+              <span className="font-mono-num font-medium text-slate-100 shrink-0">{value}</span>
+            )}
+          </span>
+          <ChevronDown className="w-3.5 h-3.5 shrink-0 text-slate-400" />
         </button>
       ) : (
-        <div className="relative">
+        <div className="relative flex items-center">
+          <Search className="w-3.5 h-3.5 text-slate-500 pointer-events-none absolute left-2.5" />
           <input
             ref={inputRef}
             type="text"
@@ -569,6 +575,10 @@ export function SymbolInput({
             aria-expanded={open}
             aria-controls={open ? listboxId : undefined}
             aria-autocomplete="list"
+            autoComplete="off"
+            autoCorrect="off"
+            autoCapitalize="none"
+            spellCheck={false}
             value={draft}
             placeholder={
               value
@@ -597,6 +607,7 @@ export function SymbolInput({
               }
             }}
             onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing) return;
               if (e.key === "ArrowDown") {
                 e.preventDefault();
                 setOpen(true);
@@ -624,9 +635,28 @@ export function SymbolInput({
                 inputRef.current?.blur();
               }
             }}
-            className={`w-full rounded-lg border border-cyan-500/80 ring-1 ring-cyan-500/20 bg-slate-900/95 pl-3 pr-8 py-2 text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none ${inputClassName}`}
+            className={`w-full rounded-lg border border-cyan-500/80 ring-1 ring-cyan-500/20 bg-slate-900/95 pl-8 pr-8 py-2 text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none ${inputClassName}`}
           />
-          <Search className="w-3.5 h-3.5 text-slate-500 pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2" />
+          {draft ? (
+            <button
+              type="button"
+              aria-label="清除搜索词"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => {
+                setDraft("");
+                inputRef.current?.focus();
+              }}
+              className="absolute right-2 p-0.5 rounded text-slate-400 hover:text-slate-100 cursor-pointer"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          ) : (
+            <ChevronDown
+              className={`w-3.5 h-3.5 pointer-events-none absolute right-2.5 transition-transform duration-150 ${
+                open ? "rotate-180 text-cyan-400" : "text-slate-400"
+              }`}
+            />
+          )}
         </div>
       )}
 

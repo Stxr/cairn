@@ -254,7 +254,7 @@ flowchart LR
 - **暗色金融终端视觉语言**：基于 Tailwind CSS v4，深蓝黑画布底色（`#060a13` / `#080d18` / `#0d1424`）搭配青蓝主强调色（`cyan`）、涨跌语义色（`emerald` / `rose`）以及统一等宽数字字体工具类 `.font-mono-num`，避免行情跳动引起列宽抖动。
 - **高频金融交互原语（`components/ui/`）**：
   - `SymbolInput` / `SymbolMultiInput`：接入 `/api/symbols/search` 三地全目录分段检索，支持中文简称/拼音/英文/代码模糊匹配、无限滚动加载与在线联想兜底。
-  - `Select` & `DatePicker`：统一暗色 Portal 弹出层，替代不同操作系统样式割裂的原生 `<select>` / `<input type="date">`。
+  - `Select` / `StrategySelect` / `RecentChips`：统一可搜索组合下拉框（支持 `searchable` 模糊筛选、`allowCustomValue` 自定义输入、`recentStorageKey` 自动 MRU 历史胶囊持久化与 IME 中文输入安全），与 `SymbolInput` 共享一致的「收起展示 + 点击搜索 + 历史记录胶囊」交互范式，全面覆盖策略模板、AI 模型、参数扫描轴与错误来源筛选；`DatePicker` 统一替代原生日期输入。
   - `HelpPopover` + `lib/glossary.ts`：覆盖策略、指标、KPI、宏观卡片的 `?` 白话解读卡片，降低新手理解门槛。
   - `Toast` + `Alert`：分层反馈体系（瞬时操作走右上角 Portal Toast，持久上下文提示走内联 Alert，详见 [`docs/WEB_UI.md`](WEB_UI.md#5-前端统一提示系统toast--alert-规范)）。
 

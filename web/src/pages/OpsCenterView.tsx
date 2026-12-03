@@ -949,7 +949,14 @@ export function OpsCenterView({ active, onDataChanged }: OpsCenterViewProps) {
               </p>
             </div>
             <div className="w-48">
-              <Select value={sourceFilter} options={sourceOptions} onChange={setSourceFilter} />
+              <Select
+                value={sourceFilter}
+                options={sourceOptions}
+                onChange={setSourceFilter}
+                searchable
+                searchPlaceholder="搜索错误来源..."
+                ariaLabel="按错误来源筛选"
+              />
             </div>
           </div>
 

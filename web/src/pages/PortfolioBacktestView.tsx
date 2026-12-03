@@ -16,6 +16,7 @@ import { KpiCard } from "../components/ui/KpiCard";
 import { NumberInput } from "../components/ui/NumberInput";
 import { Select, type SelectOption } from "../components/ui/Select";
 import { StrategyParamsFields } from "../components/ui/StrategyParamsFields";
+import { StrategySelect } from "../components/ui/StrategySelect";
 import { SymbolInput } from "../components/ui/SymbolInput";
 import {
   CustomDateRangeRow,
@@ -640,19 +641,9 @@ export function PortfolioBacktestView({
                 每只标的独立评估信号
               </span>
             </div>
-            <Select
+            <StrategySelect
               value={strategyType}
-              options={deterministicStrategies.map((s) => ({
-                value: s.type,
-                label: s.display_name,
-                hint:
-                  s.category === "macro"
-                    ? "宏观"
-                    : s.category === "volume_price"
-                    ? "量价"
-                    : "经典",
-                help: getStrategyHelp(s.type, s.display_name, s.description),
-              }))}
+              strategies={deterministicStrategies}
               onChange={(nextType) => {
                 setActivePresetId("");
                 setStrategyType(nextType);

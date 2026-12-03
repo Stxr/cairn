@@ -23,7 +23,6 @@ import {
   Send,
   ShieldCheck,
   SlidersHorizontal,
-  Sparkles,
   Square,
   Terminal,
   Trash2,
@@ -36,11 +35,11 @@ import {
   buildStrategyParamDefaults,
   countCustomizedParams,
 } from "../components/ui/StrategyParamsFields";
+import { StrategySelect } from "../components/ui/StrategySelect";
 import { SymbolMultiInput } from "../components/ui/SymbolInput";
 import { toast } from "../components/ui/Toast";
 import { api, formatIsoShort, marketBadgeStyle } from "../lib/api";
 import { toUnixSeconds } from "../lib/date";
-import { getStrategyHelp } from "../lib/glossary";
 import { getInitialTabParams, readEnumParam, useTabQuerySync } from "../lib/router";
 import type {
   ConfiguredStrategy,
@@ -178,8 +177,10 @@ export function LiveMonitorView({
     return strategyBuiltins.find((b) => b.type === editingStrategy.type) ?? null;
   }, [editingStrategy, strategyBuiltins]);
 
-  const strategyTypeOptions = useMemo<SelectOption<string>[]>(() => {
-    const source: Pick<StrategyMeta, "type" | "display_name" | "category" | "description">[] =
+  const strategyTypeChoices = useMemo<
+    Pick<StrategyMeta, "type" | "display_name" | "category" | "description">[]
+  >(
+    () =>
       strategyBuiltins.length > 0
         ? strategyBuiltins
         : [
@@ -187,27 +188,9 @@ export function LiveMonitorView({
             { type: "ema_cross", display_name: "EMA 双均线交叉", category: "classic", description: "" },
             { type: "rsi_reversion", display_name: "RSI + 布林带均值回归", category: "classic", description: "" },
             { type: "orb_breakout", display_name: "ORB 开盘区间突破", category: "classic", description: "" },
-          ];
-    const order: Record<string, number> = { macro: 0, volume_price: 1, ai: 2, classic: 3 };
-    const hintLabel: Record<string, string> = {
-      macro: "宏观",
-      volume_price: "量价",
-      ai: "AI",
-      classic: "经典",
-    };
-    return [...source]
-      .sort((a, b) => (order[a.category ?? "classic"] ?? 9) - (order[b.category ?? "classic"] ?? 9))
-      .map((s) => ({
-        value: s.type,
-        label: s.display_name,
-        icon:
-          s.category === "ai" ? (
-            <Sparkles className="w-3.5 h-3.5 text-indigo-300 shrink-0" />
-          ) : undefined,
-        hint: hintLabel[s.category ?? "classic"] ?? "经典",
-        help: getStrategyHelp(s.type, s.display_name, s.description),
-      }));
-  }, [strategyBuiltins]);
+          ],
+    [strategyBuiltins]
+  );
 
   const openNewStrategyEditor = () => {
     const defaultType = strategyBuiltins[0]?.type ?? "macro_all_weather";
@@ -1461,9 +1444,9 @@ export function LiveMonitorView({
               </div>
               <div>
                 <label className="block text-[11px] text-slate-400 mb-1">策略类型</label>
-                <Select
+                <StrategySelect
                   value={editingStrategy.type}
-                  options={strategyTypeOptions}
+                  strategies={strategyTypeChoices}
                   onChange={(nextType) => {
                     const meta = strategyBuiltins.find((b) => b.type === nextType);
                     setEditingStrategy({
@@ -1476,6 +1459,7 @@ export function LiveMonitorView({
                       params: buildStrategyParamDefaults(meta?.params ?? []),
                     });
                   }}
+                  recentCompact
                   buttonClassName="px-2.5 py-1.5"
                   ariaLabel="策略类型"
                 />

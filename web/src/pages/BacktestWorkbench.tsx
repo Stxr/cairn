@@ -24,6 +24,7 @@ import { NumberInput } from "../components/ui/NumberInput";
 import { RecentSymbolChips } from "../components/ui/RecentSymbolChips";
 import { Select, type SelectOption } from "../components/ui/Select";
 import { StrategyParamsFields } from "../components/ui/StrategyParamsFields";
+import { StrategySelect } from "../components/ui/StrategySelect";
 import { SymbolInput } from "../components/ui/SymbolInput";
 import {
   CustomDateRangeRow,
@@ -186,15 +187,6 @@ export function BacktestWorkbench({
     if (aiStatus?.model) setAiModel(aiStatus.model);
     if (aiStatus?.thinking_level) setAiThinking(aiStatus.thinking_level);
   }, [aiStatus?.model, aiStatus?.thinking_level]);
-
-  const strategyGroups = useMemo(() => {
-    return {
-      macro: strategies.filter((s) => s.category === "macro"),
-      volume_price: strategies.filter((s) => s.category === "volume_price"),
-      ai: strategies.filter((s) => s.category === "ai"),
-      classic: strategies.filter((s) => !s.category || s.category === "classic"),
-    };
-  }, [strategies]);
 
   const loadSymbolNews = async (targetSym: string) => {
     const sym = targetSym.trim().toUpperCase();
@@ -649,35 +641,9 @@ export function BacktestWorkbench({
                 </span>
               )}
             </div>
-            <Select
+            <StrategySelect
               value={strategyType}
-              options={[
-                ...strategyGroups.macro.map((s) => ({
-                  value: s.type,
-                  label: s.display_name,
-                  hint: "宏观",
-                  help: getStrategyHelp(s.type, s.display_name, s.description),
-                })),
-                ...strategyGroups.volume_price.map((s) => ({
-                  value: s.type,
-                  label: s.display_name,
-                  hint: "量价",
-                  help: getStrategyHelp(s.type, s.display_name, s.description),
-                })),
-                ...strategyGroups.ai.map((s) => ({
-                  value: s.type,
-                  label: s.display_name,
-                  icon: <Sparkles className="w-3.5 h-3.5 text-indigo-300 shrink-0" />,
-                  hint: "AI",
-                  help: getStrategyHelp(s.type, s.display_name, s.description),
-                })),
-                ...strategyGroups.classic.map((s) => ({
-                  value: s.type,
-                  label: s.display_name,
-                  hint: "经典",
-                  help: getStrategyHelp(s.type, s.display_name, s.description),
-                })),
-              ]}
+              strategies={strategies}
               onChange={(nextType) => {
                 setStrategyType(nextType);
                 const meta = strategies.find((s) => s.type === nextType);
@@ -717,6 +683,11 @@ export function BacktestWorkbench({
                       label: m,
                     }))}
                     onChange={setAiModel}
+                    searchable
+                    recentStorageKey="cairn.recent.ai_models.v1"
+                    maxRecent={4}
+                    recentCompact
+                    showRecentHint={false}
                     buttonClassName="px-2 py-1 text-[11px] bg-slate-950/90 font-mono-num"
                     ariaLabel="推理模型"
                   />

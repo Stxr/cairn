@@ -18,6 +18,7 @@ import { HelpPopover } from "../components/ui/HelpPopover";
 import { NumberInput } from "../components/ui/NumberInput";
 import { RecentSymbolChips } from "../components/ui/RecentSymbolChips";
 import { Select, type SelectOption } from "../components/ui/Select";
+import { StrategySelect } from "../components/ui/StrategySelect";
 import { SymbolInput, SymbolMultiInput } from "../components/ui/SymbolInput";
 import {
   CustomDateRangeRow,
@@ -305,16 +306,10 @@ export function StrategyCompareView({
     [strategies, pickedStrategy]
   );
 
-  const strategySelectOptions = useMemo<SelectOption<string>[]>(() => {
-    return strategies
-      .filter((s) => s.supports_grid !== false)
-      .map((s) => ({
-        value: s.type,
-        label: s.display_name,
-        hint: s.category === "macro" ? "宏观" : s.category === "volume_price" ? "量价" : "经典",
-        help: getStrategyHelp(s.type, s.display_name, s.description),
-      }));
-  }, [strategies]);
+  const gridStrategies = useMemo(
+    () => strategies.filter((s) => s.supports_grid !== false),
+    [strategies]
+  );
 
   const getSymbolName = (sym: string) => symbolNames?.[sym.trim().toUpperCase()] ?? "";
 
@@ -956,13 +951,14 @@ export function StrategyCompareView({
                     />
                   )}
                 </div>
-                <Select
+                <StrategySelect
                   value={pickedStrategy}
-                  options={strategySelectOptions}
+                  strategies={gridStrategies}
                   onChange={(next) => {
                     setPickedStrategy(next);
                     setPickedParams(buildDefaultStrategyParams(strategies, next));
                   }}
+                  recentCompact
                   ariaLabel="统一测试策略"
                 />
               </div>

@@ -601,19 +601,25 @@ export function SystemConnectView({
 
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
               <div className="sm:col-span-2">
-                <label className="block text-[11px] text-slate-400 mb-1">默认模型（支持下拉或自定义输入）</label>
-                <input
-                  list="cairn-ai-models"
+                <label className="block text-[11px] text-slate-400 mb-1">默认模型（支持搜索或自定义输入）</label>
+                <Select
                   value={aiModel}
-                  onChange={(e) => setAiModel(e.target.value)}
+                  options={(aiStatus?.available_models ?? ["gemini-4-neon", "gemini-4-argon", "gemini-3.8-flash"]).map((m) => ({
+                    value: m,
+                    label: m,
+                  }))}
+                  onChange={setAiModel}
+                  searchable
+                  allowCustomValue
+                  recentStorageKey="cairn.recent.ai_models.v1"
+                  maxRecent={4}
+                  recentCompact
+                  showRecentHint={false}
                   placeholder="如 gemini-4-neon"
-                  className="w-full rounded-lg border border-slate-700/80 bg-slate-900/90 px-3 py-1.5 text-xs text-slate-100 font-mono-num focus:border-indigo-400 focus:outline-none"
+                  searchPlaceholder="搜索或输入自定义模型名..."
+                  buttonClassName="px-2.5 py-1.5 font-mono-num"
+                  ariaLabel="默认模型"
                 />
-                <datalist id="cairn-ai-models">
-                  {(aiStatus?.available_models ?? ["gemini-4-neon", "gemini-4-argon", "gemini-3.8-flash"]).map((m) => (
-                    <option key={m} value={m} />
-                  ))}
-                </datalist>
               </div>
               <div>
                 <label className="block text-[11px] text-slate-400 mb-1">推理思考档位</label>

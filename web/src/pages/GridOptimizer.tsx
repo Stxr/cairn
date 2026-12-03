@@ -5,6 +5,7 @@ import { HelpPopover } from "../components/ui/HelpPopover";
 import { NumberInput } from "../components/ui/NumberInput";
 import { RecentSymbolChips } from "../components/ui/RecentSymbolChips";
 import { Select, type SelectOption } from "../components/ui/Select";
+import { StrategySelect } from "../components/ui/StrategySelect";
 import { SymbolInput } from "../components/ui/SymbolInput";
 import {
   CustomDateRangeRow,
@@ -389,43 +390,38 @@ export function GridOptimizer({
             />
           </div>
 
-          <div className="grid grid-cols-2 gap-2">
-            <div>
-              <div className="flex items-center gap-1 mb-1">
-                <label className="text-[11px] text-slate-400">策略模板</label>
-                {activeStrategy && (
-                  <HelpPopover
-                    entry={getStrategyHelp(
-                      activeStrategy.type,
-                      activeStrategy.display_name,
-                      activeStrategy.description
-                    )}
-                  />
-                )}
-              </div>
-              <Select
-                value={strategyType}
-                options={gridStrategies.map((s) => ({
-                  value: s.type,
-                  label: s.display_name,
-                  hint: s.category === "macro" ? "宏观" : s.category === "volume_price" ? "量价" : "经典",
-                  help: getStrategyHelp(s.type, s.display_name, s.description),
-                }))}
-                onChange={setStrategyType}
-                buttonClassName="px-2.5 py-1.5"
-                ariaLabel="策略模板"
-              />
+          <div>
+            <div className="flex items-center gap-1 mb-1">
+              <label className="text-[11px] text-slate-400">策略模板</label>
+              {activeStrategy && (
+                <HelpPopover
+                  entry={getStrategyHelp(
+                    activeStrategy.type,
+                    activeStrategy.display_name,
+                    activeStrategy.description
+                  )}
+                />
+              )}
             </div>
-            <div>
-              <label className="block text-[11px] text-slate-400 mb-1">优化目标</label>
-              <Select
-                value={metric}
-                options={OBJECTIVE_OPTIONS}
-                onChange={setMetric}
-                buttonClassName="px-2.5 py-1.5"
-                ariaLabel="优化目标"
-              />
-            </div>
+            <StrategySelect
+              value={strategyType}
+              strategies={gridStrategies}
+              onChange={setStrategyType}
+              recentCompact
+              buttonClassName="px-2.5 py-1.5"
+              ariaLabel="策略模板"
+            />
+          </div>
+
+          <div>
+            <label className="block text-[11px] text-slate-400 mb-1">优化目标</label>
+            <Select
+              value={metric}
+              options={OBJECTIVE_OPTIONS}
+              onChange={setMetric}
+              buttonClassName="px-2.5 py-1.5"
+              ariaLabel="优化目标"
+            />
           </div>
 
           <div className="grid grid-cols-2 gap-2">
@@ -493,6 +489,7 @@ export function GridOptimizer({
                   label: spec.label,
                   hint: spec.name,
                 }))}
+                searchable
                 onChange={(val) => {
                   setXParam(val);
                   setXValuesRaw(defaultAxisValues(activeStrategy.type, val));
@@ -528,6 +525,7 @@ export function GridOptimizer({
                       hint: spec.name,
                     })),
                 ]}
+                searchable
                 onChange={(val) => {
                   setYParam(val);
                   if (val) setYValuesRaw(defaultAxisValues(activeStrategy.type, val));

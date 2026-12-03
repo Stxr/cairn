@@ -660,6 +660,11 @@ export function NewsAiView({
                 value={aiModel}
                 options={(aiStatus?.available_models ?? ["gemini-4-neon"]).map((m) => ({ value: m, label: m }))}
                 onChange={setAiModel}
+                searchable
+                recentStorageKey="cairn.recent.ai_models.v1"
+                maxRecent={4}
+                recentCompact
+                showRecentHint={false}
                 buttonClassName="px-2.5 py-1.5 font-mono-num"
                 ariaLabel="分析模型"
               />
