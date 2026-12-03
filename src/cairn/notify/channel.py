@@ -68,6 +68,7 @@ INDICATOR_LABELS: dict[str, tuple[str, str]] = {
     "atr14_pct": ("14日振幅 ATR%", "%"),
     "dist_slow_pct": ("相对慢线乖离", "%"),
     "rv_ann_pct": ("短期年化波动率", "%"),
+    "stop_price": ("建议盘中止损价", ""),
 }
 
 

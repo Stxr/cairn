@@ -63,6 +63,28 @@ class StrategyContext:
         self.positions: dict[str, Position] = {}
         self.state: dict[str, Any] = {}
         self._indicator_series: dict[str, list[tuple[datetime, float]]] = {}
+        self._stop_losses: dict[str, tuple[float, str]] = {}
+        self._last_stop_bar_ts: dict[str, datetime] = {}
+
+    def set_stop_loss(self, symbol: str, price: float, reason: str = "盘中移动止损触发") -> None:
+        """Arm or update a resting protective stop-loss price evaluated on subsequent bars."""
+        sym = symbol.upper()
+        if math.isfinite(price) and price > 0.0:
+            self._stop_losses[sym] = (float(price), reason)
+        else:
+            self._stop_losses.pop(sym, None)
+
+    def clear_stop_loss(self, symbol: str) -> None:
+        self._stop_losses.pop(symbol.upper(), None)
+
+    def get_stop_loss(self, symbol: str) -> tuple[float, str] | None:
+        return self._stop_losses.get(symbol.upper())
+
+    def mark_stop_triggered(self, symbol: str, timestamp: datetime) -> None:
+        self._last_stop_bar_ts[symbol.upper()] = timestamp
+
+    def was_stopped_on_bar(self, symbol: str, timestamp: datetime) -> bool:
+        return self._last_stop_bar_ts.get(symbol.upper()) == timestamp
 
     def record_indicator_snapshot(self, timestamp: datetime, values: dict[str, float | int]) -> None:
         """Record per-bar indicator values when enabled (zero overhead in live / grid runs)."""
@@ -271,7 +293,7 @@ class BaseStrategy(ABC):
     def indicator_pane(cls, indicator_name: str) -> str:
         """Classify an indicator series as 'main' (price overlay) or 'sub' (separate pane)."""
         lower = indicator_name.lower()
-        if lower.startswith(("ema_", "sma_", "bb_", "orb_", "vwap", "dc_")):
+        if lower.startswith(("ema_", "sma_", "bb_", "orb_", "vwap", "dc_", "stop_")):
             return "main"
         return "sub"
 

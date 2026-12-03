@@ -6,6 +6,8 @@ import math
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import pytest
+
 from cairn.backtest.engine import BacktestEngine
 from cairn.backtest.grid import run_parameter_grid
 from cairn.backtest.market_rules import get_market_rule
@@ -550,3 +552,178 @@ def test_web_paper_summary_endpoint(tmp_path) -> None:
     resp2 = client.get("/api/paper/summary?include_broker=true")
     assert resp2.status_code == 200
     assert resp2.json()["broker"]["status"] == "not_paper_mode"
+
+
+def _make_parabolic_crash_bars(
+    symbol: str = "AGQ.US",
+    *,
+    crash_open: float = 135.0,
+    crash_low: float = 80.0,
+    crash_close: float = 85.0,
+) -> list[Bar]:
+    """Build synthetic daily bars: flat base -> steady uptrend -> parabolic climax -> flash crash."""
+    base = datetime(2025, 1, 2, 21, 0, tzinfo=timezone.utc)
+    bars: list[Bar] = []
+    # 25 flat warmup bars at 50.0
+    for i in range(25):
+        bars.append(
+            Bar(
+                symbol=symbol,
+                market=Market.US,
+                period=Period.DAY,
+                timestamp=base + timedelta(days=i),
+                open=50.0,
+                high=50.5,
+                low=49.5,
+                close=50.0,
+                volume=100_000,
+                raw_volume=100_000,
+                turnover=5_000_000.0,
+            )
+        )
+    # 20 steady uptrend bars (50 -> 90)
+    px = 50.0
+    for i in range(25, 45):
+        op = px
+        cl = px * 1.03
+        bars.append(
+            Bar(
+                symbol=symbol,
+                market=Market.US,
+                period=Period.DAY,
+                timestamp=base + timedelta(days=i),
+                open=op,
+                high=cl * 1.01,
+                low=op * 0.99,
+                close=cl,
+                volume=150_000,
+                raw_volume=150_000,
+                turnover=cl * 150_000,
+            )
+        )
+        px = cl
+    # 10 parabolic surge bars (+8%/day -> dist_slow easily exceeds 35%)
+    for i in range(45, 55):
+        op = px
+        cl = px * 1.08
+        bars.append(
+            Bar(
+                symbol=symbol,
+                market=Market.US,
+                period=Period.DAY,
+                timestamp=base + timedelta(days=i),
+                open=op,
+                high=cl * 1.02,
+                low=op * 0.99,
+                close=cl,
+                volume=300_000,
+                raw_volume=300_000,
+                turnover=cl * 300_000,
+            )
+        )
+        px = cl
+    # Flash crash bar (gap-down or intraday touch)
+    bars.append(
+        Bar(
+            symbol=symbol,
+            market=Market.US,
+            period=Period.DAY,
+            timestamp=base + timedelta(days=55),
+            open=crash_open,
+            high=max(crash_open, crash_close) * 1.02,
+            low=crash_low,
+            close=crash_close,
+            volume=800_000,
+            raw_volume=800_000,
+            turnover=crash_close * 800_000,
+        )
+    )
+    # Follow-up bar after crash
+    bars.append(
+        Bar(
+            symbol=symbol,
+            market=Market.US,
+            period=Period.DAY,
+            timestamp=base + timedelta(days=56),
+            open=crash_close * 0.95,
+            high=crash_close,
+            low=crash_close * 0.90,
+            close=crash_close * 0.92,
+            volume=500_000,
+            raw_volume=500_000,
+            turnover=crash_close * 460_000,
+        )
+    )
+    return bars
+
+
+def test_fast_trend_guard_v2_climax_stop_gap_down_and_intraday_touch() -> None:
+    # 1. Gap-down flash crash below resting stop -> fills honestly at crash_open (minus slippage), not at stop_price
+    bars_gap = _make_parabolic_crash_bars(crash_open=135.0, crash_low=80.0, crash_close=85.0)
+    strat = create_strategy(
+        "fast_trend_guard",
+        params={"fast_period": 5, "slow_period": 20, "climax_trail_pct": 18.0, "hard_stop_pct": 0.0},
+    )
+    engine = BacktestEngine(initial_capital=100_000.0, slippage_bps=0.0)
+    res_gap = engine.run("AGQ.US", Period.DAY, bars_gap, strat, record_indicators=True)
+
+    assert "stop_price" in res_gap.indicator_series
+    assert res_gap.indicator_panes.get("stop_price") == "main"
+    sell_fills = [f for f in res_gap.fills if f.side == SignalSide.SELL]
+    assert len(sell_fills) == 1
+    assert "高潮盘中移动止损触发" in sell_fills[0].reason
+    assert sell_fills[0].timestamp == bars_gap[55].timestamp
+    assert sell_fills[0].price == pytest.approx(135.0, rel=1e-4)
+
+    # 2. Intraday touch (opens above stop, dips below stop, closes back above stop) -> fills at stop_price + 1-bar cooldown
+    peak_before_crash = max(b.high for b in bars_gap[25:55])
+    expected_stop = peak_before_crash * (1.0 - 0.18)
+    bars_touch = _make_parabolic_crash_bars(
+        crash_open=expected_stop * 1.05,
+        crash_low=expected_stop * 0.94,
+        crash_close=expected_stop * 1.04,
+    )
+    strat2 = create_strategy(
+        "fast_trend_guard",
+        params={"fast_period": 5, "slow_period": 20, "climax_trail_pct": 18.0, "hard_stop_pct": 0.0},
+    )
+    res_touch = engine.run("AGQ.US", Period.DAY, bars_touch, strat2, record_indicators=True)
+    sells_touch = [f for f in res_touch.fills if f.side == SignalSide.SELL]
+    assert len(sells_touch) == 1
+    assert sells_touch[0].timestamp == bars_touch[55].timestamp
+    assert sells_touch[0].price == pytest.approx(expected_stop, rel=1e-3)
+    # 1-bar cooldown: must NOT immediately re-buy on day 56 open after stopping out on day 55
+    buys_after_stop = [f for f in res_touch.fills if f.side == SignalSide.BUY and f.timestamp > sells_touch[0].timestamp]
+    assert len(buys_after_stop) == 0
+
+
+def test_fast_trend_guard_v2_hard_stop_and_legacy_mode() -> None:
+    bars = _make_daily_bars("SNDK.US", count=95)
+    engine = BacktestEngine(initial_capital=100_000.0, slippage_bps=2.0)
+
+    # Hard stop mode arms stop_price while holding even without climax
+    strat_hard = create_strategy(
+        "fast_trend_guard",
+        params={"fast_period": 5, "slow_period": 20, "climax_trail_pct": 0.0, "hard_stop_pct": 12.0},
+    )
+    res_hard = engine.run("SNDK.US", Period.DAY, bars, strat_hard, record_indicators=True)
+    assert res_hard.total_trades >= 1
+    assert "stop_price" in res_hard.indicator_series
+    assert res_hard.indicator_panes.get("stop_price") == "main"
+
+    # Legacy mode (crash_atr_mult=0, climax_trail_pct=0, hard_stop_pct=0) has no stop_price series
+    strat_legacy = create_strategy(
+        "fast_trend_guard",
+        params={
+            "fast_period": 5,
+            "slow_period": 15,
+            "max_chase_pct": 25.0,
+            "crash_atr_mult": 0.0,
+            "profit_cushion_pct": 0.0,
+            "climax_trail_pct": 0.0,
+            "hard_stop_pct": 0.0,
+        },
+    )
+    res_legacy = engine.run("SNDK.US", Period.DAY, bars, strat_legacy, record_indicators=True)
+    assert res_legacy.total_trades >= 1
+    assert "stop_price" not in res_legacy.indicator_series

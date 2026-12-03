@@ -246,7 +246,10 @@ export function KlineChart({
   const colorMap = useMemo(() => {
     const map = new Map<string, string>();
     mainIndicators.forEach(([name, data], idx) => {
-      map.set(name, data.color || OVERLAY_COLORS[idx % OVERLAY_COLORS.length]);
+      const defaultColor = name.toLowerCase().startsWith("stop_")
+        ? "#fb7185"
+        : OVERLAY_COLORS[idx % OVERLAY_COLORS.length];
+      map.set(name, data.color || defaultColor);
     });
     volumeIndicators.forEach(([name, data], idx) => {
       map.set(name, data.color || OVERLAY_COLORS[(idx + 1) % OVERLAY_COLORS.length]);
@@ -389,7 +392,9 @@ export function KlineChart({
     // Main overlays on Pane 0 (hide static right-axis clutter; live crosshair values show in legend + tooltip!)
     visibleMainIndicators.forEach(([name, data]) => {
       const lowerName = name.toLowerCase();
+      const isStopLine = lowerName.startsWith("stop_");
       const isBandEdge =
+        isStopLine ||
         lowerName.includes("upper") ||
         lowerName.includes("lower") ||
         lowerName.startsWith("orb_") ||
@@ -399,7 +404,7 @@ export function KlineChart({
         LineSeries,
         {
           color,
-          lineWidth: isBandEdge ? 1 : 2,
+          lineWidth: isStopLine ? 2 : isBandEdge ? 1 : 2,
           lineStyle: isBandEdge ? LineStyle.Dashed : LineStyle.Solid,
           priceLineVisible: false,
           lastValueVisible: false,
@@ -409,12 +414,25 @@ export function KlineChart({
         },
         0
       );
-      line.setData(
-        data.points.map((p) => ({
-          time: p.time as UTCTimestamp,
-          value: p.value,
-        }))
-      );
+      if (isStopLine && bars.length > 0) {
+        const byTime = new Map<number, number>();
+        for (const p of data.points) byTime.set(p.time, p.value);
+        line.setData(
+          bars.map((b) => {
+            const v = byTime.get(b.time);
+            return v !== undefined
+              ? { time: b.time as UTCTimestamp, value: v }
+              : { time: b.time as UTCTimestamp };
+          })
+        );
+      } else {
+        line.setData(
+          data.points.map((p) => ({
+            time: p.time as UTCTimestamp,
+            value: p.value,
+          }))
+        );
+      }
     });
 
     // Trade execution markers on Pane 0

@@ -95,24 +95,69 @@ class BacktestEngine:
                 if daily_cash_rate > 0.0 and cash > 0.0:
                     cash *= 1.0 + daily_cash_rate
 
+            def _is_limit_blocked(action_side: SignalSide) -> bool:
+                if rule.price_limit_pct is None or not prev_day_close or prev_day_close <= 0:
+                    return False
+                up_lim = prev_day_close * (1.0 + rule.price_limit_pct - 0.0005)
+                dn_lim = prev_day_close * (1.0 - rule.price_limit_pct + 0.0005)
+                if action_side == SignalSide.BUY and bar.open >= up_lim:
+                    return True
+                if action_side == SignalSide.SELL and bar.open <= dn_lim:
+                    return True
+                return False
+
+            def _exec_sell(
+                desired_qty: int,
+                *,
+                ref_price: float | None = None,
+                reason_text: str = "",
+            ) -> bool:
+                nonlocal cash, rejected_orders
+                if _is_limit_blocked(SignalSide.SELL):
+                    rejected_orders += 1
+                    return False
+                if pos.available_quantity <= 0:
+                    rejected_orders += 1
+                    return False
+                qty = min(pos.available_quantity, desired_qty)
+                if qty <= 0:
+                    return False
+                base_px = bar.open if ref_price is None else ref_price
+                exec_px = rule.apply_slippage(SignalSide.SELL, base_px)
+                comm, stamp = rule.calc_fees(SignalSide.SELL, qty, exec_px)
+                proceeds = qty * exec_px - comm - stamp
+                cash += proceeds
+                pos.quantity -= qty
+                pos.available_quantity -= qty
+                if pos.quantity == 0:
+                    pos.avg_cost = 0.0
+                    ctx.clear_stop_loss(sym)
+                fills.append(
+                    Fill(
+                        fill_id=uuid.uuid4().hex[:12],
+                        symbol=sym,
+                        market=market,
+                        side=SignalSide.SELL,
+                        quantity=qty,
+                        price=exec_px,
+                        commission=comm,
+                        stamp_duty=stamp,
+                        slippage_cost=abs(exec_px - base_px) * qty,
+                        timestamp=bar.timestamp,
+                        strategy=strategy.name,
+                        reason=reason_text,
+                    )
+                )
+                return True
+
             # 1. Execute pending signals from previous bar at THIS bar's open (zero look-ahead)
+            just_bought = False
             if pending_signals:
                 sig = pending_signals[-1]
                 pending_signals.clear()
 
-                def _is_limit_blocked(action_side: SignalSide) -> bool:
-                    if rule.price_limit_pct is None or not prev_day_close or prev_day_close <= 0:
-                        return False
-                    up_lim = prev_day_close * (1.0 + rule.price_limit_pct - 0.0005)
-                    dn_lim = prev_day_close * (1.0 - rule.price_limit_pct + 0.0005)
-                    if action_side == SignalSide.BUY and bar.open >= up_lim:
-                        return True
-                    if action_side == SignalSide.SELL and bar.open <= dn_lim:
-                        return True
-                    return False
-
                 def _exec_buy(budget: float) -> None:
-                    nonlocal cash, rejected_orders
+                    nonlocal cash, rejected_orders, just_bought
                     if _is_limit_blocked(SignalSide.BUY):
                         rejected_orders += 1
                         return
@@ -138,6 +183,7 @@ class BacktestEngine:
                             pos.available_quantity += qty
                         pos.avg_cost = (prev_notional + total_cost) / pos.quantity
                         pos.last_buy_trade_date = local_day
+                        just_bought = True
                         fills.append(
                             Fill(
                                 fill_id=uuid.uuid4().hex[:12],
@@ -155,47 +201,11 @@ class BacktestEngine:
                             )
                         )
 
-                def _exec_sell(desired_qty: int) -> None:
-                    nonlocal cash, rejected_orders
-                    if _is_limit_blocked(SignalSide.SELL):
-                        rejected_orders += 1
-                        return
-                    if pos.available_quantity <= 0:
-                        rejected_orders += 1
-                        return
-                    qty = min(pos.available_quantity, desired_qty)
-                    if qty <= 0:
-                        return
-                    exec_px = rule.apply_slippage(SignalSide.SELL, bar.open)
-                    comm, stamp = rule.calc_fees(SignalSide.SELL, qty, exec_px)
-                    proceeds = qty * exec_px - comm - stamp
-                    cash += proceeds
-                    pos.quantity -= qty
-                    pos.available_quantity -= qty
-                    if pos.quantity == 0:
-                        pos.avg_cost = 0.0
-                    fills.append(
-                        Fill(
-                            fill_id=uuid.uuid4().hex[:12],
-                            symbol=sym,
-                            market=market,
-                            side=SignalSide.SELL,
-                            quantity=qty,
-                            price=exec_px,
-                            commission=comm,
-                            stamp_duty=stamp,
-                            slippage_cost=abs(exec_px - bar.open) * qty,
-                            timestamp=bar.timestamp,
-                            strategy=strategy.name,
-                            reason=sig.reason,
-                        )
-                    )
-
                 if sig.target_weight is not None:
                     tw = max(0.0, min(1.0, float(sig.target_weight)))
                     if tw <= 1e-6:
                         if pos.quantity > 0:
-                            _exec_sell(pos.available_quantity)
+                            _exec_sell(pos.available_quantity, reason_text=sig.reason)
                     else:
                         total_eq_open = cash + pos.quantity * bar.open
                         target_val = total_eq_open * tw * self.position_pct
@@ -208,11 +218,27 @@ class BacktestEngine:
                             raw_sell = int((-diff_val) // exec_px_est) if exec_px_est > 0 else 0
                             sell_qty = rule.round_quantity(raw_sell, lot_size=self.lot_size)
                             if sell_qty > 0:
-                                _exec_sell(sell_qty)
+                                _exec_sell(sell_qty, reason_text=sig.reason)
                 elif sig.side == SignalSide.BUY and pos.quantity == 0:
                     _exec_buy(cash * self.position_pct)
                 elif sig.side == SignalSide.SELL and pos.quantity > 0:
-                    _exec_sell(pos.available_quantity)
+                    _exec_sell(pos.available_quantity, reason_text=sig.reason)
+
+            # 1b. Check resting protective stop-loss armed strictly BEFORE this bar opened (zero look-ahead)
+            if not just_bought and pos.quantity > 0 and pos.available_quantity > 0:
+                stop_info = ctx.get_stop_loss(sym)
+                if stop_info is not None:
+                    stop_px, stop_reason = stop_info
+                    if stop_px > 0.0 and bar.low <= stop_px:
+                        # Honest gap-down fill: if bar opens below stop_px, fill at bar.open; else at stop_px
+                        touch_px = min(bar.open, stop_px)
+                        if _exec_sell(
+                            pos.available_quantity,
+                            ref_price=touch_px,
+                            reason_text=stop_reason,
+                        ):
+                            ctx.clear_stop_loss(sym)
+                            ctx.mark_stop_triggered(sym, bar.timestamp)
 
             # 2. Mark-to-market & push bar to strategy context
             pos.last_price = bar.close

@@ -304,6 +304,7 @@ class PortfolioBacktestEngine:
                     pos.available_quantity -= qty
                     if pos.quantity == 0:
                         pos.avg_cost = 0.0
+                        contexts[sym].clear_stop_loss(sym)
                     reason_txt = pending_reasons.get(sym) or f"组合调仓至 {eff_w * 100:.1f}%"
                     fill = Fill(
                         fill_id=uuid.uuid4().hex[:12],
@@ -379,6 +380,51 @@ class PortfolioBacktestEngine:
                     asset_fees[sym] += fill.total_fee
 
                 pending_reasons.clear()
+
+            # 1b. Check resting protective stop-loss per symbol (strictly armed before this bar opened)
+            for sym, bar_obj in present_bars.items():
+                pos = positions[sym]
+                if pos.quantity <= 0 or pos.available_quantity <= 0:
+                    continue
+                stop_info = contexts[sym].get_stop_loss(sym)
+                if stop_info is None:
+                    continue
+                stop_px, stop_reason = stop_info
+                if stop_px <= 0.0 or bar_obj.low > stop_px:
+                    continue
+                if _limit_blocked(sym, bar_obj, SignalSide.SELL):
+                    rejected_orders += 1
+                    continue
+                rl = rules[sym]
+                touch_px = min(bar_obj.open, stop_px)
+                exec_px = rl.apply_slippage(SignalSide.SELL, touch_px)
+                qty = pos.available_quantity
+                comm, stamp = rl.calc_fees(SignalSide.SELL, qty, exec_px)
+                cash += qty * exec_px - comm - stamp
+                pos.quantity -= qty
+                pos.available_quantity -= qty
+                if pos.quantity == 0:
+                    pos.avg_cost = 0.0
+                signal_weights[sym] = 0.0
+                contexts[sym].clear_stop_loss(sym)
+                contexts[sym].mark_stop_triggered(sym, bar_obj.timestamp)
+                fill = Fill(
+                    fill_id=uuid.uuid4().hex[:12],
+                    symbol=sym,
+                    market=bar_obj.market,
+                    side=SignalSide.SELL,
+                    quantity=qty,
+                    price=exec_px,
+                    commission=comm,
+                    stamp_duty=stamp,
+                    slippage_cost=abs(exec_px - touch_px) * qty,
+                    timestamp=bar_obj.timestamp,
+                    strategy=strategy_label,
+                    reason=stop_reason,
+                )
+                fills.append(fill)
+                asset_trades[sym] += 1
+                asset_fees[sym] += fill.total_fee
 
             # 2. Mark-to-market & push bars to each asset's StrategyContext
             for sym, bar_obj in present_bars.items():
