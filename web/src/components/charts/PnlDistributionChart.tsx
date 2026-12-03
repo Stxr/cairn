@@ -1,5 +1,6 @@
 import { useMemo, useState } from "react";
 import type * as echarts from "echarts";
+import { marketValueColorHex } from "../../lib/marketColors";
 import type { DailyReturnPoint, RoundTripRecord } from "../../types/api";
 import { EChartBox } from "./EChartBox";
 
@@ -47,7 +48,7 @@ export function PnlDistributionChart({
             data: dailyReturns.map((d) => ({
               value: d.return_pct,
               itemStyle: {
-                color: d.return_pct >= 0 ? "#10b981" : "#f43f5e",
+                color: marketValueColorHex(d.return_pct),
                 borderRadius: d.return_pct >= 0 ? [4, 4, 0, 0] : [0, 0, 4, 4],
               },
             })),
@@ -71,7 +72,7 @@ export function PnlDistributionChart({
           const sign = rt.pnl >= 0 ? "+" : "";
           return `<div>
             <div style="color:#94a3b8;margin-bottom:4px;">回合 #${(first.dataIndex ?? 0) + 1}</div>
-            <div>净盈亏: <strong style="color:${rt.pnl >= 0 ? "#10b981" : "#f43f5e"}">${sign}${rt.pnl.toFixed(2)} (${sign}${rt.return_pct.toFixed(2)}%)</strong></div>
+            <div>净盈亏: <strong style="color:${marketValueColorHex(rt.pnl)}">${sign}${rt.pnl.toFixed(2)} (${sign}${rt.return_pct.toFixed(2)}%)</strong></div>
             <div>持仓: ${rt.holding_minutes.toFixed(0)} min · 费用: ${rt.fees.toFixed(2)}</div>
           </div>`;
         },
@@ -96,7 +97,7 @@ export function PnlDistributionChart({
           data: roundTrips.map((rt) => ({
             value: rt.pnl,
             itemStyle: {
-              color: rt.pnl >= 0 ? "#10b981" : "#f43f5e",
+              color: marketValueColorHex(rt.pnl),
               borderRadius: rt.pnl >= 0 ? [4, 4, 0, 0] : [0, 0, 4, 4],
             },
           })),

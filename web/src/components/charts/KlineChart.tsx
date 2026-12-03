@@ -19,6 +19,19 @@ import {
 import { BoxSelect, Check, Eye, EyeOff, Maximize2, X } from "lucide-react";
 import { DISPLAY_TIMEZONE, DISPLAY_TIMEZONE_LABEL, formatInTimeZone } from "../../lib/date";
 import { getIndicatorHelp } from "../../lib/glossary";
+import {
+  MARKET_DOWN_HEX,
+  MARKET_DOWN_HIST_RGBA,
+  MARKET_DOWN_TEXT,
+  MARKET_DOWN_VOLUME_RGBA,
+  MARKET_UP_HEX,
+  MARKET_UP_HIST_RGBA,
+  MARKET_UP_TEXT,
+  MARKET_UP_VOLUME_RGBA,
+  marketSideHex,
+  marketTextClass,
+  marketValueColorHex,
+} from "../../lib/marketColors";
 import type { BarPoint, FillRecord, IndicatorSeriesData } from "../../types/api";
 import { HelpPopover } from "../ui/HelpPopover";
 
@@ -350,15 +363,15 @@ export function KlineChart({
     });
     chartRef.current = chart;
 
-    // Pane 0: Candlestick
+    // Pane 0: Candlestick (CN convention: Red Up / Green Down)
     const candleSeries = chart.addSeries(
       CandlestickSeries,
       {
-        upColor: "#10b981",
-        downColor: "#f43f5e",
+        upColor: MARKET_UP_HEX,
+        downColor: MARKET_DOWN_HEX,
         borderVisible: false,
-        wickUpColor: "#10b981",
-        wickDownColor: "#f43f5e",
+        wickUpColor: MARKET_UP_HEX,
+        wickDownColor: MARKET_DOWN_HEX,
       },
       0
     );
@@ -410,7 +423,7 @@ export function KlineChart({
       const markers: SeriesMarker<Time>[] = sortedFills.map((f) => ({
         time: f.time as UTCTimestamp,
         position: f.side === "BUY" ? "belowBar" : "aboveBar",
-        color: f.side === "BUY" ? "#10b981" : "#f43f5e",
+        color: marketSideHex(f.side),
         shape: f.side === "BUY" ? "arrowUp" : "arrowDown",
         text: `${f.side === "BUY" ? "B" : "S"} @${f.price.toFixed(2)}`,
       }));
@@ -432,7 +445,7 @@ export function KlineChart({
         bars.map((b) => ({
           time: b.time as UTCTimestamp,
           value: b.volume,
-          color: b.close >= b.open ? "rgba(16, 185, 129, 0.42)" : "rgba(244, 63, 94, 0.42)",
+          color: b.close >= b.open ? MARKET_UP_VOLUME_RGBA : MARKET_DOWN_VOLUME_RGBA,
         }))
       );
 
@@ -478,7 +491,7 @@ export function KlineChart({
             data.points.map((p) => ({
               time: p.time as UTCTimestamp,
               value: p.value,
-              color: p.value >= 0 ? "rgba(16, 185, 129, 0.72)" : "rgba(244, 63, 94, 0.72)",
+              color: p.value >= 0 ? MARKET_UP_HIST_RGBA : MARKET_DOWN_HIST_RGBA,
             }))
           );
           if (!priceLinesAttached && group === "macd") {
@@ -940,14 +953,14 @@ export function KlineChart({
                 O <strong className="text-slate-200 font-medium">{activeBar.open.toFixed(3)}</strong>
               </span>
               <span className="text-slate-400">
-                H <strong className="text-emerald-400 font-medium">{activeBar.high.toFixed(3)}</strong>
+                H <strong className={`${MARKET_UP_TEXT} font-medium`}>{activeBar.high.toFixed(3)}</strong>
               </span>
               <span className="text-slate-400">
-                L <strong className="text-rose-400 font-medium">{activeBar.low.toFixed(3)}</strong>
+                L <strong className={`${MARKET_DOWN_TEXT} font-medium`}>{activeBar.low.toFixed(3)}</strong>
               </span>
               <span className="text-slate-400">
                 C{" "}
-                <strong className={changePct >= 0 ? "text-emerald-400 font-medium" : "text-rose-400 font-medium"}>
+                <strong className={`${marketTextClass(changePct)} font-medium`}>
                   {activeBar.close.toFixed(3)} ({changePct >= 0 ? "+" : ""}
                   {changePct.toFixed(2)}%)
                 </strong>
@@ -1198,9 +1211,7 @@ export function KlineChart({
                         style={{
                           color:
                             data.series_type === "histogram"
-                              ? liveVal >= 0
-                                ? "#10b981"
-                                : "#f43f5e"
+                              ? marketValueColorHex(liveVal)
                               : color,
                         }}
                       >
@@ -1309,9 +1320,9 @@ export function KlineChart({
                   {draftBoxInfo.barCount} 根
                 </span>
                 <span
-                  className={`font-mono-num font-semibold text-[10px] ${
-                    draftBoxInfo.spanReturnPct >= 0 ? "text-emerald-400" : "text-rose-400"
-                  }`}
+                  className={`font-mono-num font-semibold text-[10px] ${marketTextClass(
+                    draftBoxInfo.spanReturnPct
+                  )}`}
                 >
                   {draftBoxInfo.spanReturnPct >= 0 ? "+" : ""}
                   {draftBoxInfo.spanReturnPct.toFixed(2)}%
@@ -1352,7 +1363,7 @@ export function KlineChart({
             >
               <div className="flex items-center justify-between border-b border-slate-800/80 pb-1 text-[10px] text-slate-400">
                 <span>{formatBarTime(hoverState.bar.time, period)}</span>
-                <span className={changePct >= 0 ? "text-emerald-400 font-semibold" : "text-rose-400 font-semibold"}>
+                <span className={`${marketTextClass(changePct)} font-semibold`}>
                   {changePct >= 0 ? "+" : ""}
                   {changePct.toFixed(2)}%
                 </span>
@@ -1365,15 +1376,15 @@ export function KlineChart({
                 </div>
                 <div className="flex justify-between">
                   <span className="text-slate-500">高</span>
-                  <span className="text-emerald-400">{hoverState.bar.high.toFixed(2)}</span>
+                  <span className={MARKET_UP_TEXT}>{hoverState.bar.high.toFixed(2)}</span>
                 </div>
                 <div className="flex justify-between">
                   <span className="text-slate-500">低</span>
-                  <span className="text-rose-400">{hoverState.bar.low.toFixed(2)}</span>
+                  <span className={MARKET_DOWN_TEXT}>{hoverState.bar.low.toFixed(2)}</span>
                 </div>
                 <div className="flex justify-between">
                   <span className="text-slate-500">收</span>
-                  <span className={changePct >= 0 ? "text-emerald-400 font-semibold" : "text-rose-400 font-semibold"}>
+                  <span className={`${marketTextClass(changePct)} font-semibold`}>
                     {hoverState.bar.close.toFixed(2)}
                   </span>
                 </div>

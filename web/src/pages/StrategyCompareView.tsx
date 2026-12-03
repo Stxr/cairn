@@ -615,10 +615,10 @@ export function StrategyCompareView({
               borderRadius: v >= 0 ? [0, 5, 5, 0] : [5, 0, 0, 5],
               color:
                 compareMetric === "max_drawdown_pct"
-                  ? "#f59e0b"
-                  : v >= 0
                   ? "#10b981"
-                  : "#f43f5e",
+                  : v >= 0
+                  ? "#f43f5e"
+                  : "#10b981",
             },
           })),
           label: {
@@ -1130,13 +1130,13 @@ export function StrategyCompareView({
                 <div className="grid grid-cols-3 gap-2 pt-1 border-t border-slate-800/70 text-[11px] font-mono-num">
                   <div>
                     <div className="text-slate-500 font-sans text-[10px]">总收益</div>
-                    <div className={row.total_return_pct >= 0 ? "text-emerald-400 font-semibold" : "text-rose-400 font-semibold"}>
+                    <div className={row.total_return_pct >= 0 ? "text-rose-400 font-semibold" : "text-emerald-400 font-semibold"}>
                       {formatSignedPct(row.total_return_pct)}
                     </div>
                   </div>
                   <div>
                     <div className="text-slate-500 font-sans text-[10px]">最大回撤</div>
-                    <div className="text-rose-400">-{row.max_drawdown_pct.toFixed(2)}%</div>
+                    <div className="text-emerald-400">-{row.max_drawdown_pct.toFixed(2)}%</div>
                   </div>
                   <div>
                     <div className="text-slate-500 font-sans text-[10px]">胜率 / 回合</div>
@@ -1361,20 +1361,20 @@ export function StrategyCompareView({
                             <HelpPopover entry={getStrategyHelp(row.strategy_type, row.display_name)} />
                           </div>
                         </td>
-                        <td className={`px-4 py-2.5 text-right font-semibold ${row.total_return_pct >= 0 ? "text-emerald-400" : "text-rose-400"}`}>
+                        <td className={`px-4 py-2.5 text-right font-semibold ${row.total_return_pct >= 0 ? "text-rose-400" : "text-emerald-400"}`}>
                           {formatSignedPct(row.total_return_pct)}
                         </td>
                         <td className="px-4 py-2.5 text-right text-slate-400">
                           {formatSignedPct(row.buy_hold_return_pct)}
                         </td>
-                        <td className={`px-4 py-2.5 text-right ${row.alpha_pct >= 0 ? "text-emerald-300" : "text-rose-300"}`}>
+                        <td className={`px-4 py-2.5 text-right ${row.alpha_pct >= 0 ? "text-rose-300" : "text-emerald-300"}`}>
                           {formatSignedPct(row.alpha_pct)}
                         </td>
                         <td className="px-4 py-2.5 text-right text-cyan-300 font-semibold">
                           {row.sharpe_ratio.toFixed(2)}
                         </td>
                         <td className="px-4 py-2.5 text-right text-slate-300">{row.calmar_ratio.toFixed(2)}</td>
-                        <td className="px-4 py-2.5 text-right text-rose-400">-{row.max_drawdown_pct.toFixed(2)}%</td>
+                        <td className="px-4 py-2.5 text-right text-emerald-400">-{row.max_drawdown_pct.toFixed(2)}%</td>
                         <td className="px-4 py-2.5 text-right text-slate-300">
                           {row.win_rate_pct.toFixed(1)}% ({row.closed_round_trips})
                         </td>
@@ -1482,19 +1482,19 @@ export function StrategyCompareView({
                         </span>
                       </td>
                       <td className="px-4 py-2.5 text-right text-slate-400">{r.bars_count.toLocaleString()}</td>
-                      <td className={`px-4 py-2.5 text-right font-semibold ${r.total_return_pct >= 0 ? "text-emerald-400" : "text-rose-400"}`}>
+                      <td className={`px-4 py-2.5 text-right font-semibold ${r.total_return_pct >= 0 ? "text-rose-400" : "text-emerald-400"}`}>
                         {formatSignedPct(r.total_return_pct)}
                       </td>
                       <td className="px-4 py-2.5 text-right text-slate-400">
                         {formatSignedPct(r.buy_hold_return_pct)}
                       </td>
-                      <td className={`px-4 py-2.5 text-right ${r.alpha_pct >= 0 ? "text-emerald-300" : "text-rose-300"}`}>
+                      <td className={`px-4 py-2.5 text-right ${r.alpha_pct >= 0 ? "text-rose-300" : "text-emerald-300"}`}>
                         {formatSignedPct(r.alpha_pct)}
                       </td>
                       <td className="px-4 py-2.5 text-right text-cyan-300 font-semibold">
                         {r.sharpe_ratio.toFixed(2)}
                       </td>
-                      <td className="px-4 py-2.5 text-right text-rose-400">-{r.max_drawdown_pct.toFixed(2)}%</td>
+                      <td className="px-4 py-2.5 text-right text-emerald-400">-{r.max_drawdown_pct.toFixed(2)}%</td>
                       <td className="px-4 py-2.5 text-right text-slate-300">
                         {r.win_rate_pct.toFixed(1)}% ({r.closed_round_trips})
                       </td>

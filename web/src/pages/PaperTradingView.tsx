@@ -59,7 +59,7 @@ function fmtCcy(ccy: string, val: number, signed = false): string {
 
 function pnlColorClass(val: number | null | undefined): string {
   if (val === null || val === undefined || Math.abs(val) < 1e-6) return "text-slate-400";
-  return val > 0 ? "text-emerald-400" : "text-rose-400";
+  return val > 0 ? "text-rose-400" : "text-emerald-400";
 }
 
 function brokerStatusBadge(status: string): string {
@@ -597,8 +597,8 @@ export function PaperTradingView({
                             <span
                               className={`rounded px-1.5 py-0.5 font-semibold ${
                                 st.last_signal_side === "BUY"
-                                  ? "bg-emerald-500/15 text-emerald-300"
-                                  : "bg-rose-500/15 text-rose-300"
+                                  ? "bg-rose-500/15 text-rose-300"
+                                  : "bg-emerald-500/15 text-emerald-300"
                               }`}
                             >
                               {st.last_signal_side}
@@ -969,8 +969,8 @@ export function PaperTradingView({
                         <span
                           className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 font-mono-num text-[11px] font-semibold ${
                             t.side === "BUY"
-                              ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
-                              : "border-rose-500/40 bg-rose-500/15 text-rose-300"
+                              ? "border-rose-500/40 bg-rose-500/15 text-rose-300"
+                              : "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
                           }`}
                         >
                           {t.side === "BUY" ? (
@@ -1252,8 +1252,8 @@ export function PaperTradingView({
                                   <span
                                     className={`rounded px-1.5 py-0.5 font-mono-num text-[10px] font-semibold ${
                                       o.side === "BUY"
-                                        ? "bg-emerald-500/15 text-emerald-300"
-                                        : "bg-rose-500/15 text-rose-300"
+                                        ? "bg-rose-500/15 text-rose-300"
+                                        : "bg-emerald-500/15 text-emerald-300"
                                     }`}
                                   >
                                     {o.side}

@@ -863,28 +863,28 @@ export function PortfolioBacktestView({
                   label="组合总收益率"
                   value={formatSignedPct(summary.total_return_pct)}
                   sublabel={`加权买入持有 ${formatSignedPct(summary.buy_hold_return_pct)}`}
-                  tone={summary.total_return_pct >= 0 ? "positive" : "negative"}
+                  tone={summary.total_return_pct >= 0 ? "up" : "down"}
                   help={KPI_GLOSSARY.total_return_pct}
                 />
                 <KpiCard
                   label="年化收益率 (CAGR)"
                   value={formatSignedPct(summary.annualized_return_pct)}
                   sublabel={`超额 Alpha ${formatSignedPct(summary.alpha_pct)}`}
-                  tone={summary.annualized_return_pct >= 0 ? "positive" : "negative"}
+                  tone={summary.annualized_return_pct >= 0 ? "up" : "down"}
                   help={KPI_GLOSSARY.annualized_return_pct}
                 />
                 <KpiCard
                   label="组合最大回撤"
                   value={`-${Math.abs(summary.max_drawdown_pct).toFixed(2)}%`}
                   sublabel={`卡玛比率 ${summary.calmar_ratio.toFixed(2)}`}
-                  tone="negative"
+                  tone="down"
                   help={KPI_GLOSSARY.max_drawdown_pct}
                 />
                 <KpiCard
                   label="夏普比率"
                   value={summary.sharpe_ratio.toFixed(2)}
                   sublabel={`索提诺 ${summary.sortino_ratio.toFixed(2)}`}
-                  tone={summary.sharpe_ratio >= 0.5 ? "positive" : "neutral"}
+                  tone={summary.sharpe_ratio >= 0.5 ? "up" : summary.sharpe_ratio < 0 ? "down" : "neutral"}
                   help={KPI_GLOSSARY.sharpe_ratio}
                 />
                 <KpiCard
@@ -997,11 +997,11 @@ export function PortfolioBacktestView({
                             ? `${getSymbolName(effectiveChartSymbol)} (${effectiveChartSymbol})`
                             : effectiveChartSymbol}{" "}
                           · 买入{" "}
-                          <span className="text-emerald-400 font-mono-num">
+                          <span className="text-rose-400 font-mono-num">
                             {activeChartFills.filter((f) => f.side === "BUY").length}
                           </span>{" "}
                           笔 / 卖出{" "}
-                          <span className="text-rose-400 font-mono-num">
+                          <span className="text-emerald-400 font-mono-num">
                             {activeChartFills.filter((f) => f.side === "SELL").length}
                           </span>{" "}
                           笔
@@ -1113,7 +1113,7 @@ export function PortfolioBacktestView({
                         </td>
                         <td
                           className={`py-2 px-2 text-right font-mono-num ${
-                            a.buy_hold_return_pct >= 0 ? "text-emerald-400" : "text-rose-400"
+                            a.buy_hold_return_pct >= 0 ? "text-rose-400" : "text-emerald-400"
                           }`}
                         >
                           {formatSignedPct(a.buy_hold_return_pct)}
@@ -1202,8 +1202,8 @@ export function PortfolioBacktestView({
                           <span
                             className={`px-1.5 py-0.5 rounded text-[10px] font-semibold ${
                               f.side === "BUY"
-                                ? "bg-emerald-500/15 text-emerald-300"
-                                : "bg-rose-500/15 text-rose-300"
+                                ? "bg-rose-500/15 text-rose-300"
+                                : "bg-emerald-500/15 text-emerald-300"
                             }`}
                           >
                             {f.side}

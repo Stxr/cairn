@@ -32,8 +32,8 @@ import { toast } from "./ui/Toast";
 const HOT_KEYWORDS = ["黄金", "原油", "美联储", "日元", "通胀", "非农", "日本央行", "欧佩克"];
 
 function affectBadgeClass(txt: string): string {
-  if (txt.includes("利多")) return "bg-emerald-500/15 text-emerald-300 border-emerald-500/35";
-  if (txt.includes("利空")) return "bg-rose-500/15 text-rose-300 border-rose-500/35";
+  if (txt.includes("利多")) return "bg-rose-500/15 text-rose-300 border-rose-500/35";
+  if (txt.includes("利空")) return "bg-emerald-500/15 text-emerald-300 border-emerald-500/35";
   if (txt.includes("未公布")) return "bg-amber-500/10 text-amber-300 border-amber-500/30";
   return "bg-slate-800/80 text-slate-300 border-slate-700";
 }
@@ -247,7 +247,7 @@ export function Jin10IntelPanel({ mode }: { mode: "feed" | "calendar" }) {
     const first = closes[0] ?? 0;
     const last = closes[closes.length - 1] ?? 0;
     const isUp = last >= first;
-    const stroke = isUp ? "#34d399" : "#fb7185";
+    const stroke = isUp ? "#fb7185" : "#34d399";
     return {
       backgroundColor: "transparent",
       tooltip: {
@@ -279,7 +279,7 @@ export function Jin10IntelPanel({ mode }: { mode: "feed" | "calendar" }) {
           lineStyle: { width: 1.8, color: stroke },
           areaStyle: {
             color: new echarts.graphic.LinearGradient(0, 0, 0, 1, [
-              { offset: 0, color: isUp ? "rgba(52,211,153,0.22)" : "rgba(251,113,133,0.22)" },
+              { offset: 0, color: isUp ? "rgba(251,113,133,0.22)" : "rgba(52,211,153,0.22)" },
               { offset: 1, color: "rgba(15,23,42,0.0)" },
             ]),
           },
@@ -572,7 +572,7 @@ export function Jin10IntelPanel({ mode }: { mode: "feed" | "calendar" }) {
                   <span className="text-[10px] font-mono-num text-slate-400">{q.code}</span>
                   <span
                     className={`text-[10px] font-mono-num font-semibold ${
-                      isUp ? "text-emerald-400" : "text-rose-400"
+                      isUp ? "text-rose-400" : "text-emerald-400"
                     }`}
                   >
                     {pct >= 0 ? "+" : ""}

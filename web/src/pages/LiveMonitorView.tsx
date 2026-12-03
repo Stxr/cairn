@@ -2145,8 +2145,8 @@ export function LiveMonitorView({
                         <span
                           className={`px-2 py-0.5 rounded text-[10px] font-semibold border ${
                             sig.side === "BUY"
-                              ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/35"
-                              : "bg-rose-500/15 text-rose-300 border-rose-500/35"
+                              ? "bg-rose-500/15 text-rose-300 border-rose-500/35"
+                              : "bg-emerald-500/15 text-emerald-300 border-emerald-500/35"
                           }`}
                         >
                           {sig.side}

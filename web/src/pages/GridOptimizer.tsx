@@ -636,11 +636,11 @@ export function GridOptimizer({
                   </div>
                   <div className="text-xs text-slate-400 font-mono-num pt-1">
                     收益{" "}
-                    <strong className={result.best.total_return_pct >= 0 ? "text-emerald-400" : "text-rose-400"}>
+                    <strong className={result.best.total_return_pct >= 0 ? "text-rose-400" : "text-emerald-400"}>
                       {formatSignedPct(result.best.total_return_pct)}
                     </strong>{" "}
                     · 夏普 <strong className="text-cyan-300">{result.best.sharpe_ratio.toFixed(2)}</strong> · 最大回撤{" "}
-                    <strong className="text-rose-400">-{result.best.max_drawdown_pct.toFixed(2)}%</strong> · 胜率{" "}
+                    <strong className="text-emerald-400">-{result.best.max_drawdown_pct.toFixed(2)}%</strong> · 胜率{" "}
                     <strong className="text-slate-200">{result.best.win_rate_pct.toFixed(1)}%</strong> (
                     {result.best.closed_round_trips} 笔)
                   </div>
@@ -706,11 +706,11 @@ export function GridOptimizer({
                         <td className="px-4 py-2.5 text-slate-500">#{idx + 1}</td>
                         <td className="px-4 py-2.5 text-cyan-300 font-semibold">{cell.x_value}</td>
                         {result.y_param && <td className="px-4 py-2.5 text-amber-300 font-semibold">{cell.y_value}</td>}
-                        <td className={`px-4 py-2.5 text-right font-semibold ${cell.total_return_pct >= 0 ? "text-emerald-400" : "text-rose-400"}`}>
+                        <td className={`px-4 py-2.5 text-right font-semibold ${cell.total_return_pct >= 0 ? "text-rose-400" : "text-emerald-400"}`}>
                           {formatSignedPct(cell.total_return_pct)}
                         </td>
                         <td className="px-4 py-2.5 text-right text-slate-100">{cell.sharpe_ratio.toFixed(2)}</td>
-                        <td className="px-4 py-2.5 text-right text-rose-400">-{cell.max_drawdown_pct.toFixed(2)}%</td>
+                        <td className="px-4 py-2.5 text-right text-emerald-400">-{cell.max_drawdown_pct.toFixed(2)}%</td>
                         <td className="px-4 py-2.5 text-right text-slate-300">{cell.win_rate_pct.toFixed(1)}%</td>
                         <td className="px-4 py-2.5 text-right text-slate-300">{cell.profit_factor.toFixed(2)}</td>
                         <td className="px-4 py-2.5 text-right text-slate-400">{cell.closed_round_trips}</td>

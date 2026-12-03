@@ -750,7 +750,7 @@ export function MarketResearchView({
             </div>
             <div className="mt-1 flex items-baseline gap-2 font-mono-num">
               <span className="text-lg font-semibold text-slate-100">{stats.latestClose.toFixed(3)}</span>
-              <span className={`text-xs font-semibold ${stats.chgPct >= 0 ? "text-emerald-400" : "text-rose-400"}`}>
+              <span className={`text-xs font-semibold ${stats.chgPct >= 0 ? "text-rose-400" : "text-emerald-400"}`}>
                 {formatSignedPct(stats.chgPct)}
               </span>
             </div>
@@ -759,9 +759,9 @@ export function MarketResearchView({
           <div className="rounded-xl border border-slate-800/80 bg-[#0d1424]/90 px-3.5 py-2.5">
             <div className="text-[11px] text-slate-400">区间最高 / 最低（振幅）</div>
             <div className="mt-1 font-mono-num text-sm font-semibold text-slate-200">
-              <span className="text-emerald-400">{stats.hi.toFixed(2)}</span>
+              <span className="text-rose-400">{stats.hi.toFixed(2)}</span>
               <span className="text-slate-600 mx-1.5">/</span>
-              <span className="text-rose-400">{stats.lo.toFixed(2)}</span>
+              <span className="text-emerald-400">{stats.lo.toFixed(2)}</span>
               <span className="ml-2 text-xs text-slate-400">({stats.ampPct.toFixed(1)}%)</span>
             </div>
           </div>

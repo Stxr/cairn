@@ -1,6 +1,12 @@
 import { useMemo } from "react";
 import * as echarts from "echarts";
 import { DISPLAY_TIMEZONE, formatInTimeZone } from "../../lib/date";
+import {
+  MARKET_DOWN_HEX,
+  MARKET_DOWN_LIGHT_HEX,
+  MARKET_DRAWDOWN_AREA_BOTTOM,
+  MARKET_DRAWDOWN_AREA_TOP,
+} from "../../lib/marketColors";
 import type { EquityPoint } from "../../types/api";
 import { EChartBox } from "./EChartBox";
 
@@ -83,7 +89,7 @@ export function EquityDrawdownChart({
           splitNumber: 2,
           splitLine: { lineStyle: { color: "rgba(148,163,184,0.08)" } },
           axisLabel: {
-            color: "#fb7185",
+            color: MARKET_DOWN_LIGHT_HEX,
             fontSize: 10,
             formatter: (v: number) => `${v.toFixed(1)}%`,
           },
@@ -125,11 +131,11 @@ export function EquityDrawdownChart({
           yAxisIndex: 1,
           data: ddVals,
           showSymbol: false,
-          lineStyle: { color: "#f43f5e", width: 1.2 },
+          lineStyle: { color: MARKET_DOWN_HEX, width: 1.2 },
           areaStyle: {
             color: new echarts.graphic.LinearGradient(0, 0, 0, 1, [
-              { offset: 0, color: "rgba(244, 63, 94, 0.06)" },
-              { offset: 1, color: "rgba(244, 63, 94, 0.35)" },
+              { offset: 0, color: MARKET_DRAWDOWN_AREA_TOP },
+              { offset: 1, color: MARKET_DRAWDOWN_AREA_BOTTOM },
             ]),
           },
         },

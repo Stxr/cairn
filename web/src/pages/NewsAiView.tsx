@@ -66,10 +66,10 @@ interface NewsAiViewProps {
 }
 
 function verdictStyle(verdict: string): string {
-  if (verdict === "BULLISH") return "bg-emerald-500/20 text-emerald-300 border-emerald-500/40";
-  if (verdict === "CAUTIOUSLY_BULLISH") return "bg-teal-500/15 text-teal-300 border-teal-500/35";
-  if (verdict === "BEARISH") return "bg-rose-500/20 text-rose-300 border-rose-500/40";
-  if (verdict === "CAUTIOUSLY_BEARISH") return "bg-orange-500/15 text-orange-300 border-orange-500/35";
+  if (verdict === "BULLISH") return "bg-rose-500/20 text-rose-300 border-rose-500/40";
+  if (verdict === "CAUTIOUSLY_BULLISH") return "bg-orange-500/15 text-orange-300 border-orange-500/35";
+  if (verdict === "BEARISH") return "bg-emerald-500/20 text-emerald-300 border-emerald-500/40";
+  if (verdict === "CAUTIOUSLY_BEARISH") return "bg-teal-500/15 text-teal-300 border-teal-500/35";
   return "bg-slate-700/40 text-slate-200 border-slate-600/50";
 }
 
@@ -732,7 +732,7 @@ export function NewsAiView({
                   </span>
                   <span className="text-[11px] font-mono-num text-slate-400">
                     置信度 <strong className="text-cyan-300">{(analysis.confidence * 100).toFixed(0)}%</strong> · 情绪{" "}
-                    <strong className={analysis.sentiment_score >= 0 ? "text-emerald-400" : "text-rose-400"}>
+                    <strong className={analysis.sentiment_score >= 0 ? "text-rose-400" : "text-emerald-400"}>
                       {analysis.sentiment_score >= 0 ? "+" : ""}
                       {analysis.sentiment_score.toFixed(2)}
                     </strong>
@@ -812,9 +812,9 @@ export function NewsAiView({
                         <span
                           className={`px-1.5 py-0.5 rounded text-[10px] font-semibold shrink-0 ${
                             c.impact === "POSITIVE"
-                              ? "bg-emerald-500/15 text-emerald-300"
-                              : c.impact === "NEGATIVE"
                               ? "bg-rose-500/15 text-rose-300"
+                              : c.impact === "NEGATIVE"
+                              ? "bg-emerald-500/15 text-emerald-300"
                               : "bg-slate-800 text-slate-400"
                           }`}
                         >
@@ -876,8 +876,8 @@ export function NewsAiView({
                       <div
                         className={`font-semibold ${
                           analysis.backtest_verification.recommended_strategy_metrics.total_return_pct >= 0
-                            ? "text-emerald-300"
-                            : "text-rose-300"
+                            ? "text-rose-300"
+                            : "text-emerald-300"
                         }`}
                       >
                         {formatSignedPct(analysis.backtest_verification.recommended_strategy_metrics.total_return_pct)}
@@ -920,8 +920,8 @@ export function NewsAiView({
                         <strong
                           className={
                             analysis.backtest_verification.buy_hold_return_pct >= 0
-                              ? "text-emerald-400"
-                              : "text-rose-400"
+                              ? "text-rose-400"
+                              : "text-emerald-400"
                           }
                         >
                           {formatSignedPct(analysis.backtest_verification.buy_hold_return_pct)}
@@ -975,7 +975,7 @@ export function NewsAiView({
                                 </td>
                                 <td
                                   className={`py-1.5 text-right font-semibold ${
-                                    row.total_return_pct >= 0 ? "text-emerald-400" : "text-rose-400"
+                                    row.total_return_pct >= 0 ? "text-rose-400" : "text-emerald-400"
                                   }`}
                                 >
                                   {formatSignedPct(row.total_return_pct)}
@@ -1093,8 +1093,8 @@ export function NewsAiView({
                     historyData.summary.avg_directional_return_pct == null
                       ? "text-slate-400"
                       : historyData.summary.avg_directional_return_pct >= 0
-                      ? "text-emerald-400"
-                      : "text-rose-400"
+                      ? "text-rose-400"
+                      : "text-emerald-400"
                   }`}
                 >
                   {historyData.summary.avg_directional_return_pct != null
@@ -1229,7 +1229,7 @@ export function NewsAiView({
                               <>
                                 <div
                                   className={`font-semibold ${
-                                    ev.latest_return_pct >= 0 ? "text-emerald-400" : "text-rose-400"
+                                    ev.latest_return_pct >= 0 ? "text-rose-400" : "text-emerald-400"
                                   }`}
                                 >
                                   {formatSignedPct(ev.latest_return_pct)}

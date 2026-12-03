@@ -1,5 +1,11 @@
 import { useMemo } from "react";
 import type * as echarts from "echarts";
+import {
+  MARKET_DOWN_HEX,
+  MARKET_DOWN_LIGHT_HEX,
+  MARKET_UP_HEX,
+  marketValueColorHex,
+} from "../../lib/marketColors";
 import type { GridCell, GridSearchResponse } from "../../types/api";
 import { EChartBox } from "./EChartBox";
 
@@ -76,7 +82,7 @@ export function GridHeatmapChart({
               return {
                 value: v,
                 itemStyle: {
-                  color: v >= 0 && !lowerIsBetter ? "#10b981" : lowerIsBetter ? "#38bdf8" : "#f43f5e",
+                  color: v >= 0 && !lowerIsBetter ? MARKET_UP_HEX : lowerIsBetter ? "#38bdf8" : MARKET_DOWN_HEX,
                   borderRadius: [5, 5, 0, 0],
                 },
               };
@@ -100,8 +106,8 @@ export function GridHeatmapChart({
     });
 
     const palette = lowerIsBetter
-      ? ["#10b981", "#38bdf8", "#1e293b", "#f43f5e"]
-      : ["#be123c", "#1e293b", "#059669", "#38bdf8"];
+      ? ["#fb7185", "#38bdf8", "#1e293b", "#059669"]
+      : ["#059669", "#1e293b", "#e11d48", "#fb7185"];
 
     return {
       backgroundColor: "transparent",
@@ -119,8 +125,8 @@ export function GridHeatmapChart({
           if (!cell) return "";
           return `<div>
             <div style="color:#38bdf8;font-weight:600;margin-bottom:4px;">${result.x_param}=${xv} · ${result.y_param}=${yv}</div>
-            <div>收益: <strong style="color:${cell.total_return_pct >= 0 ? "#10b981" : "#f43f5e"}">${cell.total_return_pct >= 0 ? "+" : ""}${cell.total_return_pct.toFixed(2)}%</strong> | 夏普: <strong>${cell.sharpe_ratio.toFixed(2)}</strong></div>
-            <div>最大回撤: <span style="color:#fb7185">-${cell.max_drawdown_pct.toFixed(2)}%</span> | 胜率: ${cell.win_rate_pct.toFixed(1)}% (${cell.closed_round_trips}笔)</div>
+            <div>收益: <strong style="color:${marketValueColorHex(cell.total_return_pct)}">${cell.total_return_pct >= 0 ? "+" : ""}${cell.total_return_pct.toFixed(2)}%</strong> | 夏普: <strong>${cell.sharpe_ratio.toFixed(2)}</strong></div>
+            <div>最大回撤: <span style="color:${MARKET_DOWN_LIGHT_HEX}">-${cell.max_drawdown_pct.toFixed(2)}%</span> | 胜率: ${cell.win_rate_pct.toFixed(1)}% (${cell.closed_round_trips}笔)</div>
             <div style="color:#94a3b8;font-size:11px;margin-top:4px;">点击该格子即可在回测工作台展开详情</div>
           </div>`;
         },

@@ -271,8 +271,8 @@ function DeltaBadge({
   const toneClass = isFlat
     ? "bg-slate-800/80 text-slate-400 border-slate-700/70"
     : isUp
-    ? "bg-emerald-500/12 text-emerald-300 border-emerald-500/25"
-    : "bg-rose-500/12 text-rose-300 border-rose-500/25";
+    ? "bg-rose-500/12 text-rose-300 border-rose-500/25"
+    : "bg-emerald-500/12 text-emerald-300 border-emerald-500/25";
 
   return (
     <span
@@ -299,8 +299,8 @@ function WeekDeltaInline({
   const colorClass = isFlat
     ? "text-slate-500"
     : delta > 0
-    ? "text-emerald-400/90"
-    : "text-rose-400/90";
+    ? "text-rose-400/90"
+    : "text-emerald-400/90";
 
   return (
     <span
@@ -351,7 +351,7 @@ function MiniSparkline({
     const y = h - 3 - ((v - min) / range) * (h - 6);
     return `${x.toFixed(1)},${y.toFixed(1)}`;
   });
-  const stroke = positive ? "#10b981" : "#f43f5e";
+  const stroke = positive ? "#f43f5e" : "#10b981";
   const fillId = positive ? "spark-up" : "spark-dn";
 
   return (
@@ -1204,7 +1204,7 @@ export function GlobalMarketsView({
             {item.change_pct !== null && (
               <span
                 className={`px-1.5 py-0.5 rounded text-[11px] font-mono-num font-semibold ${
-                  isUp ? "bg-emerald-500/14 text-emerald-400" : "bg-rose-500/14 text-rose-400"
+                  isUp ? "bg-rose-500/14 text-rose-400" : "bg-emerald-500/14 text-emerald-400"
                 }`}
               >
                 {formatSignedPct(item.change_pct)}
@@ -1233,7 +1233,7 @@ export function GlobalMarketsView({
             {formatPrice(item.price, item.decimals, item.unit)}
           </span>
           {item.change !== null && (
-            <span className={`text-[11px] ${isUp ? "text-emerald-400/85" : "text-rose-400/85"}`}>
+            <span className={`text-[11px] ${isUp ? "text-rose-400/85" : "text-emerald-400/85"}`}>
               {item.change >= 0 ? "+" : ""}
               {item.change.toFixed(Math.min(item.decimals, 3))}
             </span>
@@ -1320,7 +1320,7 @@ export function GlobalMarketsView({
                   {item.change_pct !== null && (
                     <span
                       className={`ml-1.5 ${
-                        item.change_pct >= 0 ? "text-emerald-400" : "text-rose-400"
+                        item.change_pct >= 0 ? "text-rose-400" : "text-emerald-400"
                       }`}
                     >
                       {formatSignedPct(item.change_pct)}

@@ -870,8 +870,8 @@ export function BacktestWorkbench({
               </span>
             </div>
             <div className="flex items-center gap-2 font-mono-num text-[11px]">
-              <span className="text-emerald-300">BUY {result.ai_stats.buy_votes}</span>
-              <span className="text-rose-300">SELL {result.ai_stats.sell_votes}</span>
+              <span className="text-rose-300">BUY {result.ai_stats.buy_votes}</span>
+              <span className="text-emerald-300">SELL {result.ai_stats.sell_votes}</span>
               <span className="text-slate-400">HOLD {result.ai_stats.hold_votes}</span>
             </div>
           </div>
@@ -884,12 +884,12 @@ export function BacktestWorkbench({
               label="策略总收益"
               value={formatSignedPct(summary.total_return_pct)}
               sublabel={`B&H ${formatSignedPct(summary.buy_hold_return_pct)} · α ${formatSignedPct(summary.alpha_pct)}`}
-              tone={summary.total_return_pct >= 0 ? "positive" : "negative"}
+              tone={summary.total_return_pct >= 0 ? "up" : "down"}
               icon={
                 summary.total_return_pct >= 0 ? (
-                  <ArrowUpRight className="w-3.5 h-3.5 text-emerald-400" />
+                  <ArrowUpRight className="w-3.5 h-3.5 text-rose-400" />
                 ) : (
-                  <ArrowDownRight className="w-3.5 h-3.5 text-rose-400" />
+                  <ArrowDownRight className="w-3.5 h-3.5 text-emerald-400" />
                 )
               }
               help={KPI_GLOSSARY.total_return}
@@ -900,9 +900,9 @@ export function BacktestWorkbench({
               sublabel={`Sortino ${summary.sortino_ratio.toFixed(2)} · Calmar ${summary.calmar_ratio.toFixed(2)}`}
               tone={
                 summary.sharpe_ratio >= 1
-                  ? "positive"
+                  ? "up"
                   : summary.sharpe_ratio < 0
-                  ? "negative"
+                  ? "down"
                   : "accent"
               }
               icon={<TrendingUp className="w-3.5 h-3.5" />}
@@ -912,7 +912,7 @@ export function BacktestWorkbench({
               label="最大回撤"
               value={`-${summary.max_drawdown_pct.toFixed(2)}%`}
               sublabel={`年化 ${formatSignedPct(summary.annualized_return_pct, 1)}`}
-              tone="negative"
+              tone="down"
               icon={<Activity className="w-3.5 h-3.5" />}
               help={KPI_GLOSSARY.max_drawdown}
             />
@@ -920,7 +920,7 @@ export function BacktestWorkbench({
               label="胜率 / 盈亏比"
               value={`${summary.win_rate_pct.toFixed(1)}%`}
               sublabel={`PF ${summary.profit_factor.toFixed(2)} · ${summary.closed_round_trips} 回合`}
-              tone={summary.win_rate_pct >= 50 ? "positive" : "neutral"}
+              tone={summary.win_rate_pct >= 50 ? "up" : "neutral"}
               icon={<BarChart3 className="w-3.5 h-3.5" />}
               help={KPI_GLOSSARY.win_rate}
             />
@@ -928,7 +928,7 @@ export function BacktestWorkbench({
               label="最终净值"
               value={formatMoney(summary.final_equity, 0)}
               sublabel={`成交 ${summary.total_trades} 笔 · 拒单 ${summary.rejected_orders}`}
-              tone={summary.final_equity >= summary.initial_capital ? "positive" : "negative"}
+              tone={summary.final_equity >= summary.initial_capital ? "up" : "down"}
               help={KPI_GLOSSARY.final_equity}
             />
             <KpiCard
@@ -1118,7 +1118,7 @@ export function BacktestWorkbench({
                             </td>
                             <td
                               className={`px-4 py-2.5 text-right font-semibold ${
-                                rt.pnl >= 0 ? "text-emerald-400" : "text-rose-400"
+                                rt.pnl >= 0 ? "text-rose-400" : "text-emerald-400"
                               }`}
                             >
                               {rt.pnl >= 0 ? "+" : ""}
@@ -1126,7 +1126,7 @@ export function BacktestWorkbench({
                             </td>
                             <td
                               className={`px-4 py-2.5 text-right ${
-                                rt.return_pct >= 0 ? "text-emerald-400" : "text-rose-400"
+                                rt.return_pct >= 0 ? "text-rose-400" : "text-emerald-400"
                               }`}
                             >
                               {formatSignedPct(rt.return_pct)}
@@ -1182,8 +1182,8 @@ export function BacktestWorkbench({
                               <span
                                 className={`inline-flex px-2 py-0.5 rounded text-[10px] font-semibold ${
                                   f.side === "BUY"
-                                    ? "bg-emerald-500/15 text-emerald-300 border border-emerald-500/30"
-                                    : "bg-rose-500/15 text-rose-300 border border-rose-500/30"
+                                    ? "bg-rose-500/15 text-rose-300 border border-rose-500/30"
+                                    : "bg-emerald-500/15 text-emerald-300 border border-emerald-500/30"
                                 }`}
                               >
                                 {f.side}

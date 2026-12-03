@@ -355,7 +355,7 @@ export function Csi300EtfRatioChart() {
                 {summary.delta_20d_pct != null && (
                   <>
                     {" · "}近20日{" "}
-                    <strong className={`font-mono-num ${summary.delta_20d_pct >= 0 ? "text-emerald-400" : "text-rose-400"}`}>
+                    <strong className={`font-mono-num ${summary.delta_20d_pct >= 0 ? "text-rose-400" : "text-emerald-400"}`}>
                       {formatSignedPct(summary.delta_20d_pct, 3)}
                     </strong>
                   </>

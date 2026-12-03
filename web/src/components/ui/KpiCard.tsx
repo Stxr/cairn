@@ -7,7 +7,7 @@ interface KpiCardProps {
   value: string;
   valueTitle?: string;
   sublabel?: string;
-  tone?: "neutral" | "positive" | "negative" | "accent" | "warning";
+  tone?: "neutral" | "positive" | "negative" | "up" | "down" | "accent" | "warning";
   icon?: ReactNode;
   help?: HelpEntry;
 }
@@ -16,6 +16,8 @@ const TONE_MAP = {
   neutral: "text-slate-100",
   positive: "text-emerald-400",
   negative: "text-rose-400",
+  up: "text-rose-400",
+  down: "text-emerald-400",
   accent: "text-cyan-300",
   warning: "text-amber-300",
 };
