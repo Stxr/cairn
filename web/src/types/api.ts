@@ -1586,6 +1586,7 @@ export interface PaperStrategyScorecard {
   enabled: boolean;
   configured: boolean;
   symbols: string[];
+  params?: Record<string, number>;
   status: "holding" | "flat" | "disabled";
   open_positions_count: number;
   open_symbols: string[];

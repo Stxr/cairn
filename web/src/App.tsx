@@ -275,14 +275,15 @@ export default function App() {
   const handleOpenInWorkbench = useCallback((nextPreset: WorkbenchPreset) => {
     const query: QueryRecord = {
       symbol: nextPreset.symbol.trim().toUpperCase(),
-      period: nextPreset.period && nextPreset.period !== "1h" ? nextPreset.period : undefined,
+      period: nextPreset.period || undefined,
       strategy: nextPreset.strategyType,
       focus: nextPreset.focusTime,
     };
     if (nextPreset.params) {
       for (const [k, v] of Object.entries(nextPreset.params)) {
-        if (Number.isFinite(v)) {
-          query[`p.${k}`] = v;
+        const num = typeof v === "boolean" ? (v ? 1 : 0) : Number(v);
+        if (Number.isFinite(num)) {
+          query[`p.${k}`] = num;
         }
       }
     }

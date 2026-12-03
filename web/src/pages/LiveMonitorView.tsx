@@ -46,6 +46,7 @@ import type {
   ConfiguredStrategy,
   MonitorSnapshot,
   Period,
+  SignalLogRecord,
   StrategyMeta,
   WorkbenchPreset,
 } from "../types/api";
@@ -72,6 +73,22 @@ const STRATEGY_PERIOD_OPTIONS: SelectOption<Period>[] = [
   { value: "15m", label: "15m", hint: "盘中分钟" },
   { value: "1h", label: "1h", hint: "盘中小时" },
 ];
+
+function normalizeStrategyParams(
+  raw?: Record<string, unknown> | null
+): Record<string, number> | undefined {
+  if (!raw) return undefined;
+  const out: Record<string, number> = {};
+  let hasAny = false;
+  for (const [k, v] of Object.entries(raw)) {
+    const num = typeof v === "boolean" ? (v ? 1 : 0) : Number(v);
+    if (Number.isFinite(num)) {
+      out[k] = num;
+      hasAny = true;
+    }
+  }
+  return hasAny ? out : undefined;
+}
 
 export function LiveMonitorView({
   active = true,
@@ -642,6 +659,44 @@ export function LiveMonitorView({
     }
     return map;
   }, [strategyMetaByType, snapshot?.strategies]);
+
+  const resolveConfiguredStrategyForSignal = (
+    sig: SignalLogRecord
+  ): ConfiguredStrategy | undefined => {
+    const configured = snapshot?.strategies ?? [];
+    const exactByName = configured.find((st) => st.name === sig.strategy);
+    if (exactByName) return exactByName;
+
+    const byType = configured.filter((st) => st.type === sig.strategy);
+    if (byType.length === 0) return undefined;
+
+    const targetSym = sig.symbol.trim().toUpperCase();
+    const score = (st: ConfiguredStrategy): number => {
+      let s = 0;
+      if (st.symbols.some((sym) => sym.trim().toUpperCase() === targetSym)) s += 4;
+      if (st.period === sig.period) s += 2;
+      if (st.enabled) s += 1;
+      return s;
+    };
+    return [...byType].sort((a, b) => score(b) - score(a))[0];
+  };
+
+  const buildSignalBacktestPreset = (sig: SignalLogRecord): WorkbenchPreset => {
+    const matched = resolveConfiguredStrategyForSignal(sig);
+    const candidateType = matched?.type ?? sig.strategy;
+    const isKnownBuiltin =
+      strategyBuiltins.length === 0
+        ? Boolean(matched)
+        : Boolean(strategyMetaByType[candidateType]);
+
+    return {
+      symbol: sig.symbol,
+      period: sig.period || matched?.period || "day",
+      strategyType: isKnownBuiltin ? candidateType : undefined,
+      params: isKnownBuiltin ? normalizeStrategyParams(matched?.params) : undefined,
+      focusTime: toUnixSeconds(sig.bar_ts),
+    };
+  };
 
   const mergedSymbolNames = useMemo(() => {
     const map: Record<string, string> = { ...(symbolNames ?? {}) };
@@ -1675,9 +1730,18 @@ export function LiveMonitorView({
                                   type="button"
                                   onClick={(e) => {
                                     e.stopPropagation();
-                                    onInspectSignal({ symbol: sym, period: st.period });
+                                    onInspectSignal({
+                                      symbol: sym,
+                                      period: st.period,
+                                      strategyType: st.type,
+                                      params: normalizeStrategyParams(st.params),
+                                    });
                                   }}
-                                  title={symName ? `${symName} (${sym})（点击看图）` : `${sym}（点击看图）`}
+                                  title={
+                                    symName
+                                      ? `${symName} (${sym})（点击带入策略与参数回测复盘）`
+                                      : `${sym}（点击带入策略与参数回测复盘）`
+                                  }
                                   className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-slate-950/85 border border-slate-800 hover:border-cyan-500/50 text-[10px] font-mono-num text-slate-200 hover:text-cyan-200 whitespace-nowrap transition cursor-pointer"
                                 >
                                   {st.symbols.length === 1 && symName ? (
@@ -1797,7 +1861,14 @@ export function LiveMonitorView({
                                       <button
                                         key={sym}
                                         type="button"
-                                        onClick={() => onInspectSignal({ symbol: sym, period: st.period })}
+                                        onClick={() =>
+                                          onInspectSignal({
+                                            symbol: sym,
+                                            period: st.period,
+                                            strategyType: st.type,
+                                            params: normalizeStrategyParams(st.params),
+                                          })
+                                        }
                                         className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-900 border border-slate-700/80 hover:border-cyan-500/50 text-[10px] font-mono-num text-slate-200 hover:text-cyan-200 transition cursor-pointer"
                                       >
                                         {symName ? (
@@ -2113,12 +2184,11 @@ export function LiveMonitorView({
                       <td className="px-4 py-2.5 text-right font-sans">
                         <button
                           type="button"
-                          onClick={() =>
-                            onInspectSignal({
-                              symbol: sig.symbol,
-                              period: sig.period,
-                              focusTime: toUnixSeconds(sig.bar_ts),
-                            })
+                          onClick={() => onInspectSignal(buildSignalBacktestPreset(sig))}
+                          title={
+                            stratLabel && stratLabel !== "通道联调测试"
+                              ? `带入 ${sig.symbol} · ${stratLabel} 与当前策略参数复盘`
+                              : `带入 ${sig.symbol} 到单标的回测复盘`
                           }
                           className="text-cyan-400 hover:text-cyan-300 font-medium cursor-pointer"
                         >

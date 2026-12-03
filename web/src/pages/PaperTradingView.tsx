@@ -232,6 +232,7 @@ export function PaperTradingView({
       symbol,
       period,
       strategyType: meta?.strategy_type || undefined,
+      params: meta?.params && Object.keys(meta.params).length > 0 ? meta.params : undefined,
     });
   };
 

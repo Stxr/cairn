@@ -3085,6 +3085,7 @@ def create_app(
                     "enabled": enabled,
                     "configured": cfg_st is not None,
                     "symbols": list(cfg_st.get("symbols") or []) if cfg_st else sorted({p["symbol"] for p in s_positions}),
+                    "params": dict(cfg_st.get("params") or {}) if cfg_st else {},
                     "status": status,
                     "open_positions_count": len(open_pos),
                     "open_symbols": [p["symbol"] for p in open_pos],

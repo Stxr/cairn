@@ -396,7 +396,7 @@ export function BacktestWorkbench({
     focusTime,
   ]);
 
-  useTabQuerySync("backtest", active, routeQuery, (urlParams) => {
+  useTabQuerySync("backtest", active, routeQuery, (urlParams, source) => {
     hasAutoRunRef.current = true;
     const prefPatch = extractBacktestPrefsFromQuery(urlParams);
     if (Object.keys(prefPatch).length > 0) {
@@ -406,9 +406,19 @@ export function BacktestWorkbench({
     const nextSym = urlParams.get("symbol")?.trim().toUpperCase() || symbol;
     const nextPeriod = prefPatch.period ?? period;
     const urlStrat = urlParams.get("strategy")?.trim();
-    const nextStrat = urlStrat || strategies[0]?.type || strategyType;
+    const isValidUrlStrat = Boolean(
+      urlStrat && (strategies.length === 0 || strategies.some((s) => s.type === urlStrat))
+    );
+    const nextStrat = isValidUrlStrat
+      ? urlStrat!
+      : source === "deeplink" && !urlStrat
+      ? strategyType
+      : strategies[0]?.type || strategyType;
     const urlOverrides = readPrefixedNumberParams(urlParams);
-    const nextParams = buildDefaultStrategyParams(strategies, nextStrat, urlOverrides);
+    const nextParams =
+      source === "deeplink" && !urlStrat && !urlOverrides
+        ? params
+        : buildDefaultStrategyParams(strategies, nextStrat, urlOverrides);
     const nextDays = prefPatch.daysPreset ?? daysPreset;
     const nextStart = nextDays === "custom" ? (prefPatch.startDate ?? startDate) : "";
     const nextEnd = nextDays === "custom" ? (prefPatch.endDate ?? endDate) : "";
@@ -426,6 +436,7 @@ export function BacktestWorkbench({
     setStrategyType(nextStrat);
     setParams(nextParams);
     setTableTab(nextTab);
+    setFocusTime(nextFocus ?? null);
 
     void executeBacktest({
       symbol: nextSym,
