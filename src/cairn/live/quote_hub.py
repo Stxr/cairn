@@ -394,12 +394,14 @@ class QuoteHub:
             signals = strat.on_bar(bar, self.ctx)
             for sig in signals:
                 await self.dispatcher.dispatch(sig)
+                strat_label = sig.strategy_display_name or sig.strategy
                 self._emit_event(
                     "signal",
-                    f"{sig.side.value} {sig.symbol} @ {sig.price:.3f} ({sig.strategy}): {sig.reason}",
+                    f"{sig.side.value} {sig.symbol} @ {sig.price:.3f} ({strat_label}): {sig.reason}",
                     symbol=sig.symbol,
                     side=sig.side.value,
                     strategy=sig.strategy,
+                    strategy_display_name=strat_label,
                 )
                 if (
                     self.order_manager is not None

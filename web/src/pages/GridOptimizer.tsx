@@ -673,10 +673,16 @@ export function GridOptimizer({
                   参数组合排行榜（共 {result.cells.length} 组有效，跳过 {result.skipped_combinations} 组无效）
                 </h3>
                 <span className="text-[11px] text-slate-500 font-mono-num">
-                  {result.symbol}
                   {getSymbolName(result.symbol) ? (
-                    <span className="font-sans text-slate-400"> {getSymbolName(result.symbol)}</span>
-                  ) : null}{" "}
+                    <>
+                      <span className="font-sans text-slate-300 font-medium">
+                        {getSymbolName(result.symbol)}
+                      </span>{" "}
+                      <span>{result.symbol}</span>
+                    </>
+                  ) : (
+                    result.symbol
+                  )}{" "}
                   · {result.period} · {result.bars_count.toLocaleString()} bars
                 </span>
               </div>

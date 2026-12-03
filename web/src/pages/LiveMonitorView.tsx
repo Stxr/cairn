@@ -631,6 +631,18 @@ export function LiveMonitorView({
     });
   }, [snapshot, marketFilter, sideFilter]);
 
+  const strategyDisplayByName = useMemo(() => {
+    const map: Record<string, string> = { cairn_self_test: "通道联调测试" };
+    for (const [stype, meta] of Object.entries(strategyMetaByType)) {
+      if (meta.display_name) map[stype] = meta.display_name;
+    }
+    for (const st of snapshot?.strategies ?? []) {
+      const disp = strategyMetaByType[st.type]?.display_name;
+      if (disp) map[st.name] = disp;
+    }
+    return map;
+  }, [strategyMetaByType, snapshot?.strategies]);
+
   const mergedSymbolNames = useMemo(() => {
     const map: Record<string, string> = { ...(symbolNames ?? {}) };
     for (const w of snapshot?.watchlist ?? []) {
@@ -1162,13 +1174,19 @@ export function LiveMonitorView({
                                 </span>
                               )}
                               <div className="min-w-0">
-                                <div className="flex items-center gap-1.5">
-                                  <span className="font-mono-num text-xs font-semibold text-slate-100 shrink-0">
-                                    {w.symbol}
-                                  </span>
-                                  {w.name && (
-                                    <span className="text-[11px] text-slate-400 truncate" title={w.name}>
-                                      {w.name}
+                                <div className="flex items-center gap-1.5 min-w-0">
+                                  {w.name ? (
+                                    <>
+                                      <span className="text-xs font-semibold text-slate-100 truncate" title={w.name}>
+                                        {w.name}
+                                      </span>
+                                      <span className="font-mono-num text-[11px] text-slate-400 shrink-0">
+                                        {w.symbol}
+                                      </span>
+                                    </>
+                                  ) : (
+                                    <span className="font-mono-num text-xs font-semibold text-slate-100 shrink-0">
+                                      {w.symbol}
                                     </span>
                                   )}
                                   {w.cn_hard_locked && (
@@ -1553,7 +1571,7 @@ export function LiveMonitorView({
             <thead className="sticky top-0 z-10 bg-[#0d1424]/95 backdrop-blur text-[11px] text-slate-400">
               <tr>
                 <th scope="col" className="px-3 py-2 font-medium border-b border-slate-800/90 whitespace-nowrap">
-                  策略实例 / 类型
+                  策略名称 / 实例
                 </th>
                 <th scope="col" className="px-2.5 py-2 font-medium border-b border-slate-800/90 whitespace-nowrap">
                   周期
@@ -1625,11 +1643,11 @@ export function LiveMonitorView({
                               )}
                             </button>
                             <div className="min-w-0">
-                              <div className="text-xs font-semibold text-slate-100 font-mono-num truncate" title={st.name}>
-                                {st.name}
-                              </div>
-                              <div className="text-[10px] text-slate-400 truncate" title={displayName}>
+                              <div className="text-xs font-semibold text-slate-100 truncate" title={displayName}>
                                 {displayName}
+                              </div>
+                              <div className="text-[10px] text-slate-400 font-mono-num truncate" title={st.name}>
+                                {st.name}
                               </div>
                             </div>
                           </div>
@@ -1659,14 +1677,20 @@ export function LiveMonitorView({
                                     e.stopPropagation();
                                     onInspectSignal({ symbol: sym, period: st.period });
                                   }}
-                                  title={symName ? `${sym} ${symName}（点击看图）` : `${sym}（点击看图）`}
+                                  title={symName ? `${symName} (${sym})（点击看图）` : `${sym}（点击看图）`}
                                   className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-slate-950/85 border border-slate-800 hover:border-cyan-500/50 text-[10px] font-mono-num text-slate-200 hover:text-cyan-200 whitespace-nowrap transition cursor-pointer"
                                 >
-                                  <span>{sym}</span>
-                                  {st.symbols.length === 1 && symName && (
-                                    <span className="text-slate-400 font-sans max-w-[96px] truncate">
-                                      {symName}
-                                    </span>
+                                  {st.symbols.length === 1 && symName ? (
+                                    <>
+                                      <span className="font-sans text-slate-100 max-w-[96px] truncate">
+                                        {symName}
+                                      </span>
+                                      <span className="text-slate-400">{sym}</span>
+                                    </>
+                                  ) : symName ? (
+                                    <span className="font-sans max-w-[84px] truncate">{symName}</span>
+                                  ) : (
+                                    <span>{sym}</span>
                                   )}
                                 </button>
                               );
@@ -1776,8 +1800,14 @@ export function LiveMonitorView({
                                         onClick={() => onInspectSignal({ symbol: sym, period: st.period })}
                                         className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-900 border border-slate-700/80 hover:border-cyan-500/50 text-[10px] font-mono-num text-slate-200 hover:text-cyan-200 transition cursor-pointer"
                                       >
-                                        <span>{sym}</span>
-                                        {symName && <span className="text-slate-400 font-sans">{symName}</span>}
+                                        {symName ? (
+                                          <>
+                                            <span className="text-slate-100 font-sans">{symName}</span>
+                                            <span className="text-slate-400">{sym}</span>
+                                          </>
+                                        ) : (
+                                          <span>{sym}</span>
+                                        )}
                                         <ArrowUpRight className="w-2.5 h-2.5 text-cyan-400/80" />
                                       </button>
                                     );
@@ -1900,11 +1930,21 @@ export function LiveMonitorView({
                     key={`${r.strategy ?? "macro"}-${r.symbol}`}
                     className="rounded border border-slate-800/80 bg-slate-900/60 px-2.5 py-1.5 text-[11px] space-y-0.5"
                   >
-                    <div className="flex items-center justify-between font-mono-num">
-                      <span className="font-semibold text-slate-100">
-                        {r.symbol} {symbolNames?.[r.symbol] ? `· ${symbolNames[r.symbol]}` : ""}
-                      </span>
-                      <span className="text-cyan-300">
+                    <div className="flex items-center justify-between gap-2 font-mono-num">
+                      {(() => {
+                        const symName = mergedSymbolNames[r.symbol.toUpperCase()];
+                        return symName ? (
+                          <span className="inline-flex items-baseline gap-1.5 min-w-0">
+                            <span className="font-semibold text-slate-100 font-sans truncate" title={symName}>
+                              {symName}
+                            </span>
+                            <span className="text-[10px] text-slate-400 shrink-0">{r.symbol}</span>
+                          </span>
+                        ) : (
+                          <span className="font-semibold text-slate-100">{r.symbol}</span>
+                        );
+                      })()}
+                      <span className="text-cyan-300 shrink-0">
                         目标仓位 {r.target_weight_pct ?? 0}% · {r.latest_date ?? "-"}
                       </span>
                     </div>
@@ -2013,7 +2053,10 @@ export function LiveMonitorView({
                     </td>
                   </tr>
                 ) : (
-                  filteredSignals.map((sig) => (
+                  filteredSignals.map((sig) => {
+                    const symName = mergedSymbolNames[sig.symbol.toUpperCase()];
+                    const stratLabel = strategyDisplayByName[sig.strategy];
+                    return (
                     <tr key={sig.signal_id} className="hover:bg-slate-800/45 transition">
                       <td className="px-4 py-2.5 text-slate-300 whitespace-nowrap">{formatIsoShort(sig.bar_ts)}</td>
                       <td className="px-4 py-2.5">
@@ -2022,16 +2065,27 @@ export function LiveMonitorView({
                             {sig.market}
                           </span>
                           <div>
-                            <div className="font-semibold text-slate-100">{sig.symbol}</div>
-                            {mergedSymbolNames[sig.symbol.toUpperCase()] && (
-                              <div className="text-[11px] text-slate-500 font-sans">
-                                {mergedSymbolNames[sig.symbol.toUpperCase()]}
-                              </div>
+                            {symName ? (
+                              <>
+                                <div className="font-semibold text-slate-100 font-sans">{symName}</div>
+                                <div className="text-[11px] text-slate-500 font-mono-num">{sig.symbol}</div>
+                              </>
+                            ) : (
+                              <div className="font-semibold text-slate-100">{sig.symbol}</div>
                             )}
                           </div>
                         </div>
                       </td>
-                      <td className="px-4 py-2.5 text-slate-300">{sig.strategy}</td>
+                      <td className="px-4 py-2.5">
+                        {stratLabel && stratLabel !== sig.strategy ? (
+                          <div>
+                            <div className="font-semibold text-slate-100 font-sans">{stratLabel}</div>
+                            <div className="text-[11px] text-slate-500 font-mono-num">{sig.strategy}</div>
+                          </div>
+                        ) : (
+                          <span className="text-slate-300">{sig.strategy}</span>
+                        )}
+                      </td>
                       <td className="px-4 py-2.5">
                         <span
                           className={`px-2 py-0.5 rounded text-[10px] font-semibold border ${
@@ -2072,7 +2126,8 @@ export function LiveMonitorView({
                         </button>
                       </td>
                     </tr>
-                  ))
+                    );
+                  })
                 )}
               </tbody>
             </table>
@@ -2101,11 +2156,15 @@ export function LiveMonitorView({
                     <tr key={ord.client_request_id} className="hover:bg-slate-800/45">
                       <td className="px-4 py-2.5 text-slate-300">{formatIsoShort(ord.created_at)}</td>
                       <td className="px-4 py-2.5">
-                        <div className="font-semibold text-slate-100">{ord.symbol}</div>
-                        {mergedSymbolNames[ord.symbol.toUpperCase()] && (
-                          <div className="text-[11px] text-slate-500 font-sans">
-                            {mergedSymbolNames[ord.symbol.toUpperCase()]}
-                          </div>
+                        {mergedSymbolNames[ord.symbol.toUpperCase()] ? (
+                          <>
+                            <div className="font-semibold text-slate-100 font-sans">
+                              {mergedSymbolNames[ord.symbol.toUpperCase()]}
+                            </div>
+                            <div className="text-[11px] text-slate-500 font-mono-num">{ord.symbol}</div>
+                          </>
+                        ) : (
+                          <div className="font-semibold text-slate-100">{ord.symbol}</div>
                         )}
                       </td>
                       <td className="px-4 py-2.5 text-slate-400">{ord.mode}</td>

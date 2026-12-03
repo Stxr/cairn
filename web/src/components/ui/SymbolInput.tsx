@@ -356,11 +356,19 @@ function AutocompleteMenu({
                       >
                         {item.market}
                       </span>
-                      <span className="font-mono-num font-semibold text-slate-100 shrink-0">
-                        {item.symbol}
-                      </span>
-                      {item.name && (
-                        <span className="text-slate-400 truncate font-sans">{item.name}</span>
+                      {item.name ? (
+                        <>
+                          <span className="font-semibold text-slate-100 truncate font-sans">
+                            {item.name}
+                          </span>
+                          <span className="font-mono-num text-[11px] text-slate-400 shrink-0">
+                            {item.symbol}
+                          </span>
+                        </>
+                      ) : (
+                        <span className="font-mono-num font-semibold text-slate-100 shrink-0">
+                          {item.symbol}
+                        </span>
                       )}
                     </div>
                     <div className="flex items-center gap-1 shrink-0">
@@ -543,9 +551,13 @@ export function SymbolInput({
           }}
           className={`w-full flex items-center gap-2 rounded-lg border border-slate-700/80 bg-slate-900/90 px-3 py-2 text-xs text-left hover:border-slate-600/90 transition cursor-text ${inputClassName}`}
         >
-          <span className="font-mono-num font-medium text-slate-100 shrink-0">{value}</span>
-          {resolvedName && (
-            <span className="text-slate-400/80 font-sans truncate">{resolvedName}</span>
+          {resolvedName ? (
+            <>
+              <span className="font-medium text-slate-100 font-sans truncate">{resolvedName}</span>
+              <span className="font-mono-num text-[11px] text-slate-400/90 shrink-0">{value}</span>
+            </>
+          ) : (
+            <span className="font-mono-num font-medium text-slate-100 shrink-0">{value}</span>
           )}
         </button>
       ) : (
@@ -765,8 +777,14 @@ export function SymbolMultiInput({
               key={sym}
               className="inline-flex items-center gap-1.5 rounded-full bg-cyan-500/10 border border-cyan-500/30 px-2.5 py-0.5 text-xs"
             >
-              <span className="font-mono-num font-medium text-cyan-100">{sym}</span>
-              {name && <span className="text-slate-300/90 text-[11px] font-sans">{name}</span>}
+              {name ? (
+                <>
+                  <span className="font-medium text-cyan-100 font-sans">{name}</span>
+                  <span className="font-mono-num text-[11px] text-slate-300/85">{sym}</span>
+                </>
+              ) : (
+                <span className="font-mono-num font-medium text-cyan-100">{sym}</span>
+              )}
               <button
                 type="button"
                 onClick={(e) => {

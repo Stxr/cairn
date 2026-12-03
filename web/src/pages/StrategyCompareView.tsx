@@ -1062,8 +1062,13 @@ export function StrategyCompareView({
             const stratRow = row as (typeof rankedStrategies)[number];
             const rowKey = isStrat ? `strat:${stratRow.strategy_type}` : `sym:${row.symbol}`;
             const isInspected = inspectTarget?.key === rowKey;
-            const title = isStrat ? stratRow.display_name : row.symbol;
-            const sub = isStrat ? stratRow.strategy_type : getSymbolName(row.symbol) || row.market;
+            const symName = isStrat ? "" : getSymbolName(row.symbol);
+            const title = isStrat ? stratRow.display_name : symName || row.symbol;
+            const sub = isStrat
+              ? stratRow.strategy_type
+              : symName
+              ? `${row.symbol} · ${row.market}`
+              : row.market;
             const badgeStyle = isInspected
               ? "border-cyan-400/70 bg-gradient-to-br from-cyan-500/14 via-[#0d1424] to-[#0d1424] ring-1 ring-cyan-400/30"
               : idx === 0
@@ -1466,8 +1471,14 @@ export function StrategyCompareView({
                     >
                       <td className="px-4 py-2.5 text-slate-400">#{idx + 1}</td>
                       <td className="px-4 py-2.5">
-                        <div className="font-semibold text-slate-100">{r.symbol}</div>
-                        {rName && <div className="text-[11px] text-slate-500 font-sans">{rName}</div>}
+                        {rName ? (
+                          <>
+                            <div className="font-semibold text-slate-100 font-sans">{rName}</div>
+                            <div className="text-[11px] text-slate-500 font-mono-num">{r.symbol}</div>
+                          </>
+                        ) : (
+                          <div className="font-semibold text-slate-100">{r.symbol}</div>
+                        )}
                       </td>
                       <td className="px-4 py-2.5">
                         <span className={`px-1.5 py-0.5 rounded border text-[10px] ${marketBadgeStyle(r.market)}`}>

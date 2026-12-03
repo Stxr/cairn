@@ -74,6 +74,13 @@ def create_strategy(strategy_type: str, name: str | None = None, params: dict[st
     return cls(name=name or key, params=params or {})
 
 
+def get_strategy_display_name(strategy_type: str) -> str:
+    """Return canonical Chinese display name from `STRATEGY_REGISTRY` (single source of truth)."""
+    key = strategy_type.lower().strip()
+    cls = STRATEGY_REGISTRY.get(key)
+    return (cls.DISPLAY_NAME or key) if cls is not None else strategy_type
+
+
 def list_strategy_metadata() -> list[dict[str, Any]]:
     """Return declarative metadata & parameter schemas for all registered strategies."""
     ordered_keys = [k for k in _DISPLAY_ORDER if k in STRATEGY_REGISTRY]

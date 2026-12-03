@@ -524,6 +524,7 @@ class RuntimeManager:
         sig = Signal(
             signal_id=f"test:{sym}:{int(datetime.now(timezone.utc).timestamp())}",
             strategy="cairn_self_test",
+            strategy_display_name="通道联调测试",
             symbol=sym,
             market=Market.from_symbol(sym),
             period=Period.MIN_1,

@@ -931,16 +931,22 @@ export function PortfolioBacktestView({
                       className="rounded-lg border border-slate-800/90 bg-slate-950/75 px-3 py-2.5 flex items-center justify-between gap-3"
                     >
                       <div className="min-w-0">
-                        <div className="flex items-center gap-2">
-                          <span className="font-mono-num text-xs font-semibold text-slate-100">
-                            {a.symbol}
-                          </span>
-                          {getSymbolName(a.symbol) && (
-                            <span className="text-[11px] text-slate-400 truncate">
-                              {getSymbolName(a.symbol)}
+                        <div className="flex items-center gap-2 min-w-0">
+                          {getSymbolName(a.symbol) ? (
+                            <>
+                              <span className="text-xs font-semibold text-slate-100 truncate">
+                                {getSymbolName(a.symbol)}
+                              </span>
+                              <span className="font-mono-num text-[11px] text-slate-400 shrink-0">
+                                {a.symbol}
+                              </span>
+                            </>
+                          ) : (
+                            <span className="font-mono-num text-xs font-semibold text-slate-100">
+                              {a.symbol}
                             </span>
                           )}
-                          <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 font-mono-num">
+                          <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 font-mono-num shrink-0">
                             配比 {(a.allocation_weight * 100).toFixed(0)}%
                           </span>
                         </div>
@@ -995,10 +1001,10 @@ export function PortfolioBacktestView({
                           分标的 K 线买卖点与宏观指标复盘（点击下方成交行可平滑定位）
                         </h3>
                         <p className="text-[11px] text-slate-500">
-                          当前展示：{effectiveChartSymbol}
+                          当前展示：
                           {getSymbolName(effectiveChartSymbol)
-                            ? ` ${getSymbolName(effectiveChartSymbol)}`
-                            : ""}{" "}
+                            ? `${getSymbolName(effectiveChartSymbol)} (${effectiveChartSymbol})`
+                            : effectiveChartSymbol}{" "}
                           · 买入{" "}
                           <span className="text-emerald-400 font-mono-num">
                             {activeChartFills.filter((f) => f.side === "BUY").length}
@@ -1028,9 +1034,13 @@ export function PortfolioBacktestView({
                                 : "bg-slate-900/70 text-slate-300 border-slate-800 hover:border-slate-700 hover:text-slate-100"
                             }`}
                           >
-                            <span className="font-mono-num">{a.symbol}</span>
-                            {getSymbolName(a.symbol) && (
-                              <span className="text-[10.5px] opacity-80">{getSymbolName(a.symbol)}</span>
+                            {getSymbolName(a.symbol) ? (
+                              <>
+                                <span>{getSymbolName(a.symbol)}</span>
+                                <span className="font-mono-num text-[10.5px] opacity-75">{a.symbol}</span>
+                              </>
+                            ) : (
+                              <span className="font-mono-num">{a.symbol}</span>
                             )}
                             <span className="text-[10px] font-mono-num opacity-75">
                               ({a.trades}笔)
@@ -1091,10 +1101,14 @@ export function PortfolioBacktestView({
                             : "hover:bg-slate-900/40"
                         }`}
                       >
-                        <td className="py-2 pr-3 font-mono-num text-slate-100">
-                          {a.symbol}
-                          {getSymbolName(a.symbol) && (
-                            <span className="ml-1.5 font-sans text-slate-400">{getSymbolName(a.symbol)}</span>
+                        <td className="py-2 pr-3">
+                          {getSymbolName(a.symbol) ? (
+                            <div>
+                              <div className="font-medium text-slate-100">{getSymbolName(a.symbol)}</div>
+                              <div className="font-mono-num text-[11px] text-slate-500">{a.symbol}</div>
+                            </div>
+                          ) : (
+                            <span className="font-mono-num text-slate-100">{a.symbol}</span>
                           )}
                         </td>
                         <td className="py-2 px-2 text-right font-mono-num text-slate-300">

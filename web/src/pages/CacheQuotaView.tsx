@@ -954,8 +954,15 @@ export function CacheQuotaView({
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-center gap-2">
               <span className="text-sm font-semibold text-slate-100">本地历史 K 线快速浏览</span>
-              <span className={`px-2 py-0.5 rounded border text-[11px] font-mono-num ${marketBadgeStyle(selected.market)}`}>
-                {selected.symbol} · {selected.name || selected.market}
+              <span className={`px-2 py-0.5 rounded border text-[11px] ${marketBadgeStyle(selected.market)}`}>
+                {selected.name ? (
+                  <>
+                    <span className="font-sans font-medium">{selected.name}</span>
+                    <span className="ml-1 font-mono-num opacity-80">· {selected.symbol}</span>
+                  </>
+                ) : (
+                  <span className="font-mono-num">{selected.symbol} · {selected.market}</span>
+                )}
               </span>
               {loadingBars && <Loader2 className="w-3.5 h-3.5 animate-spin text-cyan-400" />}
             </div>
@@ -1072,8 +1079,14 @@ export function CacheQuotaView({
                               {item.market}
                             </span>
                             <div>
-                              <div className="font-semibold text-slate-100">{item.symbol}</div>
-                              {item.name && <div className="text-[11px] text-slate-500 font-sans">{item.name}</div>}
+                              {item.name ? (
+                                <>
+                                  <div className="font-semibold text-slate-100 font-sans">{item.name}</div>
+                                  <div className="text-[11px] text-slate-500 font-mono-num">{item.symbol}</div>
+                                </>
+                              ) : (
+                                <div className="font-semibold text-slate-100">{item.symbol}</div>
+                              )}
                             </div>
                           </div>
                         </td>
@@ -1150,9 +1163,13 @@ export function CacheQuotaView({
                     return (
                       <tr key={row.symbol} className="hover:bg-slate-800/40">
                         <td className="px-4 py-2">
-                          <div className="text-cyan-300 font-medium">{row.symbol}</div>
-                          {symName && (
-                            <div className="text-[11px] text-slate-500 font-sans">{symName}</div>
+                          {symName ? (
+                            <>
+                              <div className="text-cyan-300 font-medium font-sans">{symName}</div>
+                              <div className="text-[11px] text-slate-500 font-mono-num">{row.symbol}</div>
+                            </>
+                          ) : (
+                            <div className="text-cyan-300 font-medium">{row.symbol}</div>
                           )}
                         </td>
                         <td className="px-4 py-2 text-slate-400 text-[11px]">

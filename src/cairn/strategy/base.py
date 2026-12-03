@@ -294,6 +294,7 @@ class BaseStrategy(ABC):
         return Signal(
             signal_id=f"{self.name}:{bar.symbol}:{bar.timestamp.isoformat()}:{side.value}:{uuid.uuid4().hex[:6]}",
             strategy=self.name,
+            strategy_display_name=self.DISPLAY_NAME or self.name,
             symbol=bar.symbol.upper(),
             market=bar.market,
             period=bar.period,

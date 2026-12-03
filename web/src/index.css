@@ -301,3 +301,33 @@ input[type="range"].cairn-range:focus-visible {
   inset: auto 0 0;
   border-block-end: 2px solid #38bdf8;
 }
+
+/* Refined dark-mode shimmer skeleton for progressive dashboard hydration */
+@keyframes cairn-shimmer-sweep {
+  0% {
+    background-position: 200% 0;
+  }
+  100% {
+    background-position: -200% 0;
+  }
+}
+
+.cairn-shimmer {
+  background-image: linear-gradient(
+    105deg,
+    rgba(30, 41, 59, 0.72) 25%,
+    rgba(56, 189, 248, 0.14) 45%,
+    rgba(51, 65, 85, 0.88) 55%,
+    rgba(30, 41, 59, 0.72) 75%
+  );
+  background-size: 260% 100%;
+  animation: cairn-shimmer-sweep 1.85s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cairn-shimmer {
+    animation: none;
+    background-image: none;
+    background-color: rgba(30, 41, 59, 0.72);
+  }
+}

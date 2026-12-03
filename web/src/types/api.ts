@@ -435,6 +435,12 @@ export interface MarketTemperatureItem {
   sentiment: number;
   description: string;
   timestamp: string;
+  delta?: number | null;
+  prev_temperature?: number | null;
+  prev_date?: string | null;
+  week_delta?: number | null;
+  week_temperature?: number | null;
+  week_date?: string | null;
 }
 
 export interface SymbolIntelResponse {
@@ -1126,6 +1132,11 @@ export interface SentimentGaugeItem {
   max_score: number;
   status: string;
   detail: string;
+  delta?: number | null;
+  delta_label?: string | null;
+  prev_score?: number | null;
+  week_delta?: number | null;
+  week_score?: number | null;
 }
 
 export interface MacroRatioItem {
@@ -1135,6 +1146,12 @@ export interface MacroRatioItem {
   value: string;
   status: string;
   detail: string;
+  delta?: number | null;
+  delta_text?: string | null;
+  delta_label?: string | null;
+  prev_value?: string | null;
+  week_delta?: number | null;
+  week_delta_text?: string | null;
 }
 
 export interface MacroHistorySeriesMeta {
@@ -1184,6 +1201,54 @@ export interface GlobalMarketSnapshotResponse {
   sentiment_gauges?: SentimentGaugeItem[];
   macro_ratios?: MacroRatioItem[];
   macro_economy?: MacroRatioItem[];
+}
+
+export interface GlobalMarketQuotesResponse {
+  as_of: null;
+  is_historical: false;
+  fetched_at: string;
+  quote_source?: string | null;
+  warning?: string | null;
+  stale?: boolean;
+  has_sparklines?: boolean;
+  groups: GlobalMarketGroup[];
+  items: GlobalMarketItem[];
+  macro_ratios: MacroRatioItem[];
+}
+
+export interface GlobalMarketTimelineFallbackQuote {
+  price: number | null;
+  change: number | null;
+  change_pct: number | null;
+  high: number | null;
+  low: number | null;
+  open: number | null;
+  prev_close: number | null;
+  actual_date: string | null;
+}
+
+export interface GlobalMarketTimelineResponse {
+  as_of: string | null;
+  is_historical: boolean;
+  fetched_at: string;
+  stale?: boolean;
+  groups: GlobalMarketGroup[];
+  available_dates: string[];
+  sparklines: Record<string, number[]>;
+  latest_dates: Record<string, string | null>;
+  fallback_quotes?: Record<string, GlobalMarketTimelineFallbackQuote>;
+  items?: GlobalMarketItem[];
+  macro_ratios?: MacroRatioItem[];
+}
+
+export interface GlobalMarketMacroResponse {
+  as_of: string | null;
+  is_historical: boolean;
+  fetched_at: string;
+  stale?: boolean;
+  market_temperatures: Record<string, MarketTemperatureItem>;
+  sentiment_gauges: SentimentGaugeItem[];
+  macro_economy: MacroRatioItem[];
 }
 
 export type GlobalKlinePeriod = "day" | "1h" | "5m" | "1m";

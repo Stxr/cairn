@@ -137,7 +137,8 @@ def render_weixin_notification_markdown(message: NotificationMessage, *, fallbac
         if sig.target_weight is not None:
             w_pct = round(sig.target_weight * 100.0, 1)
             rows.append(f"| 目标仓位 | {format_weight_bar(w_pct)} **`{w_pct:.0f}%`** |")
-        rows.append(f"| 策略 | {strategy_display_name(sig.strategy)} |")
+        strat_cn = message.strategy_name.strip() or strategy_display_name(sig)
+        rows.append(f"| 策略 | {strat_cn} |")
     for k, v in message.fields:
         rows.append(f"| {k} | {v} |")
 

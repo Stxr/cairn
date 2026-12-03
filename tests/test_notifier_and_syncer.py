@@ -366,3 +366,138 @@ async def test_longbridge_derive_corp_actions_cn_hk_us_and_syncer_fallback(tmp_p
     assert len(final_acts) == 1
     assert final_acts[0].source == "tushare_fund_adj"
 
+
+def test_strategy_display_name_single_source_of_truth_all_registered() -> None:
+    """Every registered strategy resolves directly to its class DISPLAY_NAME without any hardcoded duplicate map."""
+    from cairn.notify.channel import strategy_display_name
+    from cairn.strategy import STRATEGY_REGISTRY
+
+    for key, cls in STRATEGY_REGISTRY.items():
+        assert cls.DISPLAY_NAME, f"{key} must define DISPLAY_NAME"
+        assert strategy_display_name(key) == cls.DISPLAY_NAME
+    assert strategy_display_name("cairn_self_test") == "通道联调测试"
+
+
+def test_all_channels_render_chinese_strategy_name_for_custom_instance() -> None:
+    """Custom monitor instance IDs (e.g. `st_sndk_open_mom_1m`) must render Chinese DISPLAY_NAME on every channel."""
+    import json
+    from io import StringIO
+
+    from rich.console import Console
+
+    from cairn.core.models import Bar
+    from cairn.notify.cards import build_notification_card
+    from cairn.notify.channel import NotificationKind, NotificationMessage
+    from cairn.notify.dispatcher import ConsoleNotifier, FeishuWebhookNotifier, MacOSNotifier
+    from cairn.notify.weixin_bot import render_weixin_notification_markdown
+    from cairn.strategy import create_strategy
+
+    strat = create_strategy("open_momentum_intraday", name="st_sndk_open_mom_1m")
+    bar = Bar(
+        symbol="SNDK.US",
+        market=Market.US,
+        period=Period.MIN_1,
+        timestamp=datetime(2026, 12, 2, 15, 17, tzinfo=timezone.utc),
+        open=88.5,
+        high=88.6,
+        low=87.8,
+        close=87.92,
+        volume=12000,
+        raw_volume=12000,
+        turnover=1055040.0,
+    )
+    sig = strat.make_signal(
+        bar,
+        SignalSide.SELL,
+        reason="盘中硬止损离场：较入场参考价回撤 -3.64%",
+        indicators={"open_window_ret_pct": -1.21, "day_open": 89.0},
+    )
+    assert sig.strategy == "st_sndk_open_mom_1m"
+    assert sig.strategy_display_name == "日内开盘动量（零隔夜）"
+
+    msg = NotificationMessage.from_signal(sig, kind=NotificationKind.SIGNAL)
+    assert msg.strategy_name == "日内开盘动量（零隔夜）"
+
+    # 1. Feishu App Card 2.0 (header subtitle + visible fields show Chinese; hidden callback signal_id retains machine ID)
+    card = build_notification_card(msg)
+    assert "日内开盘动量（零隔夜）" in card["header"]["subtitle"]["content"]
+    assert "st_sndk_open_mom_1m" not in card["header"]["subtitle"]["content"]
+    fields_div = next(el for el in card["body"]["elements"] if el.get("tag") == "div")
+    visible_fields = json.dumps(fields_div, ensure_ascii=False)
+    assert "日内开盘动量（零隔夜）" in visible_fields
+    assert "st_sndk_open_mom_1m" not in visible_fields
+    assert "开盘窗口涨幅" in visible_fields
+    assert "今日开盘价" in visible_fields
+
+    # 2. Feishu Webhook
+    hook_payload = FeishuWebhookNotifier("https://example.com/hook").render(msg, now_ts=1700000000)
+    hook_text = json.dumps(hook_payload, ensure_ascii=False)
+    assert "日内开盘动量（零隔夜）" in hook_text
+    assert "st_sndk_open_mom_1m" not in hook_text
+
+    # 3. Weixin Markdown
+    wx_md = render_weixin_notification_markdown(msg)
+    assert "| 策略 | 日内开盘动量（零隔夜） |" in wx_md
+    assert "st_sndk_open_mom_1m" not in wx_md
+    assert "开盘窗口涨幅" in wx_md
+
+    # 4. macOS desktop notification
+    mac_payload = MacOSNotifier().render(msg)
+    assert "日内开盘动量（零隔夜）" in mac_payload["subtitle"]
+    assert "st_sndk_open_mom_1m" not in mac_payload["subtitle"]
+
+    # 5. Rich Console
+    buf = StringIO()
+    console_notifier = ConsoleNotifier(Console(file=buf, force_terminal=False, width=120))
+    panel = console_notifier.render(msg)
+    console_notifier.console.print(panel)
+    out = buf.getvalue()
+    assert "日内开盘动量（零隔夜）" in out
+    assert "st_sndk_open_mom_1m" not in out
+
+
+async def test_dispatcher_enriches_strategy_name_from_state_db_fallback(tmp_path: Path) -> None:
+    """Even a raw Signal missing `strategy_display_name` resolves its Chinese name via StateDatabase monitor_strategies."""
+    from cairn.notify.channel import NotificationChannel, NotificationMessage
+
+    db = StateDatabase(tmp_path / "state.sqlite")
+    db.upsert_monitor_strategy(
+        name="st_sndk_open_mom_1m",
+        strategy_type="open_momentum_intraday",
+        enabled=True,
+        period="1m",
+        symbols=["SNDK.US"],
+    )
+
+    captured: list[NotificationMessage] = []
+
+    class _CaptureChannel(NotificationChannel):
+        name = "capture"
+        channel_key = "capture"
+
+        def render(self, message: NotificationMessage) -> NotificationMessage:
+            return message
+
+        async def deliver(self, rendered: object) -> bool:
+            assert isinstance(rendered, NotificationMessage)
+            captured.append(rendered)
+            return True
+
+    disp = SignalDispatcher([_CaptureChannel()], state_db=db, cooldown_seconds=0)
+    raw_sig = Signal(
+        signal_id="raw-1",
+        strategy="st_sndk_open_mom_1m",
+        symbol="SNDK.US",
+        market=Market.US,
+        period=Period.MIN_1,
+        side=SignalSide.SELL,
+        price=87.92,
+        timestamp=datetime(2026, 12, 2, 15, 17, tzinfo=timezone.utc),
+        reason="止损",
+    )
+    res = await disp.dispatch(raw_sig)
+    assert res == {"capture": True}
+    assert len(captured) == 1
+    assert captured[0].strategy_name == "日内开盘动量（零隔夜）"
+
+

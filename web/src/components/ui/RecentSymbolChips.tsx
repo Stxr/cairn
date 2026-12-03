@@ -55,15 +55,19 @@ export function RecentSymbolChips({
                 compact ? "px-2 py-0.5" : "px-2 py-0.5"
               } ${onRemove ? "pr-1" : ""}`}
             >
-              <span>{item.symbol}</span>
-              {displayName && (
-                <span
-                  className={`font-sans ${
-                    isActive ? "text-cyan-300/85" : "text-slate-500"
-                  }`}
-                >
-                  {displayName}
-                </span>
+              {displayName ? (
+                <>
+                  <span className="font-sans">{displayName}</span>
+                  <span
+                    className={`font-mono-num ${
+                      isActive ? "text-cyan-300/85" : "text-slate-500"
+                    }`}
+                  >
+                    {item.symbol}
+                  </span>
+                </>
+              ) : (
+                <span>{item.symbol}</span>
               )}
             </button>
             {onRemove && (

@@ -10,11 +10,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
 import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from pathlib import Path
+from typing import Any, Callable, Coroutine
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -52,6 +54,26 @@ US_ISM_MFG_PMI_ID = "EMG00002790"
 US_ISM_SVC_PMI_ID = "EMG00002791"
 DEFAULT_UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
+NEW_YORK_TZ = ZoneInfo("America/New_York")
+TOKYO_TZ = ZoneInfo("Asia/Tokyo")
+SEOUL_TZ = ZoneInfo("Asia/Seoul")
+BERLIN_TZ = ZoneInfo("Europe/Berlin")
+LONDON_TZ = ZoneInfo("Europe/London")
+
+
+def _asset_exchange_tz(spec: GlobalAssetSpec) -> ZoneInfo:
+    """Return the native exchange timezone used by Eastmoney/Sina intraday feeds for this asset."""
+    if spec.group == "us" or spec.id in ("VXX", "IBIT"):
+        return NEW_YORK_TZ
+    if spec.id == "N225":
+        return TOKYO_TZ
+    if spec.id == "KOSPI":
+        return SEOUL_TZ
+    if spec.id == "GDAXI":
+        return BERLIN_TZ
+    if spec.id == "FTSE":
+        return LONDON_TZ
+    return SHANGHAI_TZ
 
 
 def _translate_fng_rating(raw: str) -> str:
@@ -188,6 +210,7 @@ def _parse_eastmoney_kline_rows(
 ) -> list[Bar]:
     """Parse Eastmoney `f51,f52,f53,f54,f55,f56,f57` rows (time,open,close,high,low,vol,turnover)."""
     bars: list[Bar] = []
+    intraday_tz = _asset_exchange_tz(spec)
     for raw in rows:
         parts = raw.split(",")
         if len(parts) < 5:
@@ -197,7 +220,7 @@ def _parse_eastmoney_kline_rows(
             if len(ts_str) == 10:
                 dt_local = datetime.strptime(ts_str, "%Y-%m-%d").replace(hour=15, minute=0, tzinfo=SHANGHAI_TZ)
             else:
-                dt_local = datetime.strptime(ts_str[:16], "%Y-%m-%d %H:%M").replace(tzinfo=SHANGHAI_TZ)
+                dt_local = datetime.strptime(ts_str[:16], "%Y-%m-%d %H:%M").replace(tzinfo=intraday_tz)
             dt_utc = dt_local.astimezone(timezone.utc)
         except ValueError:
             continue
@@ -591,7 +614,13 @@ def _parse_sina_forex_daily_bars(text: str, spec: GlobalAssetSpec) -> list[Bar]:
     return bars
 
 
-def _parse_sina_intraday_bars(text: str, spec: GlobalAssetSpec, period_enum: Period) -> list[Bar]:
+def _parse_sina_intraday_bars(
+    text: str,
+    spec: GlobalAssetSpec,
+    period_enum: Period,
+    *,
+    source_tz: ZoneInfo = SHANGHAI_TZ,
+) -> list[Bar]:
     """Parse Sina intraday JSONP array (`{d/day, o/open, h/high, l/low, c/close, v/volume}`)."""
     rows = _extract_jsonp_payload(text)
     if not isinstance(rows, list):
@@ -604,7 +633,7 @@ def _parse_sina_intraday_bars(text: str, spec: GlobalAssetSpec, period_enum: Per
         if len(ts_str) < 16:
             continue
         try:
-            dt_utc = datetime.strptime(ts_str[:16], "%Y-%m-%d %H:%M").replace(tzinfo=SHANGHAI_TZ).astimezone(timezone.utc)
+            dt_utc = datetime.strptime(ts_str[:16], "%Y-%m-%d %H:%M").replace(tzinfo=source_tz).astimezone(timezone.utc)
         except ValueError:
             continue
         c = _safe_float(row.get("c") if "c" in row else row.get("close"))
@@ -635,6 +664,7 @@ def _parse_sina_intraday_bars(text: str, spec: GlobalAssetSpec, period_enum: Per
 def _parse_eastmoney_trends_bars(payload: dict[str, Any], spec: GlobalAssetSpec) -> list[Bar]:
     """Parse Eastmoney `trends2/get` intraday minute points as fallback 1m bars."""
     rows = ((payload.get("data") or {}).get("trends")) or []
+    intraday_tz = _asset_exchange_tz(spec)
     bars: list[Bar] = []
     for raw in rows:
         parts = str(raw).split(",")
@@ -642,7 +672,7 @@ def _parse_eastmoney_trends_bars(payload: dict[str, Any], spec: GlobalAssetSpec)
             continue
         ts_str = parts[0].strip()
         try:
-            dt_utc = datetime.strptime(ts_str[:16], "%Y-%m-%d %H:%M").replace(tzinfo=SHANGHAI_TZ).astimezone(timezone.utc)
+            dt_utc = datetime.strptime(ts_str[:16], "%Y-%m-%d %H:%M").replace(tzinfo=intraday_tz).astimezone(timezone.utc)
         except ValueError:
             continue
         if len(parts) >= 5:
@@ -678,44 +708,261 @@ def _parse_eastmoney_trends_bars(payload: dict[str, Any], spec: GlobalAssetSpec)
 
 
 class GlobalMarketService:
-    """Fetches & caches global market quotes, 1-year daily timeline history, and multi-period K-lines."""
+    """Fetches & caches global market quotes, 3-year daily timeline history, macro bundles, and multi-period K-lines.
+
+    Supports layered disk persistence (atomic JSON snapshot), shared httpx connection pooling,
+    stale-while-revalidate (SWR) background refreshes, and split quote/timeline/macro endpoints.
+    """
+
+    _DISK_CACHE_VERSION = 1
+    _DISK_MAX_AGE_SECONDS = 7 * 86400.0
 
     def __init__(
         self,
         *,
         quote_ttl_seconds: float = 20.0,
-        daily_history_ttl_seconds: float = 600.0,
+        daily_history_ttl_seconds: float = 7200.0,
+        sentiment_ttl_seconds: float = 1800.0,
+        macro_econ_ttl_seconds: float = 21600.0,
         kline_ttl_seconds: float = 60.0,
         eastmoney_cooldown_seconds: float = 300.0,
         macro_max_concurrency: int = 4,
         macro_retry_attempts: int = 2,
         macro_retry_backoff_seconds: float = 0.35,
+        cache_path: Path | None = None,
         http_client: httpx.AsyncClient | None = None,
         ops_log: OpsLogDatabase | None = None,
         jin10_service: Any | None = None,
     ) -> None:
         self._quote_ttl = quote_ttl_seconds
         self._daily_ttl = daily_history_ttl_seconds
+        self._sentiment_ttl = sentiment_ttl_seconds
+        self._macro_econ_ttl = macro_econ_ttl_seconds
         self._kline_ttl = kline_ttl_seconds
         self._cooldown_seconds = eastmoney_cooldown_seconds
         self._macro_max_concurrency = max(1, macro_max_concurrency)
         self._macro_retry_attempts = max(0, macro_retry_attempts)
         self._macro_retry_backoff = max(0.0, macro_retry_backoff_seconds)
+        self._cache_path = cache_path
         self._external_client = http_client
+        self._shared_client: httpx.AsyncClient | None = None
         self._ops_log = ops_log
         self._jin10_service = jin10_service
 
         self._quote_cache: tuple[float, dict[str, dict[str, Any]]] | None = None
         self._quote_lock = asyncio.Lock()
         self._daily_cache: tuple[float, dict[str, list[dict[str, Any]]]] | None = None
+        self._daily_lock = asyncio.Lock()
         self._sentiment_cache: tuple[float, list[dict[str, Any]], dict[str, list[dict[str, Any]]]] | None = None
+        self._sentiment_lock = asyncio.Lock()
         self._macro_econ_cache: tuple[float, float, dict[str, list[dict[str, Any]]]] | None = None
         self._macro_econ_lock = asyncio.Lock()
         self._kline_cache: dict[tuple[str, str], tuple[float, list[Bar]]] = {}
-        self._daily_lock = asyncio.Lock()
         self._eastmoney_ulist_blocked_until: float = 0.0
         self._eastmoney_kline_blocked_until: float = 0.0
         self._last_quote_source: str = "eastmoney"
+
+        self._bg_tasks: dict[str, asyncio.Task[Any]] = {}
+        self._persist_lock = asyncio.Lock()
+        self._persist_task: asyncio.Task[Any] | None = None
+        self._persist_dirty: bool = False
+
+        if self._cache_path is not None:
+            self._load_disk_cache()
+
+    def _get_http_client(self) -> httpx.AsyncClient:
+        if self._external_client is not None:
+            return self._external_client
+        if self._shared_client is None or self._shared_client.is_closed:
+            self._shared_client = httpx.AsyncClient(
+                headers={"User-Agent": DEFAULT_UA},
+                timeout=12.0,
+                limits=httpx.Limits(max_connections=32, max_keepalive_connections=16),
+            )
+        return self._shared_client
+
+    async def aclose(self) -> None:
+        """Cancel in-flight SWR/persist tasks and close the shared HTTP connection pool."""
+        tasks = list(self._bg_tasks.values())
+        self._bg_tasks.clear()
+        if self._persist_task is not None and not self._persist_task.done():
+            tasks.append(self._persist_task)
+        self._persist_task = None
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        if self._shared_client is not None and not self._shared_client.is_closed:
+            await self._shared_client.aclose()
+        self._shared_client = None
+
+    def _load_disk_cache(self) -> None:
+        path = self._cache_path
+        if path is None or not path.exists():
+            return
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            return
+        if not isinstance(raw, dict) or raw.get("version") != self._DISK_CACHE_VERSION:
+            return
+
+        now_wall = time.time()
+        now_mono = time.monotonic()
+
+        def _restore_mono(entry: Any) -> float | None:
+            if not isinstance(entry, dict):
+                return None
+            saved_at = _safe_float(entry.get("saved_at"))
+            if saved_at is None:
+                return None
+            age = max(0.0, now_wall - saved_at)
+            if age > self._DISK_MAX_AGE_SECONDS:
+                return None
+            return now_mono - age
+
+        q_entry = raw.get("quotes")
+        q_ts = _restore_mono(q_entry)
+        if q_ts is not None and isinstance(q_entry.get("data"), dict) and q_entry["data"]:
+            self._quote_cache = (q_ts, q_entry["data"])
+            src = q_entry.get("source")
+            if isinstance(src, str) and src.strip():
+                self._last_quote_source = src.strip()
+
+        d_entry = raw.get("daily")
+        d_ts = _restore_mono(d_entry)
+        if d_ts is not None and isinstance(d_entry.get("data"), dict) and any(
+            bool(v) for v in d_entry["data"].values() if isinstance(v, list)
+        ):
+            self._daily_cache = (d_ts, d_entry["data"])
+
+        s_entry = raw.get("sentiment")
+        s_ts = _restore_mono(s_entry)
+        if s_ts is not None and isinstance(s_entry.get("gauges"), list) and isinstance(s_entry.get("history"), dict):
+            if s_entry["gauges"] or s_entry["history"]:
+                self._sentiment_cache = (s_ts, s_entry["gauges"], s_entry["history"])
+
+        m_entry = raw.get("macro_econ")
+        m_ts = _restore_mono(m_entry)
+        if m_ts is not None and isinstance(m_entry.get("data"), dict) and any(
+            bool(v) for v in m_entry["data"].values() if isinstance(v, list)
+        ):
+            ttl = _safe_float(m_entry.get("ttl")) or self._macro_econ_ttl
+            self._macro_econ_cache = (m_ts, ttl, m_entry["data"])
+
+    def _build_disk_cache_payload(self) -> dict[str, Any]:
+        now_wall = time.time()
+        now_mono = time.monotonic()
+
+        def _wall_ts(mono_ts: float) -> float:
+            return now_wall - max(0.0, now_mono - mono_ts)
+
+        payload: dict[str, Any] = {"version": self._DISK_CACHE_VERSION}
+        if self._quote_cache and self._quote_cache[1]:
+            payload["quotes"] = {
+                "saved_at": _wall_ts(self._quote_cache[0]),
+                "source": self._last_quote_source,
+                "data": self._quote_cache[1],
+            }
+        if self._daily_cache and any(bool(v) for v in self._daily_cache[1].values()):
+            payload["daily"] = {
+                "saved_at": _wall_ts(self._daily_cache[0]),
+                "data": self._daily_cache[1],
+            }
+        if self._sentiment_cache and (self._sentiment_cache[1] or self._sentiment_cache[2]):
+            payload["sentiment"] = {
+                "saved_at": _wall_ts(self._sentiment_cache[0]),
+                "gauges": self._sentiment_cache[1],
+                "history": self._sentiment_cache[2],
+            }
+        if self._macro_econ_cache and any(bool(v) for v in self._macro_econ_cache[2].values()):
+            payload["macro_econ"] = {
+                "saved_at": _wall_ts(self._macro_econ_cache[0]),
+                "ttl": self._macro_econ_cache[1],
+                "data": self._macro_econ_cache[2],
+            }
+        return payload
+
+    @staticmethod
+    def _write_disk_cache_sync(path: Path, payload: dict[str, Any]) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+        try:
+            tmp_path.write_text(
+                json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
+                encoding="utf-8",
+            )
+            os.replace(tmp_path, path)
+        finally:
+            if tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
+
+    def _schedule_persist_disk_cache(self) -> None:
+        if self._cache_path is None:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._persist_dirty = True
+        if self._persist_task is not None and not self._persist_task.done():
+            return
+        path = self._cache_path
+
+        async def _persist() -> None:
+            try:
+                async with self._persist_lock:
+                    while self._persist_dirty:
+                        self._persist_dirty = False
+                        payload = self._build_disk_cache_payload()
+                        await asyncio.to_thread(self._write_disk_cache_sync, path, payload)
+            except Exception:
+                pass
+            finally:
+                self._persist_task = None
+                if self._persist_dirty:
+                    self._schedule_persist_disk_cache()
+
+        self._persist_task = loop.create_task(_persist())
+
+    def _schedule_bg_refresh(
+        self,
+        key: str,
+        coro_factory: Callable[[], Coroutine[Any, Any, Any]],
+    ) -> None:
+        existing = self._bg_tasks.get(key)
+        if existing is not None and not existing.done():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+
+        async def _runner() -> None:
+            try:
+                await coro_factory()
+            except Exception:
+                pass
+            finally:
+                if self._bg_tasks.get(key) is task:
+                    self._bg_tasks.pop(key, None)
+
+        task = loop.create_task(_runner())
+        self._bg_tasks[key] = task
+
+    async def warm_cache(self) -> None:
+        """Best-effort startup cache warmup (skips fresh disk-hydrated buckets)."""
+        await asyncio.gather(
+            self._fetch_live_quotes(force_refresh=False, allow_stale=False),
+            self._ensure_daily_history(force_refresh=False, allow_stale=False),
+            self._fetch_sentiment_bundle(force_refresh=False, allow_stale=False),
+            self._fetch_macro_economy_bundle(force_refresh=False, allow_stale=False),
+            return_exceptions=True,
+        )
 
     def _is_macro_econ_cache_complete(self) -> bool:
         if not self._macro_econ_cache:
@@ -726,16 +973,23 @@ class GlobalMarketService:
         )
 
     async def _fetch_macro_economy_bundle(
-        self, force_refresh: bool = False
+        self,
+        force_refresh: bool = False,
+        *,
+        allow_stale: bool = False,
     ) -> dict[str, list[dict[str, Any]]]:
-        """Fetch 3+ years of 8 core CN & US macro economy monthly series (15-min TTL, zero LB quota)."""
+        """Fetch 3+ years of 8 core CN & US macro economy monthly series (6-hour TTL, zero LB quota)."""
         now = time.monotonic()
-        if (
-            not force_refresh
-            and self._macro_econ_cache
-            and (now - self._macro_econ_cache[0]) < self._macro_econ_cache[1]
-        ):
-            return self._macro_econ_cache[2]
+        if not force_refresh and self._macro_econ_cache:
+            cached_at, ttl, bundle = self._macro_econ_cache
+            if (now - cached_at) < ttl:
+                return bundle
+            if allow_stale and any(bool(rows) for rows in bundle.values()):
+                self._schedule_bg_refresh(
+                    "macro_econ",
+                    lambda: self._fetch_macro_economy_bundle(force_refresh=True, allow_stale=False),
+                )
+                return bundle
 
         async with self._macro_econ_lock:
             now = time.monotonic()
@@ -746,18 +1000,14 @@ class GlobalMarketService:
             ):
                 return self._macro_econ_cache[2]
 
-            client = self._external_client
-            own_client = client is None
-            if client is None:
-                client = httpx.AsyncClient(headers={"User-Agent": DEFAULT_UA}, timeout=15.0)
-
+            client = self._get_http_client()
             sem = asyncio.Semaphore(self._macro_max_concurrency)
 
             async def _request_macro_rows(params: dict[str, Any], label: str) -> list[dict[str, Any]]:
                 for attempt in range(self._macro_retry_attempts + 1):
                     try:
                         async with sem:
-                            resp = await client.get(EASTMONEY_US_MACRO_URL, params=params)
+                            resp = await client.get(EASTMONEY_US_MACRO_URL, params=params, timeout=15.0)
                         resp.raise_for_status()
                         return ((resp.json() or {}).get("result") or {}).get("data") or []
                     except Exception as exc:
@@ -816,40 +1066,36 @@ class GlobalMarketService:
                     label=report_name,
                 )
 
-            try:
-                (
-                    us_cpi_map,
-                    us_core_cpi_map,
-                    us_core_ppi_map,
-                    us_ppi_mom_map,
-                    us_fed_upper_map,
-                    us_fed_lower_map,
-                    us_ism_mfg_map,
-                    us_ism_svc_map,
-                    cn_cpi_rows,
-                    cn_ppi_rows,
-                    cn_m_rows,
-                    cn_pmi_rows,
-                ) = await asyncio.gather(
-                    _fetch_us_series(US_CPI_INDICATOR_ID),
-                    _fetch_us_series(US_CORE_CPI_INDICATOR_ID),
-                    _fetch_us_series(US_CORE_PPI_YOY_ID),
-                    _fetch_us_series(US_PPI_MOM_ID),
-                    _fetch_us_series(US_FED_UPPER_ID),
-                    _fetch_us_series(US_FED_LOWER_ID),
-                    _fetch_us_series(US_ISM_MFG_PMI_ID),
-                    _fetch_us_series(US_ISM_SVC_PMI_ID),
-                    _fetch_cn_table("RPT_ECONOMY_CPI", "REPORT_DATE,NATIONAL_SAME,NATIONAL_SEQUENTIAL"),
-                    _fetch_cn_table("RPT_ECONOMY_PPI", "REPORT_DATE,BASE_SAME"),
-                    _fetch_cn_table(
-                        "RPT_ECONOMY_CURRENCY_SUPPLY",
-                        "REPORT_DATE,BASIC_CURRENCY_SAME,CURRENCY_SAME",
-                    ),
-                    _fetch_cn_table("RPT_ECONOMY_PMI", "REPORT_DATE,MAKE_INDEX,NMAKE_INDEX"),
-                )
-            finally:
-                if own_client:
-                    await client.aclose()
+            (
+                us_cpi_map,
+                us_core_cpi_map,
+                us_core_ppi_map,
+                us_ppi_mom_map,
+                us_fed_upper_map,
+                us_fed_lower_map,
+                us_ism_mfg_map,
+                us_ism_svc_map,
+                cn_cpi_rows,
+                cn_ppi_rows,
+                cn_m_rows,
+                cn_pmi_rows,
+            ) = await asyncio.gather(
+                _fetch_us_series(US_CPI_INDICATOR_ID),
+                _fetch_us_series(US_CORE_CPI_INDICATOR_ID),
+                _fetch_us_series(US_CORE_PPI_YOY_ID),
+                _fetch_us_series(US_PPI_MOM_ID),
+                _fetch_us_series(US_FED_UPPER_ID),
+                _fetch_us_series(US_FED_LOWER_ID),
+                _fetch_us_series(US_ISM_MFG_PMI_ID),
+                _fetch_us_series(US_ISM_SVC_PMI_ID),
+                _fetch_cn_table("RPT_ECONOMY_CPI", "REPORT_DATE,NATIONAL_SAME,NATIONAL_SEQUENTIAL"),
+                _fetch_cn_table("RPT_ECONOMY_PPI", "REPORT_DATE,BASE_SAME"),
+                _fetch_cn_table(
+                    "RPT_ECONOMY_CURRENCY_SUPPLY",
+                    "REPORT_DATE,BASIC_CURRENCY_SAME,CURRENCY_SAME",
+                ),
+                _fetch_cn_table("RPT_ECONOMY_PMI", "REPORT_DATE,MAKE_INDEX,NMAKE_INDEX"),
+            )
 
             bundle: dict[str, list[dict[str, Any]]] = {}
 
@@ -1029,70 +1275,91 @@ class GlobalMarketService:
 
             non_empty_count = sum(1 for rows in bundle.values() if rows)
             if non_empty_count == len(bundle) and bundle:
-                self._macro_econ_cache = (time.monotonic(), 900.0, bundle)
+                self._macro_econ_cache = (time.monotonic(), self._macro_econ_ttl, bundle)
+                self._schedule_persist_disk_cache()
             elif non_empty_count > 0:
                 self._macro_econ_cache = (time.monotonic(), 60.0, bundle)
+                self._schedule_persist_disk_cache()
             return bundle
 
     async def _fetch_sentiment_bundle(
-        self, force_refresh: bool = False
+        self,
+        force_refresh: bool = False,
+        *,
+        allow_stale: bool = False,
     ) -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]]]:
-        """Best-effort fetch of CNN US Fear & Greed and Crypto Fear & Greed (live + 1-year daily history)."""
+        """Best-effort fetch of CNN US Fear & Greed and Crypto Fear & Greed (live + 3-year daily history)."""
         now = time.monotonic()
-        if not force_refresh and self._sentiment_cache and (now - self._sentiment_cache[0]) < 300.0:
-            return self._sentiment_cache[1], self._sentiment_cache[2]
+        if not force_refresh and self._sentiment_cache:
+            cached_at, cached_gauges, cached_hist = self._sentiment_cache
+            if (now - cached_at) < self._sentiment_ttl:
+                return cached_gauges, cached_hist
+            if allow_stale and (cached_gauges or cached_hist):
+                self._schedule_bg_refresh(
+                    "sentiment",
+                    lambda: self._fetch_sentiment_bundle(force_refresh=True, allow_stale=False),
+                )
+                return cached_gauges, cached_hist
 
-        client = self._external_client
-        own_client = client is None
-        if client is None:
-            client = httpx.AsyncClient(headers={"User-Agent": DEFAULT_UA}, timeout=6.0)
+        async with self._sentiment_lock:
+            now = time.monotonic()
+            if (
+                not force_refresh
+                and self._sentiment_cache
+                and (now - self._sentiment_cache[0]) < self._sentiment_ttl
+            ):
+                return self._sentiment_cache[1], self._sentiment_cache[2]
 
-        gauges: list[dict[str, Any]] = []
-        history_map: dict[str, list[dict[str, Any]]] = {}
+            client = self._get_http_client()
+            gauges: list[dict[str, Any]] = []
+            history_map: dict[str, list[dict[str, Any]]] = {}
 
-        async def _get_cnn() -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
-            start_3y = (datetime.now(timezone.utc).date() - timedelta(days=1095)).isoformat()
-            cnn_headers = {
-                "User-Agent": DEFAULT_UA,
-                "Referer": "https://edition.cnn.com/",
-                "Accept": "application/json",
-            }
-            try:
-                resp = await client.get(f"{CNN_FNG_URL}/{start_3y}", headers=cnn_headers)
-                if resp.status_code != 200:
-                    resp = await client.get(CNN_FNG_URL, headers=cnn_headers)
-                resp.raise_for_status()
-                payload = resp.json() or {}
-                fg = payload.get("fear_and_greed") or {}
-                score = _safe_float(fg.get("score"))
-                raw_hist = (payload.get("fear_and_greed_historical") or {}).get("data") or []
-                by_day: dict[str, dict[str, Any]] = {}
-                for pt in raw_hist:
-                    ts_ms = _safe_float(pt.get("x"))
-                    val = _safe_float(pt.get("y"))
-                    if ts_ms is None or val is None:
-                        continue
-                    day_str = datetime.fromtimestamp(ts_ms / 1000.0, tz=timezone.utc).strftime("%Y-%m-%d")
-                    rating_str = str(pt.get("rating") or "")
-                    by_day[day_str] = {
-                        "date": day_str,
-                        "score": round(val, 1),
-                        "status": _translate_fng_rating(rating_str),
-                    }
-                hist_points = [by_day[k] for k in sorted(by_day.keys())]
+            async def _get_cnn() -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+                start_3y = (datetime.now(timezone.utc).date() - timedelta(days=1095)).isoformat()
+                cnn_headers = {
+                    "User-Agent": DEFAULT_UA,
+                    "Referer": "https://edition.cnn.com/",
+                    "Accept": "application/json",
+                }
+                try:
+                    resp = await client.get(f"{CNN_FNG_URL}/{start_3y}", headers=cnn_headers, timeout=6.0)
+                    if resp.status_code != 200:
+                        resp = await client.get(CNN_FNG_URL, headers=cnn_headers, timeout=6.0)
+                    resp.raise_for_status()
+                    payload = resp.json() or {}
+                    fg = payload.get("fear_and_greed") or {}
+                    score = _safe_float(fg.get("score"))
+                    raw_hist = (payload.get("fear_and_greed_historical") or {}).get("data") or []
+                    by_day: dict[str, dict[str, Any]] = {}
+                    for pt in raw_hist:
+                        ts_ms = _safe_float(pt.get("x"))
+                        val = _safe_float(pt.get("y"))
+                        if ts_ms is None or val is None:
+                            continue
+                        day_str = datetime.fromtimestamp(ts_ms / 1000.0, tz=timezone.utc).strftime("%Y-%m-%d")
+                        rating_str = str(pt.get("rating") or "")
+                        by_day[day_str] = {
+                            "date": day_str,
+                            "score": round(val, 1),
+                            "status": _translate_fng_rating(rating_str),
+                        }
+                    hist_points = [by_day[k] for k in sorted(by_day.keys())]
 
-                if score is None:
-                    return None, hist_points
-                prev_close = _safe_float(fg.get("previous_close"))
-                prev_week = _safe_float(fg.get("previous_1_week"))
-                rating = str(fg.get("rating") or "")
-                sub_parts: list[str] = []
-                if prev_close is not None:
-                    sub_parts.append(f"昨收 {round(prev_close)}")
-                if prev_week is not None:
-                    sub_parts.append(f"1周前 {round(prev_week)}")
-                return (
-                    {
+                    if score is None:
+                        return None, hist_points
+                    prev_close = _safe_float(fg.get("previous_close"))
+                    prev_week = _safe_float(fg.get("previous_1_week"))
+                    if prev_close is None and len(hist_points) >= 2:
+                        prev_close = _safe_float(hist_points[-2].get("score"))
+                    if prev_week is None and len(hist_points) >= 6:
+                        prev_week = _safe_float(hist_points[-6].get("score"))
+                    rating = str(fg.get("rating") or "")
+                    sub_parts: list[str] = []
+                    if prev_close is not None:
+                        sub_parts.append(f"昨收 {round(prev_close)}")
+                    if prev_week is not None:
+                        sub_parts.append(f"1周前 {round(prev_week)}")
+                    gauge: dict[str, Any] = {
                         "id": "CNN_FNG",
                         "badge": "US",
                         "title": "CNN 美股恐慌与贪婪",
@@ -1100,91 +1367,118 @@ class GlobalMarketService:
                         "max_score": 100,
                         "status": _translate_fng_rating(rating),
                         "detail": " · ".join(sub_parts) if sub_parts else rating,
-                    },
-                    hist_points,
-                )
-            except Exception as exc:
-                if self._ops_log is not None:
-                    self._ops_log.safe_record_api_error(
-                        source="cnn_fng",
-                        endpoint=CNN_FNG_URL,
-                        method="GET",
-                        status_code=getattr(getattr(exc, "response", None), "status_code", None),
-                        error_type=type(exc).__name__,
-                        message=str(exc),
-                    )
-                return None, []
-
-        async def _get_crypto() -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
-            try:
-                resp = await client.get(CRYPTO_FNG_URL)
-                resp.raise_for_status()
-                rows = (resp.json() or {}).get("data") or []
-                if not rows:
+                        "delta_label": "较昨",
+                    }
+                    if prev_close is not None:
+                        gauge["prev_score"] = round(prev_close, 1)
+                        gauge["delta"] = round(score - prev_close, 1)
+                    if prev_week is not None:
+                        gauge["week_score"] = round(prev_week, 1)
+                        gauge["week_delta"] = round(score - prev_week, 1)
+                    return gauge, hist_points
+                except Exception as exc:
+                    if self._ops_log is not None:
+                        self._ops_log.safe_record_api_error(
+                            source="cnn_fng",
+                            endpoint=CNN_FNG_URL,
+                            method="GET",
+                            status_code=getattr(getattr(exc, "response", None), "status_code", None),
+                            error_type=type(exc).__name__,
+                            message=str(exc),
+                        )
                     return None, []
 
-                by_day: dict[str, dict[str, Any]] = {}
-                for row in rows:
-                    ts_sec = _safe_float(row.get("timestamp"))
-                    val = _safe_float(row.get("value"))
-                    if ts_sec is None or val is None:
-                        continue
-                    day_str = datetime.fromtimestamp(ts_sec, tz=timezone.utc).strftime("%Y-%m-%d")
-                    cls_str = str(row.get("value_classification") or "")
-                    by_day[day_str] = {
-                        "date": day_str,
-                        "score": round(val, 1),
-                        "status": _translate_fng_rating(cls_str),
-                    }
-                hist_points = [by_day[k] for k in sorted(by_day.keys())]
+            async def _get_crypto() -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+                try:
+                    resp = await client.get(CRYPTO_FNG_URL, timeout=6.0)
+                    resp.raise_for_status()
+                    rows = (resp.json() or {}).get("data") or []
+                    if not rows:
+                        return None, []
 
-                cur = rows[0]
-                score = _safe_float(cur.get("value"))
-                if score is None:
-                    return None, hist_points
-                rating = str(cur.get("value_classification") or "")
-                prev_val = _safe_float(rows[1].get("value")) if len(rows) > 1 else None
-                detail = f"昨日 {int(prev_val)} · 7×24h 风险偏好" if prev_val is not None else "7×24h 全球风险偏好"
-                return (
-                    {
+                    by_day: dict[str, dict[str, Any]] = {}
+                    for row in rows:
+                        ts_sec = _safe_float(row.get("timestamp"))
+                        val = _safe_float(row.get("value"))
+                        if ts_sec is None or val is None:
+                            continue
+                        day_str = datetime.fromtimestamp(ts_sec, tz=timezone.utc).strftime("%Y-%m-%d")
+                        cls_str = str(row.get("value_classification") or "")
+                        by_day[day_str] = {
+                            "date": day_str,
+                            "score": round(val, 1),
+                            "status": _translate_fng_rating(cls_str),
+                        }
+                    hist_points = [by_day[k] for k in sorted(by_day.keys())]
+
+                    cur = rows[0]
+                    score = _safe_float(cur.get("value"))
+                    if score is None:
+                        return None, hist_points
+                    rating = str(cur.get("value_classification") or "")
+                    prev_val = _safe_float(rows[1].get("value")) if len(rows) > 1 else None
+                    week_val = _safe_float(rows[7].get("value")) if len(rows) > 7 else None
+                    sub_parts = []
+                    if prev_val is not None:
+                        sub_parts.append(f"昨日 {int(prev_val)}")
+                    if week_val is not None:
+                        sub_parts.append(f"1周前 {int(week_val)}")
+                    sub_parts.append("7×24h 风险偏好")
+                    gauge = {
                         "id": "CRYPTO_FNG",
                         "badge": "BTC",
                         "title": "加密市场恐慌与贪婪",
                         "score": round(score, 1),
                         "max_score": 100,
                         "status": _translate_fng_rating(rating),
-                        "detail": detail,
-                    },
-                    hist_points,
-                )
-            except Exception as exc:
-                if self._ops_log is not None:
-                    self._ops_log.safe_record_api_error(
-                        source="crypto_fng",
-                        endpoint=CRYPTO_FNG_URL,
-                        method="GET",
-                        status_code=getattr(getattr(exc, "response", None), "status_code", None),
-                        error_type=type(exc).__name__,
-                        message=str(exc),
-                    )
-                return None, []
+                        "detail": " · ".join(sub_parts),
+                        "delta_label": "较昨",
+                    }
+                    if prev_val is not None:
+                        gauge["prev_score"] = round(prev_val, 1)
+                        gauge["delta"] = round(score - prev_val, 1)
+                    if week_val is not None:
+                        gauge["week_score"] = round(week_val, 1)
+                        gauge["week_delta"] = round(score - week_val, 1)
+                    return gauge, hist_points
+                except Exception as exc:
+                    if self._ops_log is not None:
+                        self._ops_log.safe_record_api_error(
+                            source="crypto_fng",
+                            endpoint=CRYPTO_FNG_URL,
+                            method="GET",
+                            status_code=getattr(getattr(exc, "response", None), "status_code", None),
+                            error_type=type(exc).__name__,
+                            message=str(exc),
+                        )
+                    return None, []
 
-        try:
             (cnn, cnn_hist), (crypto, crypto_hist) = await asyncio.gather(_get_cnn(), _get_crypto())
+            prev_gauges = {g["id"]: g for g in (self._sentiment_cache[1] if self._sentiment_cache else [])}
+            prev_hist = self._sentiment_cache[2] if self._sentiment_cache else {}
+
             if cnn:
                 gauges.append(cnn)
+            elif "CNN_FNG" in prev_gauges:
+                gauges.append(prev_gauges["CNN_FNG"])
             if cnn_hist:
                 history_map["CNN_FNG"] = cnn_hist
+            elif prev_hist.get("CNN_FNG"):
+                history_map["CNN_FNG"] = prev_hist["CNN_FNG"]
+
             if crypto:
                 gauges.append(crypto)
+            elif "CRYPTO_FNG" in prev_gauges:
+                gauges.append(prev_gauges["CRYPTO_FNG"])
             if crypto_hist:
                 history_map["CRYPTO_FNG"] = crypto_hist
-        finally:
-            if own_client:
-                await client.aclose()
+            elif prev_hist.get("CRYPTO_FNG"):
+                history_map["CRYPTO_FNG"] = prev_hist["CRYPTO_FNG"]
 
-        self._sentiment_cache = (time.monotonic(), gauges, history_map)
-        return gauges, history_map
+            if gauges or history_map:
+                self._sentiment_cache = (time.monotonic(), gauges, history_map)
+                self._schedule_persist_disk_cache()
+            return gauges, history_map
 
     async def _fetch_live_quotes_sina_and_bonds(
         self, client: httpx.AsyncClient
@@ -1367,10 +1661,22 @@ class GlobalMarketService:
             }
         return by_secid
 
-    async def _fetch_live_quotes(self, force_refresh: bool = False) -> dict[str, dict[str, Any]]:
+    async def _fetch_live_quotes(
+        self,
+        force_refresh: bool = False,
+        *,
+        allow_stale: bool = False,
+    ) -> dict[str, dict[str, Any]]:
         now = time.monotonic()
-        if not force_refresh and self._quote_cache and (now - self._quote_cache[0]) < self._quote_ttl:
-            return self._quote_cache[1]
+        if not force_refresh and self._quote_cache:
+            if (now - self._quote_cache[0]) < self._quote_ttl:
+                return self._quote_cache[1]
+            if allow_stale and self._quote_cache[1]:
+                self._schedule_bg_refresh(
+                    "quotes",
+                    lambda: self._fetch_live_quotes(force_refresh=True, allow_stale=False),
+                )
+                return self._quote_cache[1]
 
         async with self._quote_lock:
             now = time.monotonic()
@@ -1384,86 +1690,84 @@ class GlobalMarketService:
                 "fields": "f12,f13,f14,f2,f3,f4,f15,f16,f17,f18",
                 "secids": secids,
             }
-            client = self._external_client
-            own_client = client is None
-            if client is None:
-                client = httpx.AsyncClient(headers={"User-Agent": DEFAULT_UA}, timeout=10.0)
+            client = self._get_http_client()
             primary_exc: Exception | None = None
-            try:
-                # Tier 1: Eastmoney batch `ulist.np/get` (skipped during WAF cooldown)
-                if now >= self._eastmoney_ulist_blocked_until:
-                    try:
-                        resp = await client.get(EASTMONEY_QUOTE_URL, params=params)
-                        resp.raise_for_status()
-                        diff = (resp.json().get("data") or {}).get("diff") or []
-                        by_secid: dict[str, dict[str, Any]] = {}
-                        for row in diff:
-                            sid = f"{row.get('f13')}.{row.get('f12')}"
-                            by_secid[sid] = {
-                                "price": _safe_float(row.get("f2")),
-                                "change_pct": _safe_float(row.get("f3")),
-                                "change": _safe_float(row.get("f4")),
-                                "high": _safe_float(row.get("f15")),
-                                "low": _safe_float(row.get("f16")),
-                                "open": _safe_float(row.get("f17")),
-                                "prev_close": _safe_float(row.get("f18")),
-                            }
-                        if by_secid:
-                            self._last_quote_source = "eastmoney"
-                            self._quote_cache = (time.monotonic(), by_secid)
-                            return by_secid
-                    except Exception as exc:
-                        primary_exc = exc
-                        if _is_eastmoney_block_error(exc):
-                            self._eastmoney_ulist_blocked_until = time.monotonic() + self._cooldown_seconds
+            # Tier 1: Eastmoney batch `ulist.np/get` (skipped during WAF cooldown)
+            if now >= self._eastmoney_ulist_blocked_until:
+                try:
+                    resp = await client.get(EASTMONEY_QUOTE_URL, params=params, timeout=10.0)
+                    resp.raise_for_status()
+                    diff = (resp.json().get("data") or {}).get("diff") or []
+                    by_secid: dict[str, dict[str, Any]] = {}
+                    for row in diff:
+                        sid = f"{row.get('f13')}.{row.get('f12')}"
+                        by_secid[sid] = {
+                            "price": _safe_float(row.get("f2")),
+                            "change_pct": _safe_float(row.get("f3")),
+                            "change": _safe_float(row.get("f4")),
+                            "high": _safe_float(row.get("f15")),
+                            "low": _safe_float(row.get("f16")),
+                            "open": _safe_float(row.get("f17")),
+                            "prev_close": _safe_float(row.get("f18")),
+                        }
+                    if by_secid:
+                        self._last_quote_source = "eastmoney"
+                        self._quote_cache = (time.monotonic(), by_secid)
+                        self._schedule_persist_disk_cache()
+                        return by_secid
+                except Exception as exc:
+                    primary_exc = exc
+                    if _is_eastmoney_block_error(exc):
+                        self._eastmoney_ulist_blocked_until = time.monotonic() + self._cooldown_seconds
 
-                # Tier 2: Single-batch Sina HQ + Eastmoney datacenter treasury yields (2 requests total, no Eastmoney burst)
-                fallback_sina = await self._fetch_live_quotes_sina_and_bonds(client)
-                if fallback_sina:
-                    self._last_quote_source = "sina_fallback"
-                    self._quote_cache = (time.monotonic(), fallback_sina)
-                    return fallback_sina
+            # Tier 2: Single-batch Sina HQ + Eastmoney datacenter treasury yields (2 requests total, no Eastmoney burst)
+            fallback_sina = await self._fetch_live_quotes_sina_and_bonds(client)
+            if fallback_sina:
+                self._last_quote_source = "sina_fallback"
+                self._quote_cache = (time.monotonic(), fallback_sina)
+                self._schedule_persist_disk_cache()
+                return fallback_sina
 
-                # Tier 3: Eastmoney single-asset `stock/get`
-                fallback_em = await self._fetch_live_quotes_eastmoney_stock_get(client)
-                if fallback_em:
-                    self._last_quote_source = "eastmoney_stock"
-                    self._quote_cache = (time.monotonic(), fallback_em)
-                    return fallback_em
+            # Tier 3: Eastmoney single-asset `stock/get`
+            fallback_em = await self._fetch_live_quotes_eastmoney_stock_get(client)
+            if fallback_em:
+                self._last_quote_source = "eastmoney_stock"
+                self._quote_cache = (time.monotonic(), fallback_em)
+                self._schedule_persist_disk_cache()
+                return fallback_em
 
-                # Tier 4: Cross-provider Yahoo Finance fallback
-                fallback_yf = await self._fetch_live_quotes_yahoo(client)
-                if fallback_yf:
-                    self._last_quote_source = "yahoo"
-                    self._quote_cache = (time.monotonic(), fallback_yf)
-                    return fallback_yf
+            # Tier 4: Cross-provider Yahoo Finance fallback
+            fallback_yf = await self._fetch_live_quotes_yahoo(client)
+            if fallback_yf:
+                self._last_quote_source = "yahoo"
+                self._quote_cache = (time.monotonic(), fallback_yf)
+                self._schedule_persist_disk_cache()
+                return fallback_yf
 
-                # Tier 4.5: Jin10 MCP cross-provider fallback (zero quota consumed when Tiers 1-4 succeed)
-                fallback_jin10 = await self._fetch_live_quotes_jin10()
-                if fallback_jin10:
-                    self._last_quote_source = "jin10_mcp"
-                    self._quote_cache = (time.monotonic(), fallback_jin10)
-                    return fallback_jin10
+            # Tier 4.5: Jin10 MCP cross-provider fallback (zero quota consumed when Tiers 1-4 succeed)
+            fallback_jin10 = await self._fetch_live_quotes_jin10()
+            if fallback_jin10:
+                self._last_quote_source = "jin10_mcp"
+                self._quote_cache = (time.monotonic(), fallback_jin10)
+                self._schedule_persist_disk_cache()
+                return fallback_jin10
 
-                # Tier 5: Stale cache fallback before failing
-                if self._quote_cache and self._quote_cache[1]:
-                    self._last_quote_source = "stale_cache"
-                    return self._quote_cache[1]
+            # Tier 5: Stale cache fallback before failing
+            if self._quote_cache and self._quote_cache[1]:
+                self._last_quote_source = "stale_cache"
+                return self._quote_cache[1]
 
-                err = primary_exc or RuntimeError("无法从任何行情源获取全球市场实时行情")
-                if self._ops_log is not None:
-                    self._ops_log.safe_record_api_error(
-                        source="eastmoney",
-                        endpoint=EASTMONEY_QUOTE_URL,
-                        method="GET",
-                        status_code=getattr(getattr(err, "response", None), "status_code", None),
-                        error_type=type(err).__name__,
-                        message=str(err),
-                    )
-                raise err
-            finally:
-                if own_client:
-                    await client.aclose()
+            err = primary_exc or RuntimeError("无法从任何行情源获取全球市场实时行情")
+            if self._ops_log is not None:
+                self._ops_log.safe_record_api_error(
+                    source="eastmoney",
+                    endpoint=EASTMONEY_QUOTE_URL,
+                    method="GET",
+                    status_code=getattr(getattr(err, "response", None), "status_code", None),
+                    error_type=type(err).__name__,
+                    message=str(err),
+                )
+            raise err
 
     async def _fetch_raw_kline(
         self,
@@ -1649,7 +1953,8 @@ class GlobalMarketService:
                         headers=SINA_HEADERS,
                     )
                     resp.raise_for_status()
-                    bars = _parse_sina_intraday_bars(resp.text, spec, period_enum)
+                    # Sina US_MinKService timestamps are in America/New_York local time
+                    bars = _parse_sina_intraday_bars(resp.text, spec, period_enum, source_tz=NEW_YORK_TZ)
                     if bars:
                         return bars[-limit:]
                 elif kind == "fx":
@@ -1704,21 +2009,29 @@ class GlobalMarketService:
                     pass
         return []
 
-    async def _ensure_daily_history(self, force_refresh: bool = False) -> dict[str, list[dict[str, Any]]]:
+    async def _ensure_daily_history(
+        self,
+        force_refresh: bool = False,
+        *,
+        allow_stale: bool = False,
+    ) -> dict[str, list[dict[str, Any]]]:
         now = time.monotonic()
-        if not force_refresh and self._daily_cache and (now - self._daily_cache[0]) < self._daily_ttl:
-            return self._daily_cache[1]
+        if not force_refresh and self._daily_cache:
+            if (now - self._daily_cache[0]) < self._daily_ttl:
+                return self._daily_cache[1]
+            if allow_stale and any(bool(v) for v in self._daily_cache[1].values()):
+                self._schedule_bg_refresh(
+                    "daily",
+                    lambda: self._ensure_daily_history(force_refresh=True, allow_stale=False),
+                )
+                return self._daily_cache[1]
 
         async with self._daily_lock:
             now = time.monotonic()
             if not force_refresh and self._daily_cache and (now - self._daily_cache[0]) < self._daily_ttl:
                 return self._daily_cache[1]
 
-            client = self._external_client
-            own_client = client is None
-            if client is None:
-                client = httpx.AsyncClient(headers={"User-Agent": DEFAULT_UA}, timeout=12.0)
-
+            client = self._get_http_client()
             sem = asyncio.Semaphore(8)
             history_map: dict[str, list[dict[str, Any]]] = {}
             treasury_lock = asyncio.Lock()
@@ -1760,19 +2073,649 @@ class GlobalMarketService:
                     )
                     history_map[spec.id] = _bars_to_daily_rows(fb_bars, spec) if fb_bars else []
 
-            try:
-                await asyncio.gather(*(_fetch_one(a) for a in GLOBAL_MARKET_ASSETS))
-            finally:
-                if own_client:
-                    await client.aclose()
+            await asyncio.gather(*(_fetch_one(a) for a in GLOBAL_MARKET_ASSETS))
+
+            prev_daily = self._daily_cache[1] if self._daily_cache else {}
+            for spec in GLOBAL_MARKET_ASSETS:
+                if not history_map.get(spec.id) and prev_daily.get(spec.id):
+                    history_map[spec.id] = prev_daily[spec.id]
 
             has_any_bars = any(bool(v) for v in history_map.values())
             if has_any_bars:
                 self._daily_cache = (time.monotonic(), history_map)
+                self._schedule_persist_disk_cache()
                 return history_map
             if self._daily_cache and any(bool(v) for v in self._daily_cache[1].values()):
                 return self._daily_cache[1]
             return history_map
+
+    @staticmethod
+    def _collect_available_dates(daily_map: dict[str, list[dict[str, Any]]]) -> list[str]:
+        date_set: set[str] = set()
+        for rows in daily_map.values():
+            for r in rows:
+                date_set.add(r["date"])
+        return sorted(date_set)
+
+    @staticmethod
+    def _build_historical_items(
+        daily_map: dict[str, list[dict[str, Any]]],
+        target_date: str,
+    ) -> list[dict[str, Any]]:
+        items: list[dict[str, Any]] = []
+        for spec in GLOBAL_MARKET_ASSETS:
+            hist = daily_map.get(spec.id) or []
+            idx = -1
+            for i, r in enumerate(hist):
+                if r["date"] <= target_date:
+                    idx = i
+                else:
+                    break
+            if idx >= 0:
+                row = hist[idx]
+                spark_slice = hist[max(0, idx - 29) : idx + 1]
+                items.append(
+                    {
+                        "id": spec.id,
+                        "name": spec.name,
+                        "code": spec.code,
+                        "group": spec.group,
+                        "unit": spec.unit,
+                        "decimals": spec.decimals,
+                        "research_symbol": spec.research_symbol,
+                        "price": row["close"],
+                        "change": row["change"],
+                        "change_pct": row["change_pct"],
+                        "high": row["high"],
+                        "low": row["low"],
+                        "open": row["open"],
+                        "prev_close": row["prev_close"],
+                        "actual_date": row["date"],
+                        "sparkline": [p["close"] for p in spark_slice],
+                    }
+                )
+            else:
+                items.append(
+                    {
+                        "id": spec.id,
+                        "name": spec.name,
+                        "code": spec.code,
+                        "group": spec.group,
+                        "unit": spec.unit,
+                        "decimals": spec.decimals,
+                        "research_symbol": spec.research_symbol,
+                        "price": None,
+                        "change": None,
+                        "change_pct": None,
+                        "high": None,
+                        "low": None,
+                        "open": None,
+                        "prev_close": None,
+                        "actual_date": None,
+                        "sparkline": [],
+                    }
+                )
+        return items
+
+    @staticmethod
+    def _build_live_items(
+        live_map: dict[str, dict[str, Any]],
+        daily_map: dict[str, list[dict[str, Any]]],
+    ) -> list[dict[str, Any]]:
+        items: list[dict[str, Any]] = []
+        for spec in GLOBAL_MARKET_ASSETS:
+            hist = daily_map.get(spec.id) or []
+            q = live_map.get(spec.secid) or {}
+            price = q.get("price")
+            chg_pct = q.get("change_pct")
+            chg = q.get("change")
+            last_hist = hist[-1] if hist else None
+            if price is None and last_hist is not None:
+                price = last_hist["close"]
+                chg_pct = last_hist["change_pct"]
+                chg = last_hist["change"]
+            spark = [p["close"] for p in hist[-30:]]
+            if price is not None and (not spark or abs(spark[-1] - price) > 1e-9):
+                spark = (spark + [price])[-30:]
+            items.append(
+                {
+                    "id": spec.id,
+                    "name": spec.name,
+                    "code": spec.code,
+                    "group": spec.group,
+                    "unit": spec.unit,
+                    "decimals": spec.decimals,
+                    "research_symbol": spec.research_symbol,
+                    "price": price,
+                    "change": chg,
+                    "change_pct": chg_pct,
+                    "high": q.get("high") or (last_hist["high"] if last_hist else None),
+                    "low": q.get("low") or (last_hist["low"] if last_hist else None),
+                    "open": q.get("open") or (last_hist["open"] if last_hist else None),
+                    "prev_close": q.get("prev_close") or (last_hist["prev_close"] if last_hist else None),
+                    "actual_date": last_hist["date"] if last_hist else None,
+                    "sparkline": spark,
+                }
+            )
+        return items
+
+    @staticmethod
+    def _compute_macro_ratios(
+        items: list[dict[str, Any]],
+        *,
+        daily_map: dict[str, list[dict[str, Any]]] | None = None,
+        target_date: str | None = None,
+    ) -> list[dict[str, Any]]:
+        item_by_id = {it["id"]: it for it in items}
+        dmap = daily_map or {}
+
+        def _hist_close_on_or_before(asset_id: str, cutoff: str) -> float | None:
+            rows = dmap.get(asset_id) or []
+            picked: float | None = None
+            for r in rows:
+                d = str(r.get("date") or "")[:10]
+                if d <= cutoff:
+                    c = _safe_float(r.get("close"))
+                    if c is not None:
+                        picked = c
+                else:
+                    break
+            return picked
+
+        def _ref_week_cutoff(asset_ids: tuple[str, ...]) -> str | None:
+            ref = target_date
+            if not ref:
+                dates = [
+                    str(item_by_id[aid].get("actual_date") or "")[:10]
+                    for aid in asset_ids
+                    if aid in item_by_id and item_by_id[aid].get("actual_date")
+                ]
+                ref = max(dates) if dates else datetime.now(timezone.utc).date().isoformat()
+            try:
+                return (datetime.strptime(ref[:10], "%Y-%m-%d").date() - timedelta(days=7)).isoformat()
+            except ValueError:
+                return None
+
+        delta_label = "较上日" if target_date else "较昨"
+        macro_ratios: list[dict[str, Any]] = []
+
+        xau_it = item_by_id.get("XAU") or {}
+        xag_it = item_by_id.get("XAG") or {}
+        xau_p = xau_it.get("price")
+        xag_p = xag_it.get("price")
+        if xau_p and xag_p and xag_p > 0:
+            gsr = round(xau_p / xag_p, 2)
+            gsr_status = "白银偏低估/偏避险" if gsr >= 85 else ("白银强势/牛市高潮" if gsr <= 65 else "历史中性区间")
+            gsr_card: dict[str, Any] = {
+                "id": "GOLD_SILVER_RATIO",
+                "badge": "AU/AG",
+                "title": "金银比 (伦敦金 ÷ 伦敦银)",
+                "value": f"{gsr:.1f}",
+                "status": gsr_status,
+                "detail": f"金 {xau_p:.0f} / 银 {xag_p:.2f} · 历史中枢 65~80",
+            }
+            prev_xau = xau_it.get("prev_close")
+            prev_xag = xag_it.get("prev_close")
+            if prev_xau and prev_xag and prev_xag > 0:
+                prev_gsr = round(prev_xau / prev_xag, 2)
+                d_gsr = round(gsr - prev_gsr, 1)
+                gsr_card["delta"] = d_gsr
+                gsr_card["delta_label"] = delta_label
+                gsr_card["delta_text"] = "持平" if abs(d_gsr) < 0.05 else f"{d_gsr:+.1f}"
+                gsr_card["prev_value"] = f"{prev_gsr:.1f}"
+            week_cutoff = _ref_week_cutoff(("XAU", "XAG"))
+            if week_cutoff and dmap:
+                w_xau = _hist_close_on_or_before("XAU", week_cutoff)
+                w_xag = _hist_close_on_or_before("XAG", week_cutoff)
+                if w_xau and w_xag and w_xag > 0:
+                    w_gsr = round(w_xau / w_xag, 2)
+                    wd = round(gsr - w_gsr, 1)
+                    gsr_card["week_delta"] = wd
+                    gsr_card["week_delta_text"] = "持平" if abs(wd) < 0.05 else f"{wd:+.1f}"
+            macro_ratios.append(gsr_card)
+
+        us10_it = item_by_id.get("US10Y") or {}
+        cn10_it = item_by_id.get("CN10Y") or {}
+        us10_p = us10_it.get("price")
+        cn10_p = cn10_it.get("price")
+        if us10_p is not None and cn10_p is not None:
+            spread = round(us10_p - cn10_p, 3)
+            spread_status = "美债显著高息" if spread >= 2.5 else ("利差收窄利好人民币" if spread <= 1.2 else "中高位利差")
+            spread_card: dict[str, Any] = {
+                "id": "US_CN_SPREAD",
+                "badge": "10Y",
+                "title": "中美 10 年期国债利差",
+                "value": f"{spread:+.2f}%",
+                "status": spread_status,
+                "detail": f"美债 {us10_p:.2f}% − 中债 {cn10_p:.2f}%",
+            }
+            prev_us10 = us10_it.get("prev_close")
+            prev_cn10 = cn10_it.get("prev_close")
+            if prev_us10 is not None and prev_cn10 is not None:
+                prev_spread = round(prev_us10 - prev_cn10, 3)
+                d_bp = round((spread - prev_spread) * 100.0)
+                spread_card["delta"] = d_bp
+                spread_card["delta_label"] = delta_label
+                spread_card["delta_text"] = "持平" if d_bp == 0 else f"{d_bp:+d}bp"
+                spread_card["prev_value"] = f"{prev_spread:+.2f}%"
+            week_cutoff = _ref_week_cutoff(("US10Y", "CN10Y"))
+            if week_cutoff and dmap:
+                w_us10 = _hist_close_on_or_before("US10Y", week_cutoff)
+                w_cn10 = _hist_close_on_or_before("CN10Y", week_cutoff)
+                if w_us10 is not None and w_cn10 is not None:
+                    w_spread = round(w_us10 - w_cn10, 3)
+                    w_bp = round((spread - w_spread) * 100.0)
+                    spread_card["week_delta"] = w_bp
+                    spread_card["week_delta_text"] = "持平" if w_bp == 0 else f"{w_bp:+d}bp"
+            macro_ratios.append(spread_card)
+        return macro_ratios
+
+    @staticmethod
+    def _build_historical_sentiment_gauges(
+        sent_hist: dict[str, list[dict[str, Any]]],
+        target_date: str,
+    ) -> list[dict[str, Any]]:
+        sentiment_gauges: list[dict[str, Any]] = []
+        for gid, badge, title in (
+            ("CNN_FNG", "US", "CNN 美股恐慌与贪婪"),
+            ("CRYPTO_FNG", "BTC", "加密市场恐慌与贪婪"),
+        ):
+            pts = [p for p in (sent_hist.get(gid) or []) if p["date"] <= target_date]
+            if pts:
+                last_pt = pts[-1]
+                cur_score = float(last_pt["score"])
+                prev_pt = pts[-2] if len(pts) >= 2 else None
+                week_pt: dict[str, Any] | None = None
+                try:
+                    w_cutoff = (
+                        datetime.strptime(str(last_pt["date"])[:10], "%Y-%m-%d").date()
+                        - timedelta(days=7)
+                    ).isoformat()
+                    for p in reversed(pts[:-1]):
+                        if str(p["date"])[:10] <= w_cutoff:
+                            week_pt = p
+                            break
+                except ValueError:
+                    week_pt = None
+                gauge: dict[str, Any] = {
+                    "id": gid,
+                    "badge": badge,
+                    "title": title,
+                    "score": last_pt["score"],
+                    "max_score": 100,
+                    "status": last_pt["status"],
+                    "detail": f"截至 {last_pt['date']} 历史读数",
+                    "delta_label": "较上日",
+                }
+                if prev_pt is not None:
+                    prev_s = float(prev_pt["score"])
+                    gauge["prev_score"] = round(prev_s, 1)
+                    gauge["delta"] = round(cur_score - prev_s, 1)
+                if week_pt is not None:
+                    week_s = float(week_pt["score"])
+                    gauge["week_score"] = round(week_s, 1)
+                    gauge["week_delta"] = round(cur_score - week_s, 1)
+                sentiment_gauges.append(gauge)
+        return sentiment_gauges
+
+    @staticmethod
+    def _build_macro_economy_cards(
+        macro_bundle: dict[str, list[dict[str, Any]]],
+        target_date: str | None,
+    ) -> list[dict[str, Any]]:
+        def _latest_pair(
+            key: str, required_field: str | None = None
+        ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+            pts = macro_bundle.get(key) or []
+            matched = [
+                p
+                for p in pts
+                if (not target_date or p["date"] <= target_date)
+                and (required_field is None or p.get(required_field) is not None)
+            ]
+            if not matched:
+                return None, None
+            return matched[-1], (matched[-2] if len(matched) >= 2 else None)
+
+        def _attach_pct_delta(
+            card: dict[str, Any],
+            cur_val: float,
+            prev_pt: dict[str, Any] | None,
+            field: str,
+            *,
+            label: str = "较上月",
+            unit: str = "%",
+            decimals: int = 1,
+        ) -> dict[str, Any]:
+            if prev_pt is None or prev_pt.get(field) is None:
+                return card
+            prev_val = float(prev_pt[field])
+            diff = round(cur_val - prev_val, decimals + 1)
+            eps = 0.05 if decimals <= 1 else 0.005
+            card["delta"] = round(diff, decimals)
+            card["delta_label"] = label
+            card["delta_text"] = "持平" if abs(diff) < eps else f"{diff:+.{decimals}f}{unit}"
+            card["prev_value"] = f"{prev_val:.{decimals}f}{unit}"
+            return card
+
+        macro_economy: list[dict[str, Any]] = []
+
+        # 1. US CPI YoY
+        p_uscpi, prev_uscpi = _latest_pair("US_CPI", "cpi")
+        if p_uscpi:
+            v = float(p_uscpi["cpi"])
+            core = p_uscpi.get("core_cpi")
+            st = "通胀偏高 (>3%)" if v >= 3.0 else ("温和高于目标" if v > 2.2 else "接近 2% 目标")
+            detail = f"核心 {float(core):.1f}% · {p_uscpi['month']} · 目标 2.0%" if core is not None else f"{p_uscpi['month']} · 目标 2.0%"
+            macro_economy.append(
+                _attach_pct_delta(
+                    {"id": "US_CPI", "badge": "US CPI", "title": "美国 CPI 同比 (美元通胀)", "value": f"{v:.1f}%", "status": st, "detail": detail},
+                    v,
+                    prev_uscpi,
+                    "cpi",
+                )
+            )
+
+        # 2. US PPI (Core YoY + MoM + Core PPI - Core CPI scissors)
+        p_usppi, prev_usppi = _latest_pair("US_PPI", "ppi_yoy")
+        if p_usppi:
+            v = float(p_usppi["ppi_yoy"])
+            mom = p_usppi.get("ppi_mom")
+            sc = p_usppi.get("scissors")
+            if sc is None:
+                p_usppi_sc, _ = _latest_pair("US_PPI", "scissors")
+                if p_usppi_sc is not None:
+                    sc = p_usppi_sc.get("scissors")
+            st = "上游通胀高企" if v >= 3.0 else ("温和上行" if v > 0 else "生产端通缩")
+            detail_parts: list[str] = []
+            if sc is not None:
+                detail_parts.append(f"PPI−CPI {float(sc):+.1f}%")
+            if mom is not None:
+                detail_parts.append(f"环比 {float(mom):+.1f}%")
+            detail_parts.append(str(p_usppi["month"]))
+            macro_economy.append(
+                _attach_pct_delta(
+                    {"id": "US_PPI", "badge": "US PPI", "title": "美国核心 PPI 同比", "value": f"{v:.1f}%", "status": st, "detail": " · ".join(detail_parts)},
+                    v,
+                    prev_usppi,
+                    "ppi_yoy",
+                )
+            )
+
+        # 3. CN CPI YoY
+        p_cncpi, prev_cncpi = _latest_pair("CN_CPI", "cpi")
+        if p_cncpi:
+            v = float(p_cncpi["cpi"])
+            mom = p_cncpi.get("mom")
+            st = "通胀偏热" if v >= 3.0 else ("温和通胀" if v >= 1.0 else ("低通胀区间" if v >= 0 else "通缩压力"))
+            detail = f"环比 {float(mom):+.1f}% · {p_cncpi['month']}" if mom is not None else str(p_cncpi["month"])
+            macro_economy.append(
+                _attach_pct_delta(
+                    {"id": "CN_CPI", "badge": "CN CPI", "title": "中国 CPI 同比", "value": f"{v:.1f}%", "status": st, "detail": detail},
+                    v,
+                    prev_cncpi,
+                    "cpi",
+                )
+            )
+
+        # 4. CN PPI YoY
+        p_cnppi, prev_cnppi = _latest_pair("CN_PPI", "ppi")
+        if p_cnppi:
+            v = float(p_cnppi["ppi"])
+            sc = p_cnppi.get("scissors")
+            st = "上游涨价景气" if v >= 3.0 else ("温和扩张" if v > 0 else "工业品通缩")
+            detail = f"PPI−CPI {float(sc):+.1f}% · {p_cnppi['month']}" if sc is not None else str(p_cnppi["month"])
+            macro_economy.append(
+                _attach_pct_delta(
+                    {"id": "CN_PPI", "badge": "CN PPI", "title": "中国 PPI 同比", "value": f"{v:.1f}%", "status": st, "detail": detail},
+                    v,
+                    prev_cnppi,
+                    "ppi",
+                )
+            )
+
+        # 5. US Fed Funds Target Rate
+        p_fed, prev_fed = _latest_pair("US_FED_RATE", "upper")
+        if p_fed:
+            up = float(p_fed["upper"])
+            lo = float(p_fed["lower"])
+            st = "高利率紧缩区" if up >= 4.5 else ("中性偏紧区" if up >= 3.0 else "宽松低利率区")
+            fed_card: dict[str, Any] = {
+                "id": "US_FED_RATE",
+                "badge": "FED",
+                "title": "美联储联邦基金目标利率",
+                "value": f"{lo:.2f}~{up:.2f}%",
+                "status": st,
+                "detail": f"上限 {up:.2f}% · {p_fed['month']}",
+            }
+            if prev_fed is not None and prev_fed.get("upper") is not None:
+                prev_up = float(prev_fed["upper"])
+                prev_lo = float(prev_fed.get("lower", max(0.0, prev_up - 0.25)))
+                bp = round((up - prev_up) * 100.0)
+                fed_card["delta"] = bp
+                fed_card["delta_label"] = "较上期"
+                fed_card["delta_text"] = "维持不变" if bp == 0 else f"{bp:+d}bp"
+                fed_card["prev_value"] = f"{prev_lo:.2f}~{prev_up:.2f}%"
+            macro_economy.append(fed_card)
+
+        # 6. CN M2 / M1 Money Supply
+        p_m2, prev_m2 = _latest_pair("CN_M2", "m2")
+        if p_m2:
+            m2_v = float(p_m2["m2"])
+            m1_v = p_m2.get("m1")
+            sc = p_m2.get("scissors")
+            st = "资金活化走强" if (sc is not None and float(sc) >= 0) else ("剪刀差收敛" if (sc is not None and float(sc) >= -3.0) else "资金偏定期化")
+            detail = f"M1 {float(m1_v):.1f}% · M1−M2 {float(sc):+.1f}% · {p_m2['month']}" if (m1_v is not None and sc is not None) else str(p_m2["month"])
+            macro_economy.append(
+                _attach_pct_delta(
+                    {"id": "CN_M2", "badge": "CN M2", "title": "中国 M2 / M1 货币增速", "value": f"{m2_v:.1f}%", "status": st, "detail": detail},
+                    m2_v,
+                    prev_m2,
+                    "m2",
+                )
+            )
+
+        # 7. CN PMI (Mfg + Non-Mfg)
+        p_cnpmi, prev_cnpmi = _latest_pair("CN_PMI", "mfg")
+        if p_cnpmi:
+            mfg = float(p_cnpmi["mfg"])
+            svc = p_cnpmi.get("svc")
+            st = "扩张区间 (>50)" if mfg >= 50.0 else "收缩区间 (<50)"
+            detail = f"非制造业 {float(svc):.1f} · {p_cnpmi['month']} · 荣枯线 50" if svc is not None else f"{p_cnpmi['month']} · 荣枯线 50"
+            macro_economy.append(
+                _attach_pct_delta(
+                    {"id": "CN_PMI", "badge": "CN PMI", "title": "中国制造业 PMI", "value": f"{mfg:.1f}", "status": st, "detail": detail},
+                    mfg,
+                    prev_cnpmi,
+                    "mfg",
+                    unit="",
+                )
+            )
+
+        # 8. US ISM PMI (Mfg + Services)
+        p_uspmi, prev_uspmi = _latest_pair("US_PMI", "mfg")
+        if p_uspmi:
+            mfg = float(p_uspmi["mfg"])
+            svc = p_uspmi.get("svc")
+            st = "强劲扩张 (>52)" if mfg >= 52.0 else ("温和扩张 (≥50)" if mfg >= 50.0 else "收缩区间 (<50)")
+            detail = f"服务业 {float(svc):.1f} · {p_uspmi['month']} · 荣枯线 50" if svc is not None else f"{p_uspmi['month']} · 荣枯线 50"
+            macro_economy.append(
+                _attach_pct_delta(
+                    {"id": "US_PMI", "badge": "US PMI", "title": "美国 ISM 制造业 PMI", "value": f"{mfg:.1f}", "status": st, "detail": detail},
+                    mfg,
+                    prev_uspmi,
+                    "mfg",
+                    unit="",
+                )
+            )
+
+        return macro_economy
+
+    async def get_quotes_snapshot(
+        self,
+        *,
+        force_refresh: bool = False,
+    ) -> dict[str, Any]:
+        """Fast path: fetch ONLY live quotes + derived macro ratios (never waits for 34-asset daily history or slow macro feeds)."""
+        now = time.monotonic()
+        was_stale = bool(
+            not force_refresh
+            and self._quote_cache
+            and self._quote_cache[1]
+            and (now - self._quote_cache[0]) >= self._quote_ttl
+        )
+        live_err: Exception | None = None
+        try:
+            live_map = await self._fetch_live_quotes(
+                force_refresh=force_refresh,
+                allow_stale=not force_refresh,
+            )
+        except Exception as exc:
+            live_err = exc
+            live_map = {}
+
+        # Reuse already-cached daily history (0ms, zero network) if present for sparklines & fallback close
+        cached_daily = self._daily_cache[1] if self._daily_cache else {}
+        warning: str | None = None
+        if live_err is not None:
+            if not any(bool(rows) for rows in cached_daily.values()):
+                raise live_err
+            warning = f"实时行情源暂时受限，当前已降级展示最近收盘数据（{live_err}）"
+        elif self._last_quote_source == "stale_cache":
+            warning = "实时行情源暂时受限，当前展示最近一次成功缓存的快照"
+
+        items = self._build_live_items(live_map, cached_daily)
+        has_sparklines = any(len(it["sparkline"]) >= 2 for it in items)
+        return {
+            "as_of": None,
+            "is_historical": False,
+            "fetched_at": datetime.now(timezone.utc).isoformat(),
+            "quote_source": self._last_quote_source,
+            "warning": warning,
+            "stale": was_stale,
+            "has_sparklines": has_sparklines,
+            "groups": list(GLOBAL_MARKET_GROUPS),
+            "items": items,
+            "macro_ratios": self._compute_macro_ratios(items, daily_map=cached_daily),
+        }
+
+    async def get_timeline_snapshot(
+        self,
+        *,
+        as_of: str | None = None,
+        force_refresh: bool = False,
+    ) -> dict[str, Any]:
+        """Return timeline dates + 30-day sparklines (live mode) or historical `as_of` snapshot items & ratios."""
+        target_date = as_of.strip()[:10] if as_of and as_of.strip() else None
+        now = time.monotonic()
+        was_stale = bool(
+            not force_refresh
+            and self._daily_cache
+            and any(bool(v) for v in self._daily_cache[1].values())
+            and (now - self._daily_cache[0]) >= self._daily_ttl
+        )
+        daily_map = await self._ensure_daily_history(
+            force_refresh=force_refresh,
+            allow_stale=not force_refresh,
+        )
+        available_dates = self._collect_available_dates(daily_map)
+
+        if target_date:
+            items = self._build_historical_items(daily_map, target_date)
+            return {
+                "as_of": target_date,
+                "is_historical": True,
+                "fetched_at": datetime.now(timezone.utc).isoformat(),
+                "stale": was_stale,
+                "groups": list(GLOBAL_MARKET_GROUPS),
+                "available_dates": available_dates,
+                "items": items,
+                "macro_ratios": self._compute_macro_ratios(items, daily_map=daily_map, target_date=target_date),
+                "sparklines": {it["id"]: it["sparkline"] for it in items},
+                "latest_dates": {it["id"]: it["actual_date"] for it in items},
+            }
+
+        sparklines: dict[str, list[float]] = {}
+        latest_dates: dict[str, str | None] = {}
+        fallback_quotes: dict[str, dict[str, Any]] = {}
+        for spec in GLOBAL_MARKET_ASSETS:
+            hist = daily_map.get(spec.id) or []
+            sparklines[spec.id] = [p["close"] for p in hist[-30:]]
+            last_hist = hist[-1] if hist else None
+            latest_dates[spec.id] = last_hist["date"] if last_hist else None
+            if last_hist is not None:
+                fallback_quotes[spec.id] = {
+                    "price": last_hist["close"],
+                    "change": last_hist["change"],
+                    "change_pct": last_hist["change_pct"],
+                    "high": last_hist["high"],
+                    "low": last_hist["low"],
+                    "open": last_hist["open"],
+                    "prev_close": last_hist["prev_close"],
+                    "actual_date": last_hist["date"],
+                }
+
+        cached_live = self._quote_cache[1] if self._quote_cache else {}
+        live_items_for_ratios = self._build_live_items(cached_live, daily_map)
+        return {
+            "as_of": None,
+            "is_historical": False,
+            "fetched_at": datetime.now(timezone.utc).isoformat(),
+            "stale": was_stale,
+            "groups": list(GLOBAL_MARKET_GROUPS),
+            "available_dates": available_dates,
+            "sparklines": sparklines,
+            "latest_dates": latest_dates,
+            "fallback_quotes": fallback_quotes,
+            "macro_ratios": self._compute_macro_ratios(live_items_for_ratios, daily_map=daily_map),
+        }
+
+    async def get_macro_snapshot(
+        self,
+        *,
+        as_of: str | None = None,
+        force_refresh: bool = False,
+        market_temperatures: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Return market temperatures + CNN/Crypto Fear & Greed + 8 CN/US macro economy cards independently."""
+        target_date = as_of.strip()[:10] if as_of and as_of.strip() else None
+        now = time.monotonic()
+        sent_stale = bool(
+            not force_refresh
+            and self._sentiment_cache
+            and (now - self._sentiment_cache[0]) >= self._sentiment_ttl
+        )
+        macro_stale = bool(
+            not force_refresh
+            and self._macro_econ_cache
+            and (now - self._macro_econ_cache[0]) >= self._macro_econ_cache[1]
+        )
+
+        if target_date:
+            (_, sent_hist), macro_bundle = await asyncio.gather(
+                self._fetch_sentiment_bundle(force_refresh=False, allow_stale=True),
+                self._fetch_macro_economy_bundle(force_refresh=False, allow_stale=True),
+            )
+            sentiment_gauges = self._build_historical_sentiment_gauges(sent_hist, target_date)
+        else:
+            force_refresh_macro = force_refresh and not self._is_macro_econ_cache_complete()
+            (sentiment_gauges, _), macro_bundle = await asyncio.gather(
+                self._fetch_sentiment_bundle(force_refresh=force_refresh, allow_stale=not force_refresh),
+                self._fetch_macro_economy_bundle(
+                    force_refresh=force_refresh_macro,
+                    allow_stale=not force_refresh_macro,
+                ),
+            )
+
+        return {
+            "as_of": target_date,
+            "is_historical": target_date is not None,
+            "fetched_at": datetime.now(timezone.utc).isoformat(),
+            "stale": sent_stale or macro_stale,
+            "market_temperatures": market_temperatures or {},
+            "sentiment_gauges": sentiment_gauges,
+            "macro_economy": self._build_macro_economy_cards(macro_bundle, target_date),
+        }
 
     async def get_snapshot(
         self,
@@ -1787,30 +2730,12 @@ class GlobalMarketService:
         snapshot_warning: str | None = None
         if target_date:
             daily_map, (_, sent_hist), macro_bundle = await asyncio.gather(
-                self._ensure_daily_history(force_refresh=force_refresh),
-                self._fetch_sentiment_bundle(force_refresh=False),
-                self._fetch_macro_economy_bundle(force_refresh=False),
+                self._ensure_daily_history(force_refresh=force_refresh, allow_stale=not force_refresh),
+                self._fetch_sentiment_bundle(force_refresh=False, allow_stale=True),
+                self._fetch_macro_economy_bundle(force_refresh=False, allow_stale=True),
             )
             live_map: dict[str, dict[str, Any]] = {}
-            sentiment_gauges: list[dict[str, Any]] = []
-            for gid, badge, title in (
-                ("CNN_FNG", "US", "CNN 美股恐慌与贪婪"),
-                ("CRYPTO_FNG", "BTC", "加密市场恐慌与贪婪"),
-            ):
-                pts = [p for p in (sent_hist.get(gid) or []) if p["date"] <= target_date]
-                if pts:
-                    last_pt = pts[-1]
-                    sentiment_gauges.append(
-                        {
-                            "id": gid,
-                            "badge": badge,
-                            "title": title,
-                            "score": last_pt["score"],
-                            "max_score": 100,
-                            "status": last_pt["status"],
-                            "detail": f"截至 {last_pt['date']} 历史读数",
-                        }
-                    )
+            sentiment_gauges = self._build_historical_sentiment_gauges(sent_hist, target_date)
         else:
             # Run all 4 concurrently while isolating live-quote failures so partial/daily/macro data can degrade gracefully.
             live_err: Exception | None = None
@@ -1818,7 +2743,10 @@ class GlobalMarketService:
             async def _safe_live() -> dict[str, dict[str, Any]]:
                 nonlocal live_err
                 try:
-                    return await self._fetch_live_quotes(force_refresh=force_refresh)
+                    return await self._fetch_live_quotes(
+                        force_refresh=force_refresh,
+                        allow_stale=not force_refresh,
+                    )
                 except Exception as exc:
                     live_err = exc
                     return {}
@@ -1826,9 +2754,12 @@ class GlobalMarketService:
             force_refresh_macro = force_refresh and not self._is_macro_econ_cache_complete()
             live_map, daily_map, (sentiment_gauges, _), macro_bundle = await asyncio.gather(
                 _safe_live(),
-                self._ensure_daily_history(force_refresh=False),
-                self._fetch_sentiment_bundle(force_refresh=force_refresh),
-                self._fetch_macro_economy_bundle(force_refresh=force_refresh_macro),
+                self._ensure_daily_history(force_refresh=False, allow_stale=True),
+                self._fetch_sentiment_bundle(force_refresh=force_refresh, allow_stale=not force_refresh),
+                self._fetch_macro_economy_bundle(
+                    force_refresh=force_refresh_macro,
+                    allow_stale=not force_refresh_macro,
+                ),
             )
             if live_err is not None:
                 has_fallback_data = (
@@ -1843,230 +2774,14 @@ class GlobalMarketService:
             elif self._last_quote_source == "stale_cache":
                 snapshot_warning = "实时行情源暂时受限，当前展示最近一次成功缓存的快照"
 
-        # Collect sorted timeline dates across all assets (for the interactive history scrubber)
-        date_set: set[str] = set()
-        for rows in daily_map.values():
-            for r in rows:
-                date_set.add(r["date"])
-        available_dates = sorted(date_set)
-
-        items: list[dict[str, Any]] = []
-        for spec in GLOBAL_MARKET_ASSETS:
-            hist = daily_map.get(spec.id) or []
-            if target_date:
-                # Find latest bar <= target_date
-                idx = -1
-                for i, r in enumerate(hist):
-                    if r["date"] <= target_date:
-                        idx = i
-                    else:
-                        break
-                if idx >= 0:
-                    row = hist[idx]
-                    spark_slice = hist[max(0, idx - 29) : idx + 1]
-                    items.append(
-                        {
-                            "id": spec.id,
-                            "name": spec.name,
-                            "code": spec.code,
-                            "group": spec.group,
-                            "unit": spec.unit,
-                            "decimals": spec.decimals,
-                            "research_symbol": spec.research_symbol,
-                            "price": row["close"],
-                            "change": row["change"],
-                            "change_pct": row["change_pct"],
-                            "high": row["high"],
-                            "low": row["low"],
-                            "open": row["open"],
-                            "prev_close": row["prev_close"],
-                            "actual_date": row["date"],
-                            "sparkline": [p["close"] for p in spark_slice],
-                        }
-                    )
-                else:
-                    items.append(
-                        {
-                            "id": spec.id,
-                            "name": spec.name,
-                            "code": spec.code,
-                            "group": spec.group,
-                            "unit": spec.unit,
-                            "decimals": spec.decimals,
-                            "research_symbol": spec.research_symbol,
-                            "price": None,
-                            "change": None,
-                            "change_pct": None,
-                            "high": None,
-                            "low": None,
-                            "open": None,
-                            "prev_close": None,
-                            "actual_date": None,
-                            "sparkline": [],
-                        }
-                    )
-            else:
-                q = live_map.get(spec.secid) or {}
-                price = q.get("price")
-                chg_pct = q.get("change_pct")
-                chg = q.get("change")
-                last_hist = hist[-1] if hist else None
-                if price is None and last_hist is not None:
-                    price = last_hist["close"]
-                    chg_pct = last_hist["change_pct"]
-                    chg = last_hist["change"]
-                spark = [p["close"] for p in hist[-30:]]
-                if price is not None and (not spark or abs(spark[-1] - price) > 1e-9):
-                    spark = (spark + [price])[-30:]
-                items.append(
-                    {
-                        "id": spec.id,
-                        "name": spec.name,
-                        "code": spec.code,
-                        "group": spec.group,
-                        "unit": spec.unit,
-                        "decimals": spec.decimals,
-                        "research_symbol": spec.research_symbol,
-                        "price": price,
-                        "change": chg,
-                        "change_pct": chg_pct,
-                        "high": q.get("high") or (last_hist["high"] if last_hist else None),
-                        "low": q.get("low") or (last_hist["low"] if last_hist else None),
-                        "open": q.get("open") or (last_hist["open"] if last_hist else None),
-                        "prev_close": q.get("prev_close") or (last_hist["prev_close"] if last_hist else None),
-                        "actual_date": last_hist["date"] if last_hist else None,
-                        "sparkline": spark,
-                    }
-                )
-
-        # Compute derived macro structure ratios (updates seamlessly with timeline `as_of` too!)
-        price_by_id = {it["id"]: it["price"] for it in items}
-        macro_ratios: list[dict[str, Any]] = []
-        xau_p = price_by_id.get("XAU")
-        xag_p = price_by_id.get("XAG")
-        if xau_p and xag_p and xag_p > 0:
-            gsr = round(xau_p / xag_p, 2)
-            gsr_status = "白银偏低估/偏避险" if gsr >= 85 else ("白银强势/牛市高潮" if gsr <= 65 else "历史中性区间")
-            macro_ratios.append(
-                {
-                    "id": "GOLD_SILVER_RATIO",
-                    "badge": "AU/AG",
-                    "title": "金银比 (伦敦金 ÷ 伦敦银)",
-                    "value": f"{gsr:.1f}",
-                    "status": gsr_status,
-                    "detail": f"金 {xau_p:.0f} / 银 {xag_p:.2f} · 历史中枢 65~80",
-                }
-            )
-        us10_p = price_by_id.get("US10Y")
-        cn10_p = price_by_id.get("CN10Y")
-        if us10_p is not None and cn10_p is not None:
-            spread = round(us10_p - cn10_p, 3)
-            spread_status = "美债显著高息" if spread >= 2.5 else ("利差收窄利好人民币" if spread <= 1.2 else "中高位利差")
-            macro_ratios.append(
-                {
-                    "id": "US_CN_SPREAD",
-                    "badge": "10Y",
-                    "title": "中美 10 年期国债利差",
-                    "value": f"{spread:+.2f}%",
-                    "status": spread_status,
-                    "detail": f"美债 {us10_p:.2f}% − 中债 {cn10_p:.2f}%",
-                }
-            )
-
-        # Build the 8 core CN & US Macro Economy cards (all replay historically with `as_of`!)
-        def _latest_pt(key: str, required_field: str | None = None) -> dict[str, Any] | None:
-            pts = macro_bundle.get(key) or []
-            matched = [
-                p
-                for p in pts
-                if (not target_date or p["date"] <= target_date)
-                and (required_field is None or p.get(required_field) is not None)
-            ]
-            return matched[-1] if matched else None
-
-        macro_economy: list[dict[str, Any]] = []
-
-        # 1. US CPI YoY
-        p_uscpi = _latest_pt("US_CPI", "cpi")
-        if p_uscpi:
-            v = float(p_uscpi["cpi"])
-            core = p_uscpi.get("core_cpi")
-            st = "通胀偏高 (>3%)" if v >= 3.0 else ("温和高于目标" if v > 2.2 else "接近 2% 目标")
-            detail = f"核心 {float(core):.1f}% · {p_uscpi['month']} · 目标 2.0%" if core is not None else f"{p_uscpi['month']} · 目标 2.0%"
-            macro_economy.append({"id": "US_CPI", "badge": "US CPI", "title": "美国 CPI 同比 (美元通胀)", "value": f"{v:.1f}%", "status": st, "detail": detail})
-
-        # 2. US PPI (Core YoY + MoM + Core PPI - Core CPI scissors)
-        p_usppi = _latest_pt("US_PPI", "ppi_yoy")
-        if p_usppi:
-            v = float(p_usppi["ppi_yoy"])
-            mom = p_usppi.get("ppi_mom")
-            sc = p_usppi.get("scissors")
-            if sc is None:
-                p_usppi_sc = _latest_pt("US_PPI", "scissors")
-                if p_usppi_sc is not None:
-                    sc = p_usppi_sc.get("scissors")
-            st = "上游通胀高企" if v >= 3.0 else ("温和上行" if v > 0 else "生产端通缩")
-            detail_parts: list[str] = []
-            if sc is not None:
-                detail_parts.append(f"PPI−CPI {float(sc):+.1f}%")
-            if mom is not None:
-                detail_parts.append(f"环比 {float(mom):+.1f}%")
-            detail_parts.append(str(p_usppi["month"]))
-            macro_economy.append({"id": "US_PPI", "badge": "US PPI", "title": "美国核心 PPI 同比", "value": f"{v:.1f}%", "status": st, "detail": " · ".join(detail_parts)})
-
-        # 3. CN CPI YoY
-        p_cncpi = _latest_pt("CN_CPI", "cpi")
-        if p_cncpi:
-            v = float(p_cncpi["cpi"])
-            mom = p_cncpi.get("mom")
-            st = "通胀偏热" if v >= 3.0 else ("温和通胀" if v >= 1.0 else ("低通胀区间" if v >= 0 else "通缩压力"))
-            detail = f"环比 {float(mom):+.1f}% · {p_cncpi['month']}" if mom is not None else str(p_cncpi["month"])
-            macro_economy.append({"id": "CN_CPI", "badge": "CN CPI", "title": "中国 CPI 同比", "value": f"{v:.1f}%", "status": st, "detail": detail})
-
-        # 4. CN PPI YoY
-        p_cnppi = _latest_pt("CN_PPI", "ppi")
-        if p_cnppi:
-            v = float(p_cnppi["ppi"])
-            sc = p_cnppi.get("scissors")
-            st = "上游涨价景气" if v >= 3.0 else ("温和扩张" if v > 0 else "工业品通缩")
-            detail = f"PPI−CPI {float(sc):+.1f}% · {p_cnppi['month']}" if sc is not None else str(p_cnppi["month"])
-            macro_economy.append({"id": "CN_PPI", "badge": "CN PPI", "title": "中国 PPI 同比", "value": f"{v:.1f}%", "status": st, "detail": detail})
-
-        # 5. US Fed Funds Target Rate
-        p_fed = _latest_pt("US_FED_RATE", "upper")
-        if p_fed:
-            up = float(p_fed["upper"])
-            lo = float(p_fed["lower"])
-            st = "高利率紧缩区" if up >= 4.5 else ("中性偏紧区" if up >= 3.0 else "宽松低利率区")
-            macro_economy.append({"id": "US_FED_RATE", "badge": "FED", "title": "美联储联邦基金目标利率", "value": f"{lo:.2f}~{up:.2f}%", "status": st, "detail": f"上限 {up:.2f}% · {p_fed['month']}"})
-
-        # 6. CN M2 / M1 Money Supply
-        p_m2 = _latest_pt("CN_M2", "m2")
-        if p_m2:
-            m2_v = float(p_m2["m2"])
-            m1_v = p_m2.get("m1")
-            sc = p_m2.get("scissors")
-            st = "资金活化走强" if (sc is not None and float(sc) >= 0) else ("剪刀差收敛" if (sc is not None and float(sc) >= -3.0) else "资金偏定期化")
-            detail = f"M1 {float(m1_v):.1f}% · M1−M2 {float(sc):+.1f}% · {p_m2['month']}" if (m1_v is not None and sc is not None) else str(p_m2["month"])
-            macro_economy.append({"id": "CN_M2", "badge": "CN M2", "title": "中国 M2 / M1 货币增速", "value": f"{m2_v:.1f}%", "status": st, "detail": detail})
-
-        # 7. CN PMI (Mfg + Non-Mfg)
-        p_cnpmi = _latest_pt("CN_PMI", "mfg")
-        if p_cnpmi:
-            mfg = float(p_cnpmi["mfg"])
-            svc = p_cnpmi.get("svc")
-            st = "扩张区间 (>50)" if mfg >= 50.0 else "收缩区间 (<50)"
-            detail = f"非制造业 {float(svc):.1f} · {p_cnpmi['month']} · 荣枯线 50" if svc is not None else f"{p_cnpmi['month']} · 荣枯线 50"
-            macro_economy.append({"id": "CN_PMI", "badge": "CN PMI", "title": "中国制造业 PMI", "value": f"{mfg:.1f}", "status": st, "detail": detail})
-
-        # 8. US ISM PMI (Mfg + Services)
-        p_uspmi = _latest_pt("US_PMI", "mfg")
-        if p_uspmi:
-            mfg = float(p_uspmi["mfg"])
-            svc = p_uspmi.get("svc")
-            st = "强劲扩张 (>52)" if mfg >= 52.0 else ("温和扩张 (≥50)" if mfg >= 50.0 else "收缩区间 (<50)")
-            detail = f"服务业 {float(svc):.1f} · {p_uspmi['month']} · 荣枯线 50" if svc is not None else f"{p_uspmi['month']} · 荣枯线 50"
-            macro_economy.append({"id": "US_PMI", "badge": "US PMI", "title": "美国 ISM 制造业 PMI", "value": f"{mfg:.1f}", "status": st, "detail": detail})
+        available_dates = self._collect_available_dates(daily_map)
+        items = (
+            self._build_historical_items(daily_map, target_date)
+            if target_date
+            else self._build_live_items(live_map, daily_map)
+        )
+        macro_ratios = self._compute_macro_ratios(items, daily_map=daily_map, target_date=target_date)
+        macro_economy = self._build_macro_economy_cards(macro_bundle, target_date)
 
         return {
             "as_of": target_date,
@@ -2113,43 +2828,36 @@ class GlobalMarketService:
                 bars = cached_bars
 
         if bars is None:
-            client = self._external_client
-            own_client = client is None
-            if client is None:
-                client = httpx.AsyncClient(headers={"User-Agent": DEFAULT_UA}, timeout=12.0)
+            client = self._get_http_client()
             primary_exc: Exception | None = None
-            try:
-                if time.monotonic() >= self._eastmoney_kline_blocked_until:
-                    try:
-                        raw_rows = await self._fetch_raw_kline(client, spec, klt=klt, limit=default_limit)
-                        bars = _parse_eastmoney_kline_rows(raw_rows, spec, period_enum)
-                    except Exception as exc:
-                        primary_exc = exc
-                        if _is_eastmoney_block_error(exc):
-                            self._eastmoney_kline_blocked_until = time.monotonic() + self._cooldown_seconds
+            if time.monotonic() >= self._eastmoney_kline_blocked_until:
+                try:
+                    raw_rows = await self._fetch_raw_kline(client, spec, klt=klt, limit=default_limit)
+                    bars = _parse_eastmoney_kline_rows(raw_rows, spec, period_enum)
+                except Exception as exc:
+                    primary_exc = exc
+                    if _is_eastmoney_block_error(exc):
+                        self._eastmoney_kline_blocked_until = time.monotonic() + self._cooldown_seconds
 
-                if not bars:
-                    fb_bars = await self._fetch_fallback_kline_bars(
-                        client,
-                        spec,
-                        period_key=p_key,
-                        period_enum=period_enum,
-                        limit=default_limit,
-                    )
-                    if fb_bars:
-                        bars = fb_bars
-                    elif cache_key in self._kline_cache and self._kline_cache[cache_key][1]:
-                        bars = self._kline_cache[cache_key][1]
-                    elif primary_exc is not None:
-                        raise primary_exc
-                    else:
-                        bars = []
+            if not bars:
+                fb_bars = await self._fetch_fallback_kline_bars(
+                    client,
+                    spec,
+                    period_key=p_key,
+                    period_enum=period_enum,
+                    limit=default_limit,
+                )
+                if fb_bars:
+                    bars = fb_bars
+                elif cache_key in self._kline_cache and self._kline_cache[cache_key][1]:
+                    bars = self._kline_cache[cache_key][1]
+                elif primary_exc is not None:
+                    raise primary_exc
+                else:
+                    bars = []
 
-                if bars:
-                    self._kline_cache[cache_key] = (time.monotonic(), bars)
-            finally:
-                if own_client:
-                    await client.aclose()
+            if bars:
+                self._kline_cache[cache_key] = (time.monotonic(), bars)
 
         filtered = list(bars)
         target_date = as_of.strip()[:10] if as_of and as_of.strip() else None
@@ -2160,9 +2868,10 @@ class GlobalMarketService:
             filtered = [b for b in filtered if b.timestamp <= cutoff_dt]
 
         if intraday_only and filtered and p_key in ("1m", "5m"):
-            # Slice to the latest trading session day (Beijing date) for clean intraday view
-            latest_day = filtered[-1].timestamp.astimezone(SHANGHAI_TZ).date()
-            same_day = [b for b in filtered if b.timestamp.astimezone(SHANGHAI_TZ).date() == latest_day]
+            # Slice to the latest exchange trading session day so overnight US sessions stay intact in Beijing time
+            session_tz = _asset_exchange_tz(spec)
+            latest_day = filtered[-1].timestamp.astimezone(session_tz).date()
+            same_day = [b for b in filtered if b.timestamp.astimezone(session_tz).date() == latest_day]
             if len(same_day) >= 5:
                 filtered = same_day
 

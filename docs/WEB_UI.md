@@ -163,7 +163,10 @@ pnpm --dir web dev
 | `GET /api/quota` / `POST /api/quota/seed` | 查询或手动补登当月独立标的配额账本 |
 | `GET /api/bars` | 按标的/周期/时段/复权口径查询本地历史 K 线，支持可选 `indicators=ma,ema,boll,vwap,vol,macd,rsi,kdj,mfi,rvol` 计算常用技术指标与 `auto_sync=true` 缺失自动拉取 |
 | `GET /api/strategies` | 已注册策略模板（含分类/参数 Schema/网格支持标记）、AI Provider 状态与 `strategies.yaml` 实例 |
-| `GET /api/markets/global` | 全球 6 大板块实时快照、港/美/A 市场温度、CNN/加密恐慌贪婪、金银比/中美利差与近 3 年历史时间轴回溯（支持 `as_of=YYYY-MM-DD`，零长桥配额） |
+| `GET /api/markets/global/quotes` | 全球 6 大板块极速实时报价与衍生宏观比值（金银比/中美 10Y 利差），不阻塞于日线历史与海外情绪源；支持磁盘持久化缓存与 SWR 后台刷新 |
+| `GET /api/markets/global/timeline` | 全球 34 标的近 3 年交易日时间轴与 30 日迷你折线（支持 `as_of=YYYY-MM-DD` 历史快照切片，2h 磁盘缓存 + SWR） |
+| `GET /api/markets/global/macro` | 港/美/A 市场温度（并发拉取）、CNN/加密恐慌贪婪与中美 8 项月度宏观指标（30min/6h 磁盘缓存 + SWR） |
+| `GET /api/markets/global` | 全球市场兼容聚合快照接口（含 6 大板块、市场温度、恐慌贪婪、金银比/利差、中美宏观与时间轴，支持 `as_of=YYYY-MM-DD`，零长桥配额） |
 | `GET /api/markets/global/kline` | 全球行情单标的日线（近 3 年）/小时线(`1h`)/当日分钟线(`5m`/`1m`) K 线与常用技术指标 |
 | `GET /api/markets/global/macro-history` | 港/美/A 市场温度（综合温度+估值+情绪）、CNN/加密恐慌贪婪、金银比与中美 10Y 利差近 3 年日频历史走势序列 |
 | `GET /api/markets/global/favorites` / `PUT /api/markets/global/favorites` | 读取或持久化全球市场红心收藏列表至本地 SQLite (`cairn_state.sqlite`) |

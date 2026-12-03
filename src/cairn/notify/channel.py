@@ -23,19 +23,7 @@ class NotificationKind(StrEnum):
     ALERT = "alert"
 
 
-STRATEGY_LABELS: dict[str, str] = {
-    "macro_all_weather": "五维宏观全天候打分卡",
-    "us_macro_all_weather": "美股五维宏观全天候",
-    "gold_macro_all_weather": "黄金五维宏观+Decision全天候",
-    "etf_flow_regime": "300ETF 宏观资金流双引擎",
-    "cross_asset_rotation": "跨资产 ETF 抗溢价动量轮动",
-    "ema_cross": "EMA 双均线交叉",
-    "rsi_reversion": "RSI + 布林带均值回归",
-    "orb_breakout": "ORB 开盘区间突破",
-    "vwap_reversion": "VWAP 量价通道回归",
-    "vpa_breakout": "VPA 量价动能突破",
-    "mfi_flow": "MFI 资金流量共振",
-    "ai_fusion": "AI 量价资讯融合",
+SPECIAL_STRATEGY_LABELS: dict[str, str] = {
     "cairn_self_test": "通道联调测试",
 }
 
@@ -69,11 +57,41 @@ INDICATOR_LABELS: dict[str, tuple[str, str]] = {
     "ema_9": ("EMA 9", ""),
     "ema_21": ("EMA 21", ""),
     "vol_ratio": ("量比", "x"),
+    # Short-term microstructure / swing strategies
+    "open_window_ret_pct": ("开盘窗口涨幅", "%"),
+    "day_open": ("今日开盘价", ""),
+    "cum_on_id_div_pct": ("累计隔夜-日内背离", "%"),
+    "today_on_id_div_pct": ("当日隔夜-日内背离", "%"),
+    "today_id_ret_pct": ("当日日内收益", "%"),
+    "ibs": ("日内收盘位置 IBS", ""),
+    "pb_ret_pct": ("短期回撤", "%"),
+    "atr14_pct": ("14日振幅 ATR%", "%"),
+    "dist_slow_pct": ("相对慢线乖离", "%"),
+    "rv_ann_pct": ("短期年化波动率", "%"),
 }
 
 
-def strategy_display_name(strategy: str) -> str:
-    return STRATEGY_LABELS.get(strategy, strategy)
+def strategy_display_name(strategy: str | Signal) -> str:
+    """Resolve canonical Chinese display name from Signal metadata or `STRATEGY_REGISTRY` (single source of truth)."""
+    if isinstance(strategy, Signal):
+        explicit = strategy.strategy_display_name.strip()
+        if explicit and explicit != strategy.strategy:
+            return explicit
+        raw = explicit or strategy.strategy
+    else:
+        raw = str(strategy)
+
+    key = raw.strip()
+    if not key:
+        return ""
+    low = key.lower()
+    if low in SPECIAL_STRATEGY_LABELS:
+        return SPECIAL_STRATEGY_LABELS[low]
+
+    from cairn.strategy import get_strategy_display_name
+
+    resolved = get_strategy_display_name(low)
+    return resolved if resolved != low else key
 
 
 def indicator_display(key: str, val: Any) -> tuple[str, str]:
@@ -100,6 +118,7 @@ class NotificationMessage:
     timestamp: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
     signal: Signal | None = None
     symbol_name: str = ""
+    strategy_name: str = ""
     fields: list[tuple[str, str]] = field(default_factory=list)
     indicators: dict[str, float | str] = field(default_factory=dict)
     severity: str = "info"  # info | warning | error
@@ -113,9 +132,11 @@ class NotificationMessage:
         *,
         kind: NotificationKind = NotificationKind.SIGNAL,
         symbol_name: str = "",
+        strategy_name: str = "",
         target_channels: list[str] | None = None,
     ) -> NotificationMessage:
         sym_label = f"{signal.symbol} {symbol_name.strip()}".strip()
+        resolved_strategy = strategy_name.strip() or strategy_display_name(signal)
         if kind == NotificationKind.TEST:
             title = f"通道联调测试 · {sym_label}"
             severity = "info"
@@ -133,6 +154,7 @@ class NotificationMessage:
             timestamp=signal.timestamp,
             signal=signal,
             symbol_name=symbol_name.strip(),
+            strategy_name=resolved_strategy,
             indicators=dict(signal.indicators),
             severity=severity,
             target_channels=target_channels,

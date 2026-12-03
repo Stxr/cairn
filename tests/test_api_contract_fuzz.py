@@ -48,6 +48,9 @@ _SAFE_OPERATIONS: frozenset[tuple[str, str]] = frozenset(
         ("GET", "/api/bars"),
         ("GET", "/api/strategies"),
         ("GET", "/api/markets/global"),
+        ("GET", "/api/markets/global/quotes"),
+        ("GET", "/api/markets/global/timeline"),
+        ("GET", "/api/markets/global/macro"),
         ("GET", "/api/markets/global/kline"),
         ("GET", "/api/markets/global/macro-history"),
         ("GET", "/api/markets/global/favorites"),
@@ -101,7 +104,14 @@ def _sanitize_offline_case(case: schemathesis.Case) -> None:
             case.query["auto_sync"] = False
         if path == "/api/backup/status":
             case.query["include_remote"] = False
-        if path in ("/api/markets/global", "/api/markets/global/kline", "/api/markets/global/macro-history"):
+        if path in (
+            "/api/markets/global",
+            "/api/markets/global/quotes",
+            "/api/markets/global/timeline",
+            "/api/markets/global/macro",
+            "/api/markets/global/kline",
+            "/api/markets/global/macro-history",
+        ):
             case.query["force_refresh"] = False
         if path == "/api/macro/csi300-etf-ratio":
             case.query["refresh"] = False

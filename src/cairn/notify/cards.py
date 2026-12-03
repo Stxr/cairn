@@ -190,7 +190,11 @@ def build_notification_card(message: NotificationMessage) -> dict[str, Any]:
     """Render any `NotificationMessage` into a semantic Feishu Card 2.0 payload."""
     sig = message.signal
     if message.kind == NotificationKind.SIGNAL and sig is not None:
-        return build_signal_card(sig, symbol_name=message.symbol_name)
+        return build_signal_card(
+            sig,
+            symbol_name=message.symbol_name,
+            strategy_name=message.strategy_name,
+        )
 
     local_time = message.timestamp.astimezone(SHANGHAI_TZ).strftime("%Y-%m-%d %H:%M:%S CST")
 
@@ -207,6 +211,7 @@ def build_notification_card(message: NotificationMessage) -> dict[str, Any]:
         tag_label = "系统告警" if is_err else "运维提醒"
         card_title = f"⚠️ {message.title}"
 
+    strat_cn = (message.strategy_name.strip() or strategy_display_name(sig)) if sig is not None else ""
     elements: list[dict[str, Any]] = []
     if sig is not None:
         kpis: list[tuple[str, str, str | None]] = [
@@ -217,14 +222,14 @@ def build_notification_card(message: NotificationMessage) -> dict[str, Any]:
             w_pct = sig.target_weight * 100.0
             kpis.append(("当前目标仓位", f"{w_pct:.0f}%", "green" if w_pct > 0 else None))
         else:
-            kpis.append(("策略", strategy_display_name(sig.strategy), None))
+            kpis.append(("策略", strat_cn, None))
         elements.append(_kpi_row(kpis))
 
     fields: list[tuple[str, str]] = []
     if sig is not None:
         sym_str = f"`{sig.symbol}` {message.symbol_name}".strip()
         fields.append(("标的", sym_str))
-        fields.append(("策略", strategy_display_name(sig.strategy)))
+        fields.append(("策略", strat_cn))
         if sig.target_weight is not None:
             w_pct = sig.target_weight * 100.0
             fields.append(("仓位状态", f"{format_weight_bar(w_pct)} **`{w_pct:.0f}%`**"))
@@ -253,7 +258,12 @@ def build_notification_card(message: NotificationMessage) -> dict[str, Any]:
     )
 
 
-def build_signal_card(signal: Signal, *, symbol_name: str = "") -> dict[str, Any]:
+def build_signal_card(
+    signal: Signal,
+    *,
+    symbol_name: str = "",
+    strategy_name: str = "",
+) -> dict[str, Any]:
     """Card 2.0 trading signal alert with KPI strip, indicators, and ack/mute callbacks."""
     local_time = signal.timestamp.astimezone(SHANGHAI_TZ).strftime("%Y-%m-%d %H:%M:%S CST")
     is_buy = signal.side == SignalSide.BUY
@@ -261,7 +271,7 @@ def build_signal_card(signal: Signal, *, symbol_name: str = "") -> dict[str, Any
     accent = "green" if is_buy else "red"
     side_text = "买入 / 加仓" if is_buy else "卖出 / 减仓"
     mode_tag = ("A股只读信号", "neutral") if signal.market == Market.CN else ("策略信号", accent)
-    strat_cn = strategy_display_name(signal.strategy)
+    strat_cn = strategy_name.strip() or strategy_display_name(signal)
     sym_title = f"{signal.symbol} {symbol_name}".strip()
 
     ind_items = [
@@ -1067,6 +1077,7 @@ def build_backtest_card(summary: dict[str, Any]) -> dict[str, Any]:
     results = list(summary.get("results") or [])
     missing = list(summary.get("missing_symbols") or [])
     strategy = str(summary.get("strategy", "ema_cross"))
+    strat_cn = strategy_display_name(strategy)
     period = str(summary.get("period", "1m"))
     days = int(summary.get("days", 15))
 
@@ -1135,13 +1146,13 @@ def build_backtest_card(summary: dict[str, Any]) -> dict[str, Any]:
         )
 
     return _card_shell(
-        title=f"Cairn 本地缓存回测 · {strategy}",
+        title=f"Cairn 本地缓存回测 · {strat_cn}",
         subtitle=f"周期 {period} · 近 {days} 天 · 零未来函数 · 前复权",
         template=template,
-        tags=[(strategy, "blue"), (f"{period} · {days}d", "turquoise")],
+        tags=[(strat_cn, "blue"), (f"{period} · {days}d", "turquoise")],
         elements=elements,
         width_mode="fill",
-        summary=f"回测 {strategy} ({len(results)} 标的)",
+        summary=f"回测 {strat_cn} ({len(results)} 标的)",
     )
 
 

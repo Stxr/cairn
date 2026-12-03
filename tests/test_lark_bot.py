@@ -494,7 +494,7 @@ async def test_cli_aligned_feishu_commands_router_and_cards(tmp_path: Path) -> N
     assert bt_help is not None and "vwap_reversion" in str(bt_help)
 
     bt_card = await router.handle_text_command("/backtest 700.HK vwap_reversion 5m 20", sender_open_id="ou_admin")
-    assert bt_card is not None and "vwap_reversion" in bt_card["header"]["title"]["content"]
+    assert bt_card is not None and "VWAP 量价通道回归" in bt_card["header"]["title"]["content"]
     assert "+3.45%" in str(bt_card)
     assert build_backtest_card(await _fake_backtest(symbols=["700.HK"]))["schema"] == "2.0"
 

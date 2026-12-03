@@ -639,13 +639,17 @@ export function NewsAiView({
                 </div>
               </div>
             </div>
-            <span className="px-2 py-0.5 rounded-full text-[10px] font-mono-num bg-indigo-500/15 text-indigo-300 border border-indigo-500/30">
-              {symbol}
+            <span className="px-2 py-0.5 rounded-full text-[10px] bg-indigo-500/15 text-indigo-200 border border-indigo-500/30">
               {symbolNames?.[symbol.trim().toUpperCase()] ? (
-                <span className="ml-1 font-sans text-indigo-200/80">
-                  {symbolNames[symbol.trim().toUpperCase()]}
-                </span>
-              ) : null}
+                <>
+                  <span className="font-sans font-medium">
+                    {symbolNames[symbol.trim().toUpperCase()]}
+                  </span>
+                  <span className="ml-1 font-mono-num text-indigo-300/80">{symbol}</span>
+                </>
+              ) : (
+                <span className="font-mono-num text-indigo-300">{symbol}</span>
+              )}
             </span>
           </div>
 
@@ -1163,14 +1167,23 @@ export function NewsAiView({
                             </div>
                           </td>
                           <td className="px-3 py-2.5 whitespace-nowrap">
-                            <div className="font-mono-num font-semibold text-slate-100">
-                              {item.symbol}
-                              <span className="ml-1.5 px-1.5 py-0.5 rounded bg-slate-800 text-[10px] text-slate-300 font-normal">
-                                {item.period}
-                              </span>
-                            </div>
-                            {symbolNames?.[item.symbol] && (
-                              <div className="text-[10px] text-slate-500">{symbolNames[item.symbol]}</div>
+                            {symbolNames?.[item.symbol] ? (
+                              <>
+                                <div className="font-semibold text-slate-100">
+                                  {symbolNames[item.symbol]}
+                                  <span className="ml-1.5 px-1.5 py-0.5 rounded bg-slate-800 text-[10px] text-slate-300 font-mono-num font-normal">
+                                    {item.period}
+                                  </span>
+                                </div>
+                                <div className="text-[10px] font-mono-num text-slate-500">{item.symbol}</div>
+                              </>
+                            ) : (
+                              <div className="font-mono-num font-semibold text-slate-100">
+                                {item.symbol}
+                                <span className="ml-1.5 px-1.5 py-0.5 rounded bg-slate-800 text-[10px] text-slate-300 font-normal">
+                                  {item.period}
+                                </span>
+                              </div>
                             )}
                           </td>
                           <td className="px-3 py-2.5 max-w-[260px]">

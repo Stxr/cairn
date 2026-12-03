@@ -25,7 +25,7 @@ import { DatePicker } from "../components/ui/DatePicker";
 import { HelpPopover } from "../components/ui/HelpPopover";
 import { usePersistedRecord } from "../hooks/usePersistedState";
 import { api, formatSignedPct, marketBadgeStyle } from "../lib/api";
-import { formatDateWithWeekday } from "../lib/date";
+import { DISPLAY_TIMEZONE, formatDateWithWeekday } from "../lib/date";
 import { COMMON_INDICATOR_OPTIONS, getGlobalAssetHelp, getIndicatorHelp } from "../lib/glossary";
 import {
   getInitialTabParams,
@@ -36,10 +36,12 @@ import {
 import type {
   BarPoint,
   GlobalKlinePeriod,
+  GlobalMarketGroup,
   GlobalMarketItem,
   GlobalMarketKlineResponse,
   GlobalMarketSnapshotResponse,
   MacroHistoryResponse,
+  MacroRatioItem,
   Period,
   WorkbenchPreset,
 } from "../types/api";
@@ -47,6 +49,67 @@ import type {
 const EMPTY_BARS: BarPoint[] = [];
 const FAVORITES_STORAGE_KEY = "cairn.global.favorites.v1";
 const GLOBAL_PREFS_STORAGE_KEY = "cairn.global.prefs.v1";
+const GLOBAL_SNAPSHOT_CACHE_KEY = "cairn.global.snapshot.v1";
+const GLOBAL_SNAPSHOT_CACHE_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+
+const SKELETON_GROUPS: (GlobalMarketGroup & { count: number })[] = [
+  { id: "cn", title: "中国 A 股", subtitle: "沪深主板 · 创业板 · 科创板", count: 6 },
+  { id: "hk", title: "香港市场", subtitle: "恒生系列核心指数", count: 3 },
+  { id: "us", title: "美国市场", subtitle: "标普 · 纳指 · 道指 · 罗素", count: 5 },
+  { id: "apac_eu", title: "亚太与欧洲", subtitle: "日韩台 · 德英核心股指", count: 5 },
+  { id: "commodities", title: "贵金属与大宗", subtitle: "黄金 · 白银 · 原油 · 铜", count: 6 },
+  { id: "fx_macro", title: "汇率与宏观锚", subtitle: "人民币 · 美元 · 美债收益率 · 恐慌 · BTC", count: 9 },
+];
+
+function createEmptySnapshot(asOf: string | null): GlobalMarketSnapshotResponse {
+  return {
+    as_of: asOf,
+    is_historical: asOf !== null,
+    fetched_at: "",
+    quote_source: null,
+    warning: null,
+    groups: SKELETON_GROUPS.map(({ id, title, subtitle }) => ({ id, title, subtitle })),
+    items: [],
+    available_dates: [],
+    market_temperatures: {},
+    sentiment_gauges: [],
+    macro_ratios: [],
+    macro_economy: [],
+  };
+}
+
+function loadCachedLiveSnapshot(): GlobalMarketSnapshotResponse | null {
+  try {
+    const raw = window.localStorage.getItem(GLOBAL_SNAPSHOT_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { savedAt?: unknown; data?: unknown };
+    if (
+      typeof parsed?.savedAt !== "number" ||
+      Date.now() - parsed.savedAt > GLOBAL_SNAPSHOT_CACHE_MAX_AGE_MS
+    ) {
+      return null;
+    }
+    const data = parsed.data as GlobalMarketSnapshotResponse | undefined;
+    if (!data || typeof data !== "object" || !Array.isArray(data.items) || data.items.length === 0) {
+      return null;
+    }
+    return data;
+  } catch {
+    return null;
+  }
+}
+
+function saveCachedLiveSnapshot(snap: GlobalMarketSnapshotResponse): void {
+  if (snap.is_historical || snap.items.length === 0) return;
+  try {
+    window.localStorage.setItem(
+      GLOBAL_SNAPSHOT_CACHE_KEY,
+      JSON.stringify({ savedAt: Date.now(), data: snap })
+    );
+  } catch {
+    // ignore storage quota errors
+  }
+}
 
 interface GlobalMarketPrefs {
   klinePeriod: GlobalKlinePeriod;
@@ -182,8 +245,100 @@ function formatPrice(val: number | null, decimals: number, unit?: string): strin
   return unit === "%" ? `${formatted}%` : formatted;
 }
 
-function MiniSparkline({ points, positive }: { points: number[]; positive: boolean }) {
+function formatSignedDelta(val: number, decimals = 1): string {
+  const eps = decimals === 0 ? 0.5 : 0.05;
+  if (Math.abs(val) < eps) return "持平";
+  const rounded = Number(val.toFixed(decimals));
+  if (rounded === 0) return "持平";
+  const fixed = decimals === 0 ? String(Math.round(rounded)) : rounded.toFixed(decimals);
+  return rounded > 0 ? `+${fixed}` : fixed;
+}
+
+function DeltaBadge({
+  delta,
+  text,
+  label,
+  title,
+}: {
+  delta: number | null | undefined;
+  text: string;
+  label?: string | null;
+  title?: string;
+}) {
+  if (delta === null || delta === undefined || !Number.isFinite(delta)) return null;
+  const isFlat = text === "持平" || text === "维持不变" || Math.abs(delta) < 1e-6;
+  const isUp = !isFlat && delta > 0;
+  const toneClass = isFlat
+    ? "bg-slate-800/80 text-slate-400 border-slate-700/70"
+    : isUp
+    ? "bg-emerald-500/12 text-emerald-300 border-emerald-500/25"
+    : "bg-rose-500/12 text-rose-300 border-rose-500/25";
+
+  return (
+    <span
+      title={title}
+      className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] font-mono-num font-semibold leading-none shrink-0 ${toneClass}`}
+    >
+      {label && <span className="font-sans font-normal opacity-80">{label}</span>}
+      <span>{text}</span>
+    </span>
+  );
+}
+
+function WeekDeltaInline({
+  delta,
+  text,
+  title,
+}: {
+  delta: number | null | undefined;
+  text: string;
+  title?: string;
+}) {
+  if (delta === null || delta === undefined || !Number.isFinite(delta)) return null;
+  const isFlat = text === "持平" || Math.abs(delta) < 1e-6;
+  const colorClass = isFlat
+    ? "text-slate-500"
+    : delta > 0
+    ? "text-emerald-400/90"
+    : "text-rose-400/90";
+
+  return (
+    <span
+      title={title}
+      className={`inline-flex items-center gap-0.5 font-mono-num text-[10px] font-medium shrink-0 ${colorClass}`}
+    >
+      <span className="font-sans font-normal text-slate-500">较周</span>
+      <span>{text}</span>
+    </span>
+  );
+}
+
+function MiniSparkline({
+  points,
+  positive,
+  loading = false,
+}: {
+  points: number[];
+  positive: boolean;
+  loading?: boolean;
+}) {
   if (points.length < 2) {
+    if (loading) {
+      return (
+        <div
+          aria-hidden="true"
+          className="h-8 w-full flex items-end gap-1 px-0.5 py-1 opacity-75"
+        >
+          {[36, 54, 46, 68, 60, 82, 72, 90, 76, 86, 68, 78].map((pct, idx) => (
+            <span
+              key={idx}
+              style={{ height: `${pct}%` }}
+              className="flex-1 rounded-full cairn-shimmer"
+            />
+          ))}
+        </div>
+      );
+    }
     return <div className="h-8 w-full" />;
   }
   const min = Math.min(...points);
@@ -220,6 +375,95 @@ function MiniSparkline({ points, positive }: { points: number[]; positive: boole
   );
 }
 
+function TemperatureSkeletonCard() {
+  return (
+    <div
+      aria-hidden="true"
+      className="rounded-xl border border-slate-800/75 bg-[#0d1424]/85 px-4 py-3 space-y-2.5"
+    >
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <span className="h-4 w-8 rounded cairn-shimmer" />
+          <span className="h-3.5 w-24 rounded cairn-shimmer" />
+        </div>
+        <span className="h-5 w-14 rounded cairn-shimmer" />
+      </div>
+      <div className="h-1.5 w-full rounded-full bg-slate-800/80 overflow-hidden">
+        <div className="h-full w-3/5 rounded-full cairn-shimmer" />
+      </div>
+      <div className="flex items-center justify-between gap-2">
+        <span className="h-3 w-28 rounded cairn-shimmer" />
+        <span className="h-3 w-24 rounded cairn-shimmer" />
+      </div>
+    </div>
+  );
+}
+
+function MacroRatioSkeletonCard() {
+  return (
+    <div
+      aria-hidden="true"
+      className="rounded-xl border border-slate-800/75 bg-[#0d1424]/85 px-4 py-3 flex flex-col justify-between gap-2.5"
+    >
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center gap-1.5 min-w-0">
+          <span className="h-4 w-11 rounded cairn-shimmer shrink-0" />
+          <span className="h-3.5 w-28 rounded cairn-shimmer" />
+        </div>
+        <span className="h-4 w-4 rounded cairn-shimmer shrink-0" />
+      </div>
+      <div className="flex items-baseline justify-between gap-2">
+        <span className="h-6 w-20 rounded cairn-shimmer" />
+        <span className="h-3.5 w-16 rounded cairn-shimmer" />
+      </div>
+      <div className="flex items-center justify-between gap-2">
+        <span className="h-3 w-36 rounded cairn-shimmer" />
+        <span className="h-3 w-8 rounded cairn-shimmer" />
+      </div>
+    </div>
+  );
+}
+
+function MarketAssetSkeletonCard() {
+  return (
+    <div
+      aria-hidden="true"
+      className="rounded-xl border border-slate-800/75 bg-[#0d1424]/85 p-3.5 space-y-2"
+    >
+      <div className="flex items-start justify-between gap-2">
+        <div className="space-y-1.5 flex-1 min-w-0">
+          <div className="h-3.5 w-24 rounded cairn-shimmer" />
+          <div className="h-2.5 w-16 rounded cairn-shimmer" />
+        </div>
+        <div className="flex items-center gap-1.5 shrink-0">
+          <span className="h-5 w-13 rounded cairn-shimmer" />
+          <span className="h-5 w-5 rounded cairn-shimmer" />
+        </div>
+      </div>
+
+      <div className="flex items-baseline justify-between gap-2 pt-0.5">
+        <span className="h-6 w-24 rounded cairn-shimmer" />
+        <span className="h-3.5 w-11 rounded cairn-shimmer" />
+      </div>
+
+      <div className="h-8 w-full flex items-end gap-1 px-0.5 py-1 opacity-75">
+        {[42, 58, 50, 72, 62, 84, 70, 92, 78, 86, 66, 80].map((pct, idx) => (
+          <span
+            key={idx}
+            style={{ height: `${pct}%` }}
+            className="flex-1 rounded-full cairn-shimmer"
+          />
+        ))}
+      </div>
+
+      <div className="flex items-center justify-between pt-0.5">
+        <span className="h-2.5 w-16 rounded cairn-shimmer" />
+        <span className="h-2.5 w-12 rounded cairn-shimmer" />
+      </div>
+    </div>
+  );
+}
+
 interface GlobalMarketsViewProps {
   active: boolean;
   onJumpResearch: (preset: { symbol: string; period?: Period }) => void;
@@ -237,17 +481,29 @@ export function GlobalMarketsView({
 
   const initialQuery = useMemo(() => getInitialTabParams("global"), []);
 
-  const [snapshot, setSnapshot] = useState<GlobalMarketSnapshotResponse | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [consecutiveErrors, setConsecutiveErrors] = useState(0);
-
   // Timeline state: null = latest live, string YYYY-MM-DD = historical snapshot (commits on release)
   const [asOfDate, setAsOfDate] = useState<string | null>(() => {
     const d = readDateParam(initialQuery, "as_of", "");
     return d || null;
   });
-  const [sliderIdx, setSliderIdx] = useState<number>(-1);
+
+  const [snapshot, setSnapshot] = useState<GlobalMarketSnapshotResponse | null>(() =>
+    readDateParam(initialQuery, "as_of", "") ? null : loadCachedLiveSnapshot()
+  );
+  const [quotesLoading, setQuotesLoading] = useState(false);
+  const [timelineLoading, setTimelineLoading] = useState(false);
+  const [macroLoadingPanel, setMacroLoadingPanel] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [consecutiveErrors, setConsecutiveErrors] = useState(0);
+  const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
+
+  const loading = quotesLoading || timelineLoading || macroLoadingPanel;
+
+  const [sliderIdx, setSliderIdx] = useState<number>(() => {
+    if (readDateParam(initialQuery, "as_of", "")) return -1;
+    const cached = loadCachedLiveSnapshot();
+    return cached && cached.available_dates.length > 0 ? cached.available_dates.length - 1 : -1;
+  });
   const [isDraggingSlider, setIsDraggingSlider] = useState(false);
   const [hoverSliderIdx, setHoverSliderIdx] = useState<number | null>(null);
   const { prefs: globalPrefs, setPref: setGlobalPref, updatePrefs: updateGlobalPrefs } =
@@ -360,7 +616,13 @@ export function GlobalMarketsView({
   const macroExpandedRef = useRef<HTMLDivElement | null>(null);
   const klineSeqRef = useRef(0);
   const macroSeqRef = useRef(0);
-  const snapSeqRef = useRef(0);
+  const quotesSeqRef = useRef(0);
+  const timelineSeqRef = useRef(0);
+  const macroPanelSeqRef = useRef(0);
+  const staleRetryTimerRef = useRef<number | null>(null);
+  const tempBaselineRetryTimerRef = useRef<number | null>(null);
+  const asOfRef = useRef<string | null>(asOfDate);
+  asOfRef.current = asOfDate;
 
   // Inline row-expanded historical trend chart for the 7 macro/temperature dashboard cards
   const [expandedMacroId, setExpandedMacroId] = useState<string | null>(() =>
@@ -399,19 +661,177 @@ export function GlobalMarketsView({
     }
   );
 
-  const loadSnapshot = useCallback(
-    async (targetAsOf: string | null, forceRefresh = false, silent = false) => {
-      const seq = ++snapSeqRef.current;
+  // Persist latest live composite snapshot for instant 0ms hydration on reload
+  useEffect(() => {
+    if (snapshot && !snapshot.is_historical && snapshot.items.length > 0) {
+      saveCachedLiveSnapshot(snapshot);
+    }
+  }, [snapshot]);
+
+  useEffect(() => {
+    return () => {
+      if (staleRetryTimerRef.current !== null) {
+        window.clearTimeout(staleRetryTimerRef.current);
+      }
+      if (tempBaselineRetryTimerRef.current !== null) {
+        window.clearTimeout(tempBaselineRetryTimerRef.current);
+      }
+    };
+  }, []);
+
+  const loadQuotes = useCallback(async (forceRefresh = false, silent = false) => {
+    const seq = ++quotesSeqRef.current;
+    if (!silent) {
+      setQuotesLoading(true);
+      setError(null);
+    }
+    try {
+      const res = await api.getGlobalMarketQuotes({ forceRefresh });
+      if (quotesSeqRef.current !== seq || asOfRef.current !== null) return;
+      setSnapshot((prev) => {
+        const base = prev && !prev.is_historical ? prev : createEmptySnapshot(null);
+        const prevById = new Map(base.items.map((it) => [it.id, it]));
+        const mergedItems = res.items.map((item) => {
+          const old = prevById.get(item.id);
+          let sparkline = item.sparkline;
+          let actualDate = item.actual_date;
+          if (sparkline.length < 2 && old && old.sparkline.length >= 2) {
+            sparkline = old.sparkline;
+            if (
+              item.price !== null &&
+              Math.abs(sparkline[sparkline.length - 1] - item.price) > 1e-9
+            ) {
+              sparkline = [...sparkline, item.price].slice(-30);
+            }
+          }
+          if (!actualDate && old?.actual_date) {
+            actualDate = old.actual_date;
+          }
+          return { ...item, sparkline, actual_date: actualDate };
+        });
+        return {
+          ...base,
+          as_of: null,
+          is_historical: false,
+          fetched_at: res.fetched_at,
+          quote_source: res.quote_source,
+          warning: res.warning ?? null,
+          groups: res.groups.length > 0 ? res.groups : base.groups,
+          items: mergedItems,
+          macro_ratios: res.macro_ratios.length > 0 ? res.macro_ratios : base.macro_ratios,
+        };
+      });
+      setError(null);
+      setConsecutiveErrors(0);
+      setLastSyncedAt(
+        new Date().toLocaleTimeString("zh-CN", {
+          timeZone: DISPLAY_TIMEZONE,
+          hour12: false,
+          hour: "2-digit",
+          minute: "2-digit",
+          second: "2-digit",
+        })
+      );
+
+      // If backend served stale disk/memory SWR cache and kicked off background refresh, silently pull fresh once ready
+      if (res.stale && !forceRefresh) {
+        if (staleRetryTimerRef.current !== null) {
+          window.clearTimeout(staleRetryTimerRef.current);
+        }
+        staleRetryTimerRef.current = window.setTimeout(() => {
+          if (asOfRef.current === null) {
+            void loadQuotes(false, true);
+          }
+        }, 1800);
+      }
+    } catch (err) {
+      if (quotesSeqRef.current !== seq || asOfRef.current !== null) return;
       if (!silent) {
-        setLoading(true);
-        setError(null);
+        setError(err instanceof Error ? err.message : String(err));
+      }
+      setConsecutiveErrors((prev) => Math.min(prev + 1, 5));
+    } finally {
+      if (quotesSeqRef.current === seq && !silent) setQuotesLoading(false);
+    }
+  }, []);
+
+  const loadTimeline = useCallback(
+    async (targetAsOf: string | null, forceRefresh = false, silent = false) => {
+      const seq = ++timelineSeqRef.current;
+      if (!silent) {
+        setTimelineLoading(true);
+        if (targetAsOf) setError(null);
       }
       try {
-        const res = await api.getGlobalMarkets({ asOf: targetAsOf, forceRefresh });
-        if (snapSeqRef.current !== seq) return;
-        setSnapshot(res);
-        setError(null);
-        setConsecutiveErrors(0);
+        const res = await api.getGlobalMarketTimeline({ asOf: targetAsOf, forceRefresh });
+        if (timelineSeqRef.current !== seq || asOfRef.current !== targetAsOf) return;
+        setSnapshot((prev) => {
+          const base =
+            prev && prev.as_of === targetAsOf ? prev : createEmptySnapshot(targetAsOf);
+          const dates = res.available_dates.length > 0 ? res.available_dates : base.available_dates;
+
+          if (targetAsOf) {
+            const nextItems = Array.isArray(res.items) ? res.items : base.items;
+            return {
+              ...base,
+              as_of: targetAsOf,
+              is_historical: true,
+              fetched_at: res.fetched_at,
+              quote_source: "history",
+              warning: null,
+              groups: res.groups.length > 0 ? res.groups : base.groups,
+              items: nextItems,
+              available_dates: dates,
+              macro_ratios: Array.isArray(res.macro_ratios)
+                ? res.macro_ratios
+                : base.macro_ratios,
+              market_temperatures: prev?.market_temperatures ?? base.market_temperatures,
+              sentiment_gauges: prev?.sentiment_gauges ?? base.sentiment_gauges,
+              macro_economy: prev?.macro_economy ?? base.macro_economy,
+            };
+          }
+
+          // Live mode: merge 30-day sparklines, latest dates, and close fallbacks into current quote items
+          const fallbackMap = res.fallback_quotes ?? {};
+          const mergedItems = base.items.map((item) => {
+            const histSpark = res.sparklines?.[item.id] ?? [];
+            const latestDate = res.latest_dates?.[item.id] ?? item.actual_date;
+            const fb = fallbackMap[item.id];
+            const effPrice = item.price ?? fb?.price ?? null;
+            let spark = histSpark.length >= 2 ? [...histSpark] : item.sparkline;
+            if (
+              effPrice !== null &&
+              spark.length > 0 &&
+              Math.abs(spark[spark.length - 1] - effPrice) > 1e-9
+            ) {
+              spark = [...spark, effPrice].slice(-30);
+            }
+            return {
+              ...item,
+              price: effPrice,
+              change: item.change ?? fb?.change ?? null,
+              change_pct: item.change_pct ?? fb?.change_pct ?? null,
+              high: item.high ?? fb?.high ?? null,
+              low: item.low ?? fb?.low ?? null,
+              open: item.open ?? fb?.open ?? null,
+              prev_close: item.prev_close ?? fb?.prev_close ?? null,
+              actual_date: latestDate,
+              sparkline: spark,
+            };
+          });
+
+          return {
+            ...base,
+            groups: res.groups.length > 0 ? res.groups : base.groups,
+            available_dates: dates,
+            items: mergedItems,
+            macro_ratios:
+              Array.isArray(res.macro_ratios) && res.macro_ratios.length > 0
+                ? res.macro_ratios
+                : base.macro_ratios,
+          };
+        });
+
         if (res.available_dates.length > 0) {
           if (!targetAsOf) {
             setSliderIdx(res.available_dates.length - 1);
@@ -420,22 +840,92 @@ export function GlobalMarketsView({
             if (idx >= 0) setSliderIdx(idx);
           }
         }
+        if (targetAsOf) {
+          setError(null);
+        }
       } catch (err) {
-        if (snapSeqRef.current !== seq) return;
-        setError(err instanceof Error ? err.message : String(err));
-        setConsecutiveErrors((prev) => Math.min(prev + 1, 5));
+        if (timelineSeqRef.current !== seq || asOfRef.current !== targetAsOf) return;
+        if (targetAsOf && !silent) {
+          setError(err instanceof Error ? err.message : String(err));
+        }
       } finally {
-        if (snapSeqRef.current === seq && !silent) setLoading(false);
+        if (timelineSeqRef.current === seq && !silent) setTimelineLoading(false);
       }
     },
     []
   );
 
-  useEffect(() => {
-    void loadSnapshot(asOfDate, false, false);
-  }, [asOfDate, loadSnapshot]);
+  const loadMacroPanel = useCallback(
+    async (
+      targetAsOf: string | null,
+      forceRefresh = false,
+      silent = false,
+      allowTempDeltaRetry = true
+    ) => {
+      const seq = ++macroPanelSeqRef.current;
+      if (!silent) {
+        setMacroLoadingPanel(true);
+      }
+      try {
+        const res = await api.getGlobalMarketMacro({ asOf: targetAsOf, forceRefresh });
+        if (macroPanelSeqRef.current !== seq || asOfRef.current !== targetAsOf) return;
+        setSnapshot((prev) => {
+          const base = prev ?? createEmptySnapshot(targetAsOf);
+          return {
+            ...base,
+            market_temperatures: res.market_temperatures ?? {},
+            sentiment_gauges: res.sentiment_gauges ?? [],
+            macro_economy: res.macro_economy ?? [],
+          };
+        });
 
-  // Auto-refresh ONLY when tab is active and in live mode; respects backend TTL cache and backs off on errors
+        // On first cold start, NewsService warms 30-day temperature baselines asynchronously (~2.5s);
+        // silently re-read /macro once so prev-day & 1-week temperature deltas pop in smoothly.
+        const tempList = Object.values(res.market_temperatures ?? {});
+        const missingTempDelta =
+          targetAsOf === null &&
+          allowTempDeltaRetry &&
+          tempList.length > 0 &&
+          tempList.some((t) => t.delta === undefined || t.delta === null);
+        if (missingTempDelta) {
+          if (tempBaselineRetryTimerRef.current !== null) {
+            window.clearTimeout(tempBaselineRetryTimerRef.current);
+          }
+          tempBaselineRetryTimerRef.current = window.setTimeout(() => {
+            if (asOfRef.current === null) {
+              void loadMacroPanel(null, false, true, false);
+            }
+          }, 3200);
+        }
+      } catch {
+        // Macro/sentiment failures degrade gracefully without blocking core market quotes
+      } finally {
+        if (macroPanelSeqRef.current === seq && !silent) setMacroLoadingPanel(false);
+      }
+    },
+    []
+  );
+
+  const loadAllSections = useCallback(
+    (targetAsOf: string | null, forceRefresh = false, silent = false) => {
+      if (targetAsOf) {
+        setQuotesLoading(false);
+        void loadTimeline(targetAsOf, forceRefresh, silent);
+        void loadMacroPanel(targetAsOf, forceRefresh, silent);
+      } else {
+        void loadQuotes(forceRefresh, silent);
+        void loadTimeline(null, forceRefresh, silent);
+        void loadMacroPanel(null, forceRefresh, silent);
+      }
+    },
+    [loadQuotes, loadTimeline, loadMacroPanel]
+  );
+
+  useEffect(() => {
+    loadAllSections(asOfDate, false, false);
+  }, [asOfDate, loadAllSections]);
+
+  // Auto-refresh ONLY the lightweight live quotes endpoint every 30s when active in live mode
   const snapshotRefreshMs =
     active && autoRefresh && asOfDate === null
       ? consecutiveErrors === 0
@@ -448,7 +938,7 @@ export function GlobalMarketsView({
       : undefined;
 
   useInterval(() => {
-    void loadSnapshot(null, false, true);
+    void loadQuotes(false, true);
   }, snapshotRefreshMs);
 
   // Allow Esc key to collapse any currently expanded K-line or macro trend card cleanly
@@ -523,7 +1013,13 @@ export function GlobalMarketsView({
         if (klineSeqRef.current !== seq) return;
         setKlineData(res);
         setKlineUpdatedAt(
-          new Date().toLocaleTimeString("zh-CN", { hour12: false, hour: "2-digit", minute: "2-digit", second: "2-digit" })
+          new Date().toLocaleTimeString("zh-CN", {
+            timeZone: DISPLAY_TIMEZONE,
+            hour12: false,
+            hour: "2-digit",
+            minute: "2-digit",
+            second: "2-digit",
+          })
         );
       } catch (err) {
         if (klineSeqRef.current !== seq) return;
@@ -744,7 +1240,11 @@ export function GlobalMarketsView({
           )}
         </div>
 
-        <MiniSparkline points={item.sparkline} positive={isUp} />
+        <MiniSparkline
+          points={item.sparkline}
+          positive={isUp}
+          loading={timelineLoading && !asOfDate}
+        />
 
         <div className="flex items-center justify-between text-[10px] text-slate-500 font-mono-num pt-0.5">
           <span>{item.actual_date ?? "实时"}</span>
@@ -1053,16 +1553,16 @@ export function GlobalMarketsView({
     );
   };
 
-  const renderMacroRatioCard = (r: {
-    id: string;
-    badge: string;
-    title: string;
-    value: string;
-    status: string;
-    detail: string;
-  }) => {
+  const renderMacroRatioCard = (r: MacroRatioItem) => {
     const isExpanded = expandedMacroId === r.id;
     const isFav = favoriteSet.has(r.id);
+    const deltaTooltip =
+      r.delta_text && r.prev_value
+        ? `${r.delta_label ?? "较上期"} (${r.prev_value}) 变动 ${r.delta_text}`
+        : undefined;
+    const weekTooltip = r.week_delta_text
+      ? `较 1 周前变动 ${r.week_delta_text}`
+      : undefined;
     return (
       <div
         key={r.id}
@@ -1110,14 +1610,35 @@ export function GlobalMarketsView({
             <Heart className={`w-3.5 h-3.5 ${isFav ? "fill-rose-500 text-rose-400" : ""}`} />
           </button>
         </div>
-        <div className="flex items-baseline justify-between gap-2">
-          <span className="text-lg font-bold font-mono-num text-slate-100 tracking-tight">
-            {r.value}
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-baseline gap-2 min-w-0 flex-wrap">
+            <span className="text-lg font-bold font-mono-num text-slate-100 tracking-tight">
+              {r.value}
+            </span>
+            {r.delta_text && (
+              <DeltaBadge
+                delta={r.delta}
+                text={r.delta_text}
+                label={r.delta_label ?? "较上期"}
+                title={deltaTooltip}
+              />
+            )}
+          </div>
+          <span className="text-[11px] font-medium text-cyan-300/90 truncate shrink-0">
+            {r.status}
           </span>
-          <span className="text-[11px] font-medium text-cyan-300/90 truncate">{r.status}</span>
         </div>
         <div className="flex items-center justify-between gap-2 text-[10px] font-mono-num text-slate-500">
-          <span className="truncate">{r.detail}</span>
+          <div className="flex items-center gap-2 min-w-0">
+            <span className="truncate">{r.detail}</span>
+            {r.week_delta_text && (
+              <WeekDeltaInline
+                delta={r.week_delta}
+                text={r.week_delta_text}
+                title={weekTooltip}
+              />
+            )}
+          </div>
           <span
             className={`inline-flex items-center gap-0.5 font-sans shrink-0 ${
               isExpanded ? "text-cyan-300 font-medium" : "text-slate-500"
@@ -1180,6 +1701,30 @@ export function GlobalMarketsView({
           >
             {asOfDate ? `历史回溯 · ${asOfDate}` : "最新行情 · 零长桥配额"}
           </span>
+          {loading ? (
+            <span
+              role="status"
+              aria-live="polite"
+              className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-cyan-500/10 border border-cyan-500/25 text-[10px] text-cyan-300"
+            >
+              <span className="h-1.5 w-1.5 rounded-full bg-cyan-400 animate-pulse" />
+              {quotesLoading
+                ? "同步实时报价..."
+                : timelineLoading && macroLoadingPanel
+                ? "同步趋势线与宏观..."
+                : timelineLoading
+                ? "同步 3 年时间轴..."
+                : "同步宏观与情绪..."}
+            </span>
+          ) : (
+            !asOfDate &&
+            lastSyncedAt && (
+              <span className="hidden sm:inline-flex items-center gap-1 text-[10px] font-mono-num text-slate-500">
+                <span className="h-1.5 w-1.5 rounded-full bg-emerald-400/80" />
+                更新于 {lastSyncedAt}
+              </span>
+            )
+          )}
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
@@ -1208,7 +1753,7 @@ export function GlobalMarketsView({
             type="button"
             disabled={loading}
             onClick={() => {
-              void loadSnapshot(asOfDate, true);
+              loadAllSections(asOfDate, true, false);
               if (expandedAssetId) void loadAssetKline(true);
               if (expandedMacroId) void loadMacroHistory(expandedMacroId, true);
             }}
@@ -1233,7 +1778,7 @@ export function GlobalMarketsView({
               </span>
             </div>
 
-            {totalDates > 1 && (
+            {totalDates > 1 ? (
               <div className="flex items-center gap-2 flex-1 min-w-[200px]">
                 <span className="text-[10px] font-mono-num text-slate-500 shrink-0 hidden md:inline">
                   {availableDates[0]}
@@ -1314,7 +1859,16 @@ export function GlobalMarketsView({
                   {sliderDatePreview}
                 </span>
               </div>
-            )}
+            ) : timelineLoading ? (
+              <div
+                aria-hidden="true"
+                className="flex items-center gap-2 flex-1 min-w-[200px] h-7"
+              >
+                <span className="h-2.5 w-14 rounded cairn-shimmer hidden md:inline-block shrink-0" />
+                <span className="h-1.5 flex-1 rounded-full cairn-shimmer" />
+                <span className="h-2.5 w-14 rounded cairn-shimmer shrink-0" />
+              </div>
+            ) : null}
 
             <div className="flex flex-wrap items-center gap-1 text-[11px] shrink-0">
               {[
@@ -1400,7 +1954,7 @@ export function GlobalMarketsView({
               >
                 全部 ({(snapshot?.items.length ?? 0) + macroEconomy.length})
               </button>
-              {macroEconomy.length > 0 && (
+              {(macroEconomy.length > 0 || macroLoadingPanel) && (
                 <button
                   type="button"
                   onClick={() => setActiveGroup("macro_economy")}
@@ -1413,7 +1967,7 @@ export function GlobalMarketsView({
                   中美宏观
                 </button>
               )}
-              {(snapshot?.groups ?? []).map((g) => (
+              {(snapshot?.groups.length ? snapshot.groups : SKELETON_GROUPS).map((g) => (
                 <button
                   key={g.id}
                   type="button"
@@ -1449,9 +2003,11 @@ export function GlobalMarketsView({
         </div>
       )}
 
-      {/* Market Temperature & Global Macro Sentiment Dashboard (hidden in Favorites-only / single macro view) */}
-      {activeGroup !== "favorites" && activeGroup !== "macro_economy" && hasMacroDashboardData && (
-        <section className="space-y-2.5">
+      {/* Market Temperature & Global Macro Sentiment Dashboard (progressive hydration with shimmer skeletons) */}
+      {activeGroup !== "favorites" &&
+        activeGroup !== "macro_economy" &&
+        (hasMacroDashboardData || macroLoadingPanel || quotesLoading) && (
+        <section className="space-y-2.5" aria-busy={macroLoadingPanel}>
           <div className="flex items-center justify-between gap-2 px-0.5">
             <div className="flex items-center gap-2">
               <Flame className="w-3.5 h-3.5 text-amber-400" />
@@ -1463,6 +2019,9 @@ export function GlobalMarketsView({
                   ? `历史情绪与比值已同步回溯至 ${asOfDate}`
                   : "三地市场温度 · CNN/加密恐慌贪婪 · 金银比 · 中美 10Y 利差"}
               </span>
+              {macroLoadingPanel && orderedTemps.length === 0 && sentimentGauges.length === 0 && (
+                <span className="text-[10px] text-cyan-400/80 hidden md:inline">同步中</span>
+              )}
             </div>
             <button
               type="button"
@@ -1490,11 +2049,14 @@ export function GlobalMarketsView({
 
             const row2Ids = [...sentimentGauges.map((g) => g.id), ...macroRatios.map((r) => r.id)];
             const expandedRow2Idx = expandedMacroId ? row2Ids.indexOf(expandedMacroId) : -1;
+            const showTempSkeleton = orderedTemps.length === 0 && macroLoadingPanel;
+            const showSentimentSkeleton = sentimentGauges.length === 0 && macroLoadingPanel;
+            const showRatioSkeleton = macroRatios.length === 0 && (quotesLoading || (Boolean(asOfDate) && timelineLoading));
 
             return (
               <div className="space-y-3">
                 {/* Row 1: HK / US / CN Market Temperature Progress Cards (live & historical as_of, clickable for 3Y chart!) */}
-                {orderedTemps.length > 0 && (
+                {orderedTemps.length > 0 ? (
                   <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
                     {orderedTemps.map((t) => {
                       const macroId = `TEMP_${t.market}`;
@@ -1538,10 +2100,24 @@ export function GlobalMarketsView({
                                 entry={getGlobalAssetHelp("MARKET_TEMP", "市场温度", t.market)}
                               />
                             </div>
-                            <span className="text-base font-bold font-mono-num text-slate-100 shrink-0">
-                              {t.temperature}
-                              <span className="text-[11px] font-normal text-slate-500"> / 100</span>
-                            </span>
+                            <div className="flex items-center gap-2 shrink-0">
+                              {t.delta !== undefined && t.delta !== null && (
+                                <DeltaBadge
+                                  delta={t.delta}
+                                  text={formatSignedDelta(t.delta, 0)}
+                                  label={asOfDate ? "较上日" : "较昨"}
+                                  title={
+                                    t.prev_temperature !== undefined && t.prev_temperature !== null
+                                      ? `较上一交易日 (${t.prev_date ?? "上日"}: ${t.prev_temperature}) 变化 ${formatSignedDelta(t.delta, 0)}`
+                                      : undefined
+                                  }
+                                />
+                              )}
+                              <span className="text-base font-bold font-mono-num text-slate-100 shrink-0">
+                                {t.temperature}
+                                <span className="text-[11px] font-normal text-slate-500"> / 100</span>
+                              </span>
+                            </div>
                           </div>
                           <div className="h-1.5 w-full rounded-full bg-slate-800 overflow-hidden">
                             <div
@@ -1552,7 +2128,20 @@ export function GlobalMarketsView({
                             />
                           </div>
                           <div className="flex items-center justify-between text-[11px] text-slate-400 gap-2">
-                            <span className="truncate">{t.description || "综合估值与市场情绪"}</span>
+                            <div className="flex items-center gap-2 min-w-0">
+                              <span className="truncate">{t.description || "综合估值与市场情绪"}</span>
+                              {t.week_delta !== undefined && t.week_delta !== null && (
+                                <WeekDeltaInline
+                                  delta={t.week_delta}
+                                  text={formatSignedDelta(t.week_delta, 0)}
+                                  title={
+                                    t.week_temperature !== undefined && t.week_temperature !== null
+                                      ? `较 1 周前 (${t.week_date ?? "上周"}: ${t.week_temperature}) 变化 ${formatSignedDelta(t.week_delta, 0)}`
+                                      : undefined
+                                  }
+                                />
+                              )}
+                            </div>
                             <div className="flex items-center gap-2 shrink-0">
                               <span className="font-mono-num">
                                 估值 <strong className="text-slate-200">{t.valuation}</strong> · 情绪{" "}
@@ -1584,86 +2173,136 @@ export function GlobalMarketsView({
                       expandedMacroId &&
                       renderMacroExpandedCard(expandedMacroId, expandedTempIdx, orderedTemps.length)}
                   </div>
-                )}
+                ) : showTempSkeleton ? (
+                  <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                    <TemperatureSkeletonCard />
+                    <TemperatureSkeletonCard />
+                    <TemperatureSkeletonCard />
+                  </div>
+                ) : null}
 
                 {/* Row 2: Global Sentiment Gauges (CNN / Crypto F&G) + Derived Macro Ratios (4 balanced columns) */}
-                {(sentimentGauges.length > 0 || macroRatios.length > 0) && (
+                {(sentimentGauges.length > 0 ||
+                  macroRatios.length > 0 ||
+                  showSentimentSkeleton ||
+                  showRatioSkeleton) && (
                   <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4 gap-3">
-                    {sentimentGauges.map((g) => {
-                      const isExpanded = expandedMacroId === g.id;
-                      return (
-                        <div
-                          key={g.id}
-                          role="button"
-                          tabIndex={0}
-                          aria-expanded={isExpanded}
-                          onClick={() => handleToggleMacroCard(g.id)}
-                          onKeyDown={(e) => {
-                            if (e.key === "Enter" || e.key === " ") {
-                              e.preventDefault();
-                              handleToggleMacroCard(g.id);
-                            }
-                          }}
-                          className={`rounded-xl border px-4 py-3 space-y-2 transition cursor-pointer focus-visible:outline-2 focus-visible:outline-cyan-400 focus-visible:outline-offset-2 ${
-                            isExpanded
-                              ? "border-cyan-400/80 bg-cyan-500/12 ring-1 ring-cyan-400/35 shadow-lg shadow-cyan-500/10"
-                              : "border-slate-800/85 bg-[#0d1424]/95 hover:border-slate-700 hover:bg-slate-900/75"
-                          }`}
-                        >
-                          <div className="flex items-center justify-between gap-2">
-                            <div className="flex items-center gap-1.5 min-w-0">
-                              <span
-                                className={`px-1.5 py-0.5 rounded border text-[10px] font-semibold shrink-0 ${gaugeBadgeStyle(
-                                  g.id
-                                )}`}
-                              >
-                                {g.badge}
-                              </span>
-                              <span className="text-xs font-semibold text-slate-200 truncate">
-                                {g.title}
-                              </span>
-                              <HelpPopover entry={getGlobalAssetHelp(g.id, g.title, g.badge)} />
-                            </div>
-                            <span className="text-base font-bold font-mono-num text-slate-100 shrink-0">
-                              {g.score}
-                              <span className="text-[11px] font-normal text-slate-500">
-                                {" "}
-                                / {g.max_score}
-                              </span>
-                            </span>
-                          </div>
-                          <div className="h-1.5 w-full rounded-full bg-slate-800 overflow-hidden">
+                    {sentimentGauges.length > 0
+                      ? sentimentGauges.map((g) => {
+                          const isExpanded = expandedMacroId === g.id;
+                          return (
                             <div
-                              className={`h-full rounded-full transition-all ${scoreBarColor(
-                                g.score
-                              )}`}
-                              style={{ width: `${Math.max(4, Math.min(100, g.score))}%` }}
-                            />
-                          </div>
-                          <div className="flex items-center justify-between text-[11px] text-slate-400 gap-2">
-                            <span className="font-medium text-slate-200 shrink-0">{g.status}</span>
-                            <div className="flex items-center gap-2 min-w-0">
-                              <span className="font-mono-num text-[10px] text-slate-500 truncate">
-                                {g.detail}
-                              </span>
-                              <span
-                                className={`inline-flex items-center gap-0.5 text-[10px] shrink-0 ${
-                                  isExpanded ? "text-cyan-300 font-medium" : "text-slate-500"
-                                }`}
-                              >
-                                {isExpanded ? (
-                                  <ChevronUp className="w-3 h-3" />
-                                ) : (
-                                  <ChevronDown className="w-3 h-3" />
-                                )}
-                              </span>
+                              key={g.id}
+                              role="button"
+                              tabIndex={0}
+                              aria-expanded={isExpanded}
+                              onClick={() => handleToggleMacroCard(g.id)}
+                              onKeyDown={(e) => {
+                                if (e.key === "Enter" || e.key === " ") {
+                                  e.preventDefault();
+                                  handleToggleMacroCard(g.id);
+                                }
+                              }}
+                              className={`rounded-xl border px-4 py-3 space-y-2 transition cursor-pointer focus-visible:outline-2 focus-visible:outline-cyan-400 focus-visible:outline-offset-2 ${
+                                isExpanded
+                                  ? "border-cyan-400/80 bg-cyan-500/12 ring-1 ring-cyan-400/35 shadow-lg shadow-cyan-500/10"
+                                  : "border-slate-800/85 bg-[#0d1424]/95 hover:border-slate-700 hover:bg-slate-900/75"
+                              }`}
+                            >
+                              <div className="flex items-center justify-between gap-2">
+                                <div className="flex items-center gap-1.5 min-w-0">
+                                  <span
+                                    className={`px-1.5 py-0.5 rounded border text-[10px] font-semibold shrink-0 ${gaugeBadgeStyle(
+                                      g.id
+                                    )}`}
+                                  >
+                                    {g.badge}
+                                  </span>
+                                  <span className="text-xs font-semibold text-slate-200 truncate">
+                                    {g.title}
+                                  </span>
+                                  <HelpPopover entry={getGlobalAssetHelp(g.id, g.title, g.badge)} />
+                                </div>
+                                <div className="flex items-center gap-1.5 shrink-0">
+                                  {g.delta !== undefined && g.delta !== null && (
+                                    <DeltaBadge
+                                      delta={g.delta}
+                                      text={formatSignedDelta(g.delta, g.id === "CRYPTO_FNG" ? 0 : 1)}
+                                      label={g.delta_label ?? (asOfDate ? "较上日" : "较昨")}
+                                      title={
+                                        g.prev_score !== undefined && g.prev_score !== null
+                                          ? `${g.delta_label ?? "较昨"} (${g.prev_score}) 变化 ${formatSignedDelta(g.delta, g.id === "CRYPTO_FNG" ? 0 : 1)}`
+                                          : undefined
+                                      }
+                                    />
+                                  )}
+                                  <span className="text-base font-bold font-mono-num text-slate-100 shrink-0">
+                                    {g.score}
+                                    <span className="text-[11px] font-normal text-slate-500">
+                                      {" "}
+                                      / {g.max_score}
+                                    </span>
+                                  </span>
+                                </div>
+                              </div>
+                              <div className="h-1.5 w-full rounded-full bg-slate-800 overflow-hidden">
+                                <div
+                                  className={`h-full rounded-full transition-all ${scoreBarColor(
+                                    g.score
+                                  )}`}
+                                  style={{ width: `${Math.max(4, Math.min(100, g.score))}%` }}
+                                />
+                              </div>
+                              <div className="flex items-center justify-between text-[11px] text-slate-400 gap-2">
+                                <div className="flex items-center gap-2 shrink-0">
+                                  <span className="font-medium text-slate-200">{g.status}</span>
+                                  {g.week_delta !== undefined && g.week_delta !== null && (
+                                    <WeekDeltaInline
+                                      delta={g.week_delta}
+                                      text={formatSignedDelta(g.week_delta, g.id === "CRYPTO_FNG" ? 0 : 1)}
+                                      title={
+                                        g.week_score !== undefined && g.week_score !== null
+                                          ? `较 1 周前 (${g.week_score}) 变化 ${formatSignedDelta(g.week_delta, g.id === "CRYPTO_FNG" ? 0 : 1)}`
+                                          : undefined
+                                      }
+                                    />
+                                  )}
+                                </div>
+                                <div className="flex items-center gap-2 min-w-0">
+                                  <span className="font-mono-num text-[10px] text-slate-500 truncate">
+                                    {g.detail}
+                                  </span>
+                                  <span
+                                    className={`inline-flex items-center gap-0.5 text-[10px] shrink-0 ${
+                                      isExpanded ? "text-cyan-300 font-medium" : "text-slate-500"
+                                    }`}
+                                  >
+                                    {isExpanded ? (
+                                      <ChevronUp className="w-3 h-3" />
+                                    ) : (
+                                      <ChevronDown className="w-3 h-3" />
+                                    )}
+                                  </span>
+                                </div>
+                              </div>
                             </div>
-                          </div>
-                        </div>
-                      );
-                    })}
+                          );
+                        })
+                      : showSentimentSkeleton && (
+                          <>
+                            <TemperatureSkeletonCard />
+                            <TemperatureSkeletonCard />
+                          </>
+                        )}
 
-                    {macroRatios.map(renderMacroRatioCard)}
+                    {macroRatios.length > 0
+                      ? macroRatios.map(renderMacroRatioCard)
+                      : showRatioSkeleton && (
+                          <>
+                            <MacroRatioSkeletonCard />
+                            <MacroRatioSkeletonCard />
+                          </>
+                        )}
 
                     {expandedRow2Idx >= 0 &&
                       expandedMacroId &&
@@ -1677,7 +2316,8 @@ export function GlobalMarketsView({
       )}
 
       {/* Dedicated CN & US Macro Economy Section (Inflation, Fed Rate, M2/M1, PMI — 8 cards in 4x2 grid) */}
-      {(activeGroup === "all" || activeGroup === "macro_economy") && macroEconomy.length > 0 && (() => {
+      {(activeGroup === "all" || activeGroup === "macro_economy") &&
+        (macroEconomy.length > 0 || macroLoadingPanel) && (() => {
         const expIdx = expandedMacroId ? macroEconomy.findIndex((m) => m.id === expandedMacroId) : -1;
         const rowEndIdx =
           expIdx >= 0
@@ -1686,7 +2326,7 @@ export function GlobalMarketsView({
         const colInRow = expIdx >= 0 ? expIdx % macroGridCols : 0;
 
         return (
-          <section className="space-y-2.5">
+          <section className="space-y-2.5" aria-busy={macroLoadingPanel && macroEconomy.length === 0}>
             <div className="flex items-center justify-between gap-2 px-0.5">
               <div className="flex items-center gap-2">
                 <Gauge className="w-3.5 h-3.5 text-cyan-400" />
@@ -1698,7 +2338,9 @@ export function GlobalMarketsView({
                 </span>
               </div>
               <div className="flex items-center gap-2">
-                <span className="text-[10px] text-slate-600">{macroEconomy.length} 项</span>
+                <span className="text-[10px] text-slate-600">
+                  {macroEconomy.length > 0 ? `${macroEconomy.length} 项` : "同步中..."}
+                </span>
                 {activeGroup === "all" && (
                   <button
                     type="button"
@@ -1723,14 +2365,20 @@ export function GlobalMarketsView({
 
             {(showMacroEconomy || activeGroup === "macro_economy") && (
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-4 gap-3">
-                {expIdx >= 0 && expandedMacroId && rowEndIdx >= 0 ? (
-                  <>
-                    {macroEconomy.slice(0, rowEndIdx + 1).map(renderMacroRatioCard)}
-                    {renderMacroExpandedCard(expandedMacroId, colInRow, macroGridCols)}
-                    {macroEconomy.slice(rowEndIdx + 1).map(renderMacroRatioCard)}
-                  </>
+                {macroEconomy.length > 0 ? (
+                  expIdx >= 0 && expandedMacroId && rowEndIdx >= 0 ? (
+                    <>
+                      {macroEconomy.slice(0, rowEndIdx + 1).map(renderMacroRatioCard)}
+                      {renderMacroExpandedCard(expandedMacroId, colInRow, macroGridCols)}
+                      {macroEconomy.slice(rowEndIdx + 1).map(renderMacroRatioCard)}
+                    </>
+                  ) : (
+                    macroEconomy.map(renderMacroRatioCard)
+                  )
                 ) : (
-                  macroEconomy.map(renderMacroRatioCard)
+                  Array.from({ length: 8 }, (_, idx) => (
+                    <MacroRatioSkeletonCard key={`macro-skel-${idx}`} />
+                  ))
                 )}
               </div>
             )}
@@ -1739,10 +2387,32 @@ export function GlobalMarketsView({
       })()}
 
       {/* Full-Viewport Global Market Cards with Inline Row-Below Expansion */}
-      {loading && !snapshot ? (
-        <div className="rounded-xl border border-slate-800/80 bg-[#0d1424] py-16 flex items-center justify-center gap-2 text-xs text-slate-400">
-          <Loader2 className="w-4 h-4 animate-spin text-cyan-400" />
-          正在同步全球股指、贵金属、原油、汇率与债市行情...
+      {(quotesLoading || (Boolean(asOfDate) && timelineLoading)) &&
+      (!snapshot || snapshot.items.length === 0) ? (
+        <div className="space-y-5" aria-busy="true" aria-label="正在加载全球市场行情">
+          {(activeGroup === "all" || activeGroup === "favorites"
+            ? SKELETON_GROUPS.slice(0, activeGroup === "favorites" ? 1 : SKELETON_GROUPS.length)
+            : SKELETON_GROUPS.filter((g) => g.id === activeGroup)
+          ).map((group) => (
+            <section key={`skel-group-${group.id}`} className="space-y-2.5">
+              <div className="flex items-baseline justify-between gap-2 px-0.5">
+                <div className="flex items-baseline gap-2">
+                  <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-200">
+                    {activeGroup === "favorites" ? "我的收藏" : group.title}
+                  </h3>
+                  <span className="text-[11px] text-slate-500">
+                    {activeGroup === "favorites" ? "正在同步收藏行情..." : group.subtitle}
+                  </span>
+                </div>
+                <span className="text-[10px] text-slate-600 font-mono-num">{group.count} 项</span>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5 gap-3">
+                {Array.from({ length: group.count }, (_, idx) => (
+                  <MarketAssetSkeletonCard key={`skel-${group.id}-${idx}`} />
+                ))}
+              </div>
+            </section>
+          ))}
         </div>
       ) : activeGroup === "favorites" ? (
         totalFavoriteCount === 0 ? (

@@ -1,5 +1,6 @@
 import { useMemo } from "react";
 import * as echarts from "echarts";
+import { DISPLAY_TIMEZONE, formatInTimeZone } from "../../lib/date";
 import type { EquityPoint } from "../../types/api";
 import { EChartBox } from "./EChartBox";
 
@@ -15,7 +16,9 @@ export function EquityDrawdownChart({
   height = 330,
 }: EquityDrawdownChartProps) {
   const option = useMemo<echarts.EChartsOption>(() => {
-    const labels = equityCurve.map((p) => p.timestamp.slice(5, 16).replace("T", " "));
+    const labels = equityCurve.map((p) =>
+      formatInTimeZone(p.timestamp, DISPLAY_TIMEZONE, "MM/DD HH:mm")
+    );
     const eqVals = equityCurve.map((p) => p.equity);
     const bhVals = equityCurve.map((p) => p.benchmark_equity);
     const ddVals = equityCurve.map((p) => -Math.abs(p.drawdown_pct));

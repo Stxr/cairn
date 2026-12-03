@@ -1019,9 +1019,13 @@ export function SystemConnectView({
                       return (
                         <tr key={q.symbol}>
                           <td className="px-3 py-2">
-                            <span className="font-semibold text-slate-100">{q.symbol}</span>
-                            {qName && (
-                              <span className="ml-1.5 text-[11px] text-slate-400 font-sans">{qName}</span>
+                            {qName ? (
+                              <>
+                                <div className="font-semibold text-slate-100 font-sans">{qName}</div>
+                                <div className="text-[11px] text-slate-500 font-mono-num">{q.symbol}</div>
+                              </>
+                            ) : (
+                              <span className="font-semibold text-slate-100">{q.symbol}</span>
                             )}
                           </td>
                           <td className="px-3 py-2 text-right text-emerald-400">{q.last_done}</td>

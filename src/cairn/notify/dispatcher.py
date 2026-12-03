@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from dataclasses import replace
 import hashlib
 import hmac
 import platform
@@ -68,7 +69,7 @@ class ConsoleNotifier(NotificationChannel):
         lines: list[str] = []
         if sig is not None:
             sym_str = f"{sig.symbol} {message.symbol_name}".strip()
-            strat_cn = strategy_display_name(sig.strategy)
+            strat_cn = message.strategy_name.strip() or strategy_display_name(sig)
             header = f"[bold]{sym_str}[/bold] ({sig.market.value} · {sig.period.value})"
             if message.kind == NotificationKind.SIGNAL:
                 side_style = "bold green" if sig.side == SignalSide.BUY else "bold red"
@@ -125,8 +126,9 @@ class MacOSNotifier(NotificationChannel):
             side = sig.side.value if sig else "SIGNAL"
             sym = sig.symbol if sig else message.title
             title = f"Cairn {side} · {sym}"
+            strat_cn = (message.strategy_name.strip() or strategy_display_name(sig)) if sig else ""
             subtitle = (
-                f"{strategy_display_name(sig.strategy)} @ {sig.price:.4f} ({sig.market.value})"
+                f"{strat_cn} @ {sig.price:.4f} ({sig.market.value})"
                 if sig
                 else message.title
             )
@@ -201,7 +203,8 @@ class FeishuWebhookNotifier(NotificationChannel):
             if sig.target_weight is not None:
                 w_pct = sig.target_weight * 100.0
                 body_lines.append(f"**目标仓位**: {format_weight_bar(w_pct)} **`{w_pct:.0f}%`**")
-            body_lines.append(f"**策略**: `{strategy_display_name(sig.strategy)}`  |  **模式**: {exec_note}")
+            strat_cn = message.strategy_name.strip() or strategy_display_name(sig)
+            body_lines.append(f"**策略**: `{strat_cn}`  |  **模式**: {exec_note}")
         body_lines.append(f"**时间**: `{local_time}`")
         body_lines.append(f"**说明**: {message.summary}")
         for k, v in message.fields:
@@ -281,6 +284,40 @@ class SignalDispatcher:
             return await channel.send(message.signal)
         return await channel.send_message(message)
 
+    def _enrich_message(self, message: NotificationMessage) -> NotificationMessage:
+        """Resolve strategy Chinese display name & symbol name ONCE before fanning out to all channels."""
+        sig = message.signal
+        if sig is None:
+            return message
+
+        strat_cn = message.strategy_name.strip() or strategy_display_name(sig)
+        if strat_cn == sig.strategy and self.state_db is not None:
+            try:
+                row = self.state_db.get_monitor_strategy(sig.strategy)
+                if row and row.get("type"):
+                    resolved = strategy_display_name(str(row["type"]))
+                    if resolved:
+                        strat_cn = resolved
+            except Exception:
+                pass
+
+        sym_name = message.symbol_name.strip()
+        if not sym_name and self.state_db is not None:
+            sym = sig.symbol.upper().strip()
+            try:
+                names = self.state_db.get_catalog_names([sym])
+                sym_name = str(names.get(sym) or "").strip()
+                if not sym_name:
+                    st = self.state_db.get_static(sym)
+                    if st and (st.name_zh or st.name_en):
+                        sym_name = (st.name_zh or st.name_en).strip()
+            except Exception:
+                pass
+
+        if strat_cn == message.strategy_name and sym_name == message.symbol_name:
+            return message
+        return replace(message, strategy_name=strat_cn, symbol_name=sym_name)
+
     async def dispatch_message(
         self,
         message: NotificationMessage,
@@ -288,6 +325,7 @@ class SignalDispatcher:
         force: bool = False,
     ) -> dict[str, bool]:
         now = time.monotonic()
+        message = self._enrich_message(message)
         sig = message.signal
 
         if message.kind == NotificationKind.SIGNAL and sig is not None:

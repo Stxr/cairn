@@ -6,6 +6,7 @@ import {
   HistogramSeries,
   LineSeries,
   LineStyle,
+  TickMarkType,
   createChart,
   createSeriesMarkers,
   type IChartApi,
@@ -16,7 +17,7 @@ import {
   type UTCTimestamp,
 } from "lightweight-charts";
 import { BoxSelect, Check, Eye, EyeOff, Maximize2, X } from "lucide-react";
-import { formatInTimeZone } from "../../lib/date";
+import { DISPLAY_TIMEZONE, DISPLAY_TIMEZONE_LABEL, formatInTimeZone } from "../../lib/date";
 import { getIndicatorHelp } from "../../lib/glossary";
 import type { BarPoint, FillRecord, IndicatorSeriesData } from "../../types/api";
 import { HelpPopover } from "../ui/HelpPopover";
@@ -85,8 +86,27 @@ function subGroupLabel(group: string): string {
   }
 }
 
-function formatBarTime(epochSec: number, tz?: string): string {
-  return formatInTimeZone(epochSec, tz, "YYYY/MM/DD HH:mm");
+function formatBarTime(epochSec: number, period?: string): string {
+  const fmt = period === "day" ? "YYYY/MM/DD" : "YYYY/MM/DD HH:mm";
+  return formatInTimeZone(epochSec, DISPLAY_TIMEZONE, fmt);
+}
+
+function formatAxisTickMark(time: Time, tickMarkType: TickMarkType): string {
+  if (typeof time !== "number") return String(time);
+  switch (tickMarkType) {
+    case TickMarkType.Year:
+      return formatInTimeZone(time, DISPLAY_TIMEZONE, "YYYY");
+    case TickMarkType.Month:
+      return formatInTimeZone(time, DISPLAY_TIMEZONE, "YYYY/MM");
+    case TickMarkType.DayOfMonth:
+      return formatInTimeZone(time, DISPLAY_TIMEZONE, "MM/DD");
+    case TickMarkType.Time:
+      return formatInTimeZone(time, DISPLAY_TIMEZONE, "HH:mm");
+    case TickMarkType.TimeWithSeconds:
+      return formatInTimeZone(time, DISPLAY_TIMEZONE, "HH:mm:ss");
+    default:
+      return formatInTimeZone(time, DISPLAY_TIMEZONE, "MM/DD HH:mm");
+  }
 }
 
 function formatIndicatorVal(name: string, val: number): string {
@@ -318,10 +338,12 @@ export function KlineChart({
         secondsVisible: false,
         rightOffset: 8,
         barSpacing: bars.length > 1000 ? 5 : 8,
+        tickMarkFormatter: (time: Time, tickMarkType: TickMarkType) =>
+          formatAxisTickMark(time, tickMarkType),
       },
       localization: {
         timeFormatter: (t: Time) => {
-          if (typeof t === "number") return formatBarTime(t, timezone);
+          if (typeof t === "number") return formatBarTime(t, period);
           return String(t);
         },
       },
@@ -699,8 +721,8 @@ export function KlineChart({
     if (!draftBox || !onSelectDateRange || bars.length === 0) return;
     const sIdx = Math.max(0, Math.min(bars.length - 1, Math.min(draftBox.startIdx, draftBox.endIdx)));
     const eIdx = Math.max(0, Math.min(bars.length - 1, Math.max(draftBox.startIdx, draftBox.endIdx)));
-    const startIso = formatInTimeZone(bars[sIdx].time, timezone, "YYYY-MM-DD");
-    const endIso = formatInTimeZone(bars[eIdx].time, timezone, "YYYY-MM-DD");
+    const startIso = formatInTimeZone(bars[sIdx].time, DISPLAY_TIMEZONE, "YYYY-MM-DD");
+    const endIso = formatInTimeZone(bars[eIdx].time, DISPLAY_TIMEZONE, "YYYY-MM-DD");
     setDraftBox(null);
     setBrushMode(false);
     setIsDraggingBox(false);
@@ -784,8 +806,8 @@ export function KlineChart({
     const widthPx = Math.max(4, x2 - x1);
     const startBar = bars[sIdx];
     const endBar = bars[eIdx];
-    const startIso = formatInTimeZone(startBar.time, timezone, "YYYY-MM-DD");
-    const endIso = formatInTimeZone(endBar.time, timezone, "YYYY-MM-DD");
+    const startIso = formatInTimeZone(startBar.time, DISPLAY_TIMEZONE, "YYYY-MM-DD");
+    const endIso = formatInTimeZone(endBar.time, DISPLAY_TIMEZONE, "YYYY-MM-DD");
     const spanReturnPct =
       startBar.open > 0 ? ((endBar.close - startBar.open) / startBar.open) * 100 : 0;
     const barCount = eIdx - sIdx + 1;
@@ -892,17 +914,28 @@ export function KlineChart({
       <div className="flex items-center justify-between gap-2 px-3 h-11 border-b border-slate-800/70 bg-slate-900/50">
         <div className="flex items-center gap-x-2.5 min-w-0 flex-1 overflow-x-auto whitespace-nowrap text-xs">
           <div className="flex items-center gap-1.5 shrink-0">
-            <span className="font-semibold text-slate-100 tracking-wide font-mono-num">{symbol}</span>
-            {symbolName && <span className="text-slate-300 font-medium">{symbolName}</span>}
+            {symbolName ? (
+              <>
+                <span className="font-semibold text-slate-100">{symbolName}</span>
+                <span className="text-slate-400 tracking-wide font-mono-num">{symbol}</span>
+              </>
+            ) : (
+              <span className="font-semibold text-slate-100 tracking-wide font-mono-num">{symbol}</span>
+            )}
             <span className="px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 font-mono-num text-[11px]">
               {period}
             </span>
-            {timezone && <span className="text-slate-500 text-[11px] hidden 2xl:inline">{timezone}</span>}
+            <span
+              title="所有行情与图表统一按北京时间 (UTC+8) 展示"
+              className="text-slate-500 text-[11px] hidden 2xl:inline"
+            >
+              {DISPLAY_TIMEZONE_LABEL}
+            </span>
           </div>
 
           {activeBar && (
             <div className="flex items-center gap-x-2 font-mono-num text-[11px] shrink-0 pr-1">
-              <span className="text-slate-400">{formatBarTime(activeBar.time, timezone)}</span>
+              <span className="text-slate-400">{formatBarTime(activeBar.time, period)}</span>
               <span className="text-slate-400">
                 O <strong className="text-slate-200 font-medium">{activeBar.open.toFixed(3)}</strong>
               </span>
@@ -1318,7 +1351,7 @@ export function KlineChart({
               className="pointer-events-none absolute z-20 rounded-xl border border-slate-700/80 bg-[#080f1e]/92 backdrop-blur-md px-3 py-2 shadow-xl shadow-black/60 text-[11px] font-mono-num space-y-1.5"
             >
               <div className="flex items-center justify-between border-b border-slate-800/80 pb-1 text-[10px] text-slate-400">
-                <span>{formatBarTime(hoverState.bar.time, timezone)}</span>
+                <span>{formatBarTime(hoverState.bar.time, period)}</span>
                 <span className={changePct >= 0 ? "text-emerald-400 font-semibold" : "text-rose-400 font-semibold"}>
                   {changePct >= 0 ? "+" : ""}
                   {changePct.toFixed(2)}%

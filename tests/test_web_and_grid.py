@@ -1584,3 +1584,327 @@ async def test_global_markets_macro_economy_retry_concurrency_and_cache_resilien
     await mock_client.aclose()
 
 
+async def test_global_markets_split_endpoints_disk_cache_and_swr(tmp_path: Path) -> None:
+    """Split quotes/timeline/macro endpoints avoid cross-blocking, persist to disk, and support SWR refresh."""
+    import asyncio
+    import json
+    import time
+    import httpx
+
+    from cairn.service.global_market_service import GlobalMarketService
+
+    counts = {"quotes": 0, "kline": 0, "macro": 0, "sentiment": 0}
+    quote_price = 3600.0
+
+    async def _handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "ulist.np/get" in url:
+            counts["quotes"] += 1
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "diff": [
+                            {"f13": 1, "f12": "000001", "f2": quote_price, "f3": 0.5, "f4": 18.0, "f15": 3620.0, "f16": 3590.0, "f17": 3595.0, "f18": 3582.0},
+                            {"f13": 122, "f12": "XAU", "f2": 3665.0, "f3": 1.1, "f4": 40.0, "f15": 3680.0, "f16": 3620.0, "f17": 3630.0, "f18": 3625.0},
+                            {"f13": 122, "f12": "XAG", "f2": 43.9, "f3": 1.5, "f4": 0.65, "f15": 44.2, "f16": 43.1, "f17": 43.3, "f18": 43.25},
+                            {"f13": 171, "f12": "US10Y", "f2": 4.3, "f3": 0.2, "f4": 0.01, "f15": 4.35, "f16": 4.25, "f17": 4.29, "f18": 4.29},
+                            {"f13": 171, "f12": "CN10Y", "f2": 1.9, "f3": -0.1, "f4": -0.01, "f15": 1.92, "f16": 1.88, "f17": 1.91, "f18": 1.91},
+                        ]
+                    }
+                },
+            )
+        if "stock/kline/get" in url:
+            counts["kline"] += 1
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "klines": [
+                            "2026-11-14,3500,3510,3520,3490,1000,3500000",
+                            "2026-11-15,3510,3525,3530,3505,1100,3800000",
+                            "2026-11-16,3525,3580,3590,3520,1200,4200000",
+                        ]
+                    }
+                },
+            )
+        if "fearandgreed" in url:
+            counts["sentiment"] += 1
+            return httpx.Response(
+                200,
+                json={
+                    "fear_and_greed": {"score": 61.2, "rating": "greed", "previous_close": 58.0, "previous_1_week": 54.0},
+                    "fear_and_greed_historical": {"data": [{"x": 1794700800000, "y": 60.0, "rating": "greed"}]},
+                },
+            )
+        if "alternative.me" in url:
+            counts["sentiment"] += 1
+            return httpx.Response(
+                200,
+                json={"data": [{"value": "70", "value_classification": "Greed", "timestamp": "1794700800"}]},
+            )
+        if "datacenter-web.eastmoney.com" in url:
+            counts["macro"] += 1
+            report = request.url.params.get("reportName", "")
+            if report == "RPT_ECONOMY_CPI":
+                return httpx.Response(200, json={"result": {"data": [{"REPORT_DATE": "2026-10-01 00:00:00", "NATIONAL_SAME": 0.7, "NATIONAL_SEQUENTIAL": 0.1}]}})
+            if report == "RPT_ECONOMY_PPI":
+                return httpx.Response(200, json={"result": {"data": [{"REPORT_DATE": "2026-10-01 00:00:00", "BASE_SAME": -1.5}]}})
+            if report == "RPT_ECONOMY_CURRENCY_SUPPLY":
+                return httpx.Response(200, json={"result": {"data": [{"REPORT_DATE": "2026-10-01 00:00:00", "BASIC_CURRENCY_SAME": 7.4, "CURRENCY_SAME": -1.8}]}})
+            if report == "RPT_ECONOMY_PMI":
+                return httpx.Response(200, json={"result": {"data": [{"REPORT_DATE": "2026-10-01 00:00:00", "MAKE_INDEX": 50.3, "NMAKE_INDEX": 51.2}]}})
+            return httpx.Response(200, json={"result": {"data": [{"REPORT_DATE": "2026-10-01 00:00:00", "VALUE": 3.4}]}})
+        return httpx.Response(200, json={})
+
+    cache_file = tmp_path / "data" / "cache" / "global_markets_cache.json"
+    mock_client = httpx.AsyncClient(transport=httpx.MockTransport(_handler))
+    svc1 = GlobalMarketService(
+        cache_path=cache_file,
+        http_client=mock_client,
+        quote_ttl_seconds=30.0,
+        daily_history_ttl_seconds=3600.0,
+        sentiment_ttl_seconds=1800.0,
+        macro_econ_ttl_seconds=3600.0,
+        macro_retry_backoff_seconds=0.0,
+    )
+
+    # 1) /quotes only touches quotes endpoint (0 kline, 0 macro, 0 sentiment) and computes ratios immediately
+    q_snap = await svc1.get_quotes_snapshot()
+    assert counts["quotes"] == 1
+    assert counts["kline"] == 0 and counts["macro"] == 0 and counts["sentiment"] == 0
+    assert q_snap["has_sparklines"] is False
+    assert {r["id"] for r in q_snap["macro_ratios"]} == {"GOLD_SILVER_RATIO", "US_CN_SPREAD"}
+    assert next(it for it in q_snap["items"] if it["id"] == "SZZS")["price"] == 3600.0
+
+    # 2) /macro only touches sentiment + macro (0 extra quotes/kline)
+    m_snap = await svc1.get_macro_snapshot()
+    assert counts["kline"] == 0
+    assert len(m_snap["sentiment_gauges"]) == 2
+    assert len(m_snap["macro_economy"]) == 8
+
+    # 3) /timeline returns available_dates + sparklines in live mode and full items in as_of mode
+    t_live = await svc1.get_timeline_snapshot()
+    assert t_live["is_historical"] is False
+    assert t_live["available_dates"] == ["2026-11-14", "2026-11-15", "2026-11-16"]
+    assert len(t_live["sparklines"]["SZZS"]) == 3
+
+    t_hist = await svc1.get_timeline_snapshot(as_of="2026-11-15")
+    assert t_hist["is_historical"] is True
+    assert next(it for it in t_hist["items"] if it["id"] == "SZZS")["price"] == 3525.0
+
+    # Wait for async disk persistence task to flush cleanly
+    if svc1._persist_task is not None:
+        await svc1._persist_task
+    assert cache_file.exists()
+
+    # 4) Cold-restarted service instance loads disk cache with ZERO upstream HTTP calls
+    counts_before_restart = dict(counts)
+    svc2 = GlobalMarketService(
+        cache_path=cache_file,
+        http_client=mock_client,
+        quote_ttl_seconds=30.0,
+        daily_history_ttl_seconds=3600.0,
+        sentiment_ttl_seconds=1800.0,
+        macro_econ_ttl_seconds=3600.0,
+    )
+    q2 = await svc2.get_quotes_snapshot()
+    t2 = await svc2.get_timeline_snapshot()
+    m2 = await svc2.get_macro_snapshot()
+    assert counts == counts_before_restart
+    assert q2["stale"] is False
+    assert q2["has_sparklines"] is True
+    assert t2["available_dates"] == ["2026-11-14", "2026-11-15", "2026-11-16"]
+    assert len(m2["macro_economy"]) == 8
+
+    # 5) Stale disk cache triggers SWR: returns immediately with stale=True while refreshing in background
+    disk_raw = json.loads(cache_file.read_text(encoding="utf-8"))
+    disk_raw["quotes"]["saved_at"] = time.time() - 120.0
+    cache_file.write_text(json.dumps(disk_raw), encoding="utf-8")
+
+    quote_price = 3655.0
+    svc3 = GlobalMarketService(
+        cache_path=cache_file,
+        http_client=mock_client,
+        quote_ttl_seconds=30.0,
+    )
+    swr_first = await svc3.get_quotes_snapshot()
+    assert swr_first["stale"] is True
+    assert next(it for it in swr_first["items"] if it["id"] == "SZZS")["price"] == 3600.0
+
+    # Let the background SWR task finish and verify subsequent read gets fresh 3655.0
+    bg_task = svc3._bg_tasks.get("quotes")
+    if bg_task is not None:
+        await bg_task
+    swr_second = await svc3.get_quotes_snapshot()
+    assert swr_second["stale"] is False
+    assert next(it for it in swr_second["items"] if it["id"] == "SZZS")["price"] == 3655.0
+
+    await svc1.aclose()
+    await svc2.aclose()
+    await svc3.aclose()
+
+    # 6) Verify FastAPI routes for the 3 split endpoints work end-to-end
+    settings = CairnSettings(
+        CAIRN_HOME=tmp_path,
+        CAIRN_DATA_DIR=tmp_path / "app_data",
+        CAIRN_REPORTS_DIR=tmp_path / "reports",
+    )
+    settings.ensure_dirs()
+    state_db = StateDatabase(settings.cairn_data_dir / "cairn_state.sqlite")
+    store = MarketDataStore(settings.cairn_data_dir, state_db)
+    svc_api = GlobalMarketService(cache_path=cache_file, http_client=mock_client)
+    app = create_app(
+        settings=settings,
+        state_db=state_db,
+        store=store,
+        universe_path=tmp_path / "empty_uni.yaml",
+        strategies_path=settings.strategies_file,
+        global_market_service=svc_api,
+        dist_dir=tmp_path / "nonexistent_dist",
+    )
+    with TestClient(app) as client:
+        rq = client.get("/api/markets/global/quotes")
+        assert rq.status_code == 200, rq.text
+        assert len(rq.json()["groups"]) == 6
+        rt = client.get("/api/markets/global/timeline")
+        assert rt.status_code == 200, rt.text
+        assert len(rt.json()["available_dates"]) == 3
+        rm = client.get("/api/markets/global/macro")
+        assert rm.status_code == 200, rm.text
+        assert len(rm.json()["macro_economy"]) == 8
+
+    await mock_client.aclose()
+
+
+def test_temperature_sentiment_ratio_and_macro_deltas() -> None:
+    """Verify scientific prev-period & 1-week deltas across market temperatures, sentiment gauges, ratios, and macro cards."""
+    from cairn.service.global_market_service import GlobalMarketService
+    from cairn.service.news_service import _attach_temperature_deltas
+
+    # 1) Market temperature: prev trading day & 1-week delta
+    temp_hist = [
+        {"date": "2026-11-23", "temperature": 30, "valuation": 35, "sentiment": 25},
+        {"date": "2026-11-25", "temperature": 33, "valuation": 36, "sentiment": 30},
+        {"date": "2026-12-01", "temperature": 35, "valuation": 38, "sentiment": 32},
+        {"date": "2026-12-02", "temperature": 37, "valuation": 39, "sentiment": 34},
+    ]
+    enriched = _attach_temperature_deltas(
+        {"market": "HK", "temperature": 37, "valuation": 39, "sentiment": 34, "timestamp": "2026-12-02T08:00:00+00:00"},
+        temp_hist,
+    )
+    assert enriched["delta"] == 2
+    assert enriched["prev_temperature"] == 35
+    assert enriched["prev_date"] == "2026-12-01"
+    assert enriched["week_delta"] == 4
+    assert enriched["week_temperature"] == 33
+
+    # 2) Historical sentiment gauges: prev-day & 1-week delta
+    sent_hist = {
+        "CNN_FNG": [
+            {"date": "2026-11-24", "score": 21.0, "status": "极度恐慌"},
+            {"date": "2026-12-01", "score": 35.0, "status": "恐慌"},
+            {"date": "2026-12-02", "score": 32.8, "status": "恐慌"},
+        ],
+        "CRYPTO_FNG": [
+            {"date": "2026-11-25", "score": 18.0, "status": "极度恐慌"},
+            {"date": "2026-12-01", "score": 12.0, "status": "极度恐慌"},
+            {"date": "2026-12-02", "score": 12.0, "status": "极度恐慌"},
+        ],
+    }
+    gauges = GlobalMarketService._build_historical_sentiment_gauges(sent_hist, "2026-12-02")
+    cnn = next(g for g in gauges if g["id"] == "CNN_FNG")
+    btc = next(g for g in gauges if g["id"] == "CRYPTO_FNG")
+    assert cnn["delta"] == -2.2 and cnn["week_delta"] == 11.8
+    assert btc["delta"] == 0.0 and btc["week_delta"] == -6.0
+
+    # 3) Derived macro ratios: Gold/Silver ratio & US-CN 10Y spread (bp) + 1-week delta
+    items = [
+        {"id": "XAU", "price": 3653.0, "prev_close": 3620.0, "actual_date": "2026-12-02"},
+        {"id": "XAG", "price": 44.51, "prev_close": 44.51, "actual_date": "2026-12-02"},
+        {"id": "US10Y", "price": 5.06, "prev_close": 5.02, "actual_date": "2026-12-02"},
+        {"id": "CN10Y", "price": 1.55, "prev_close": 1.55, "actual_date": "2026-12-02"},
+    ]
+    daily_map = {
+        "XAU": [{"date": "2026-11-24", "close": 3500.0}, {"date": "2026-12-02", "close": 3653.0}],
+        "XAG": [{"date": "2026-11-24", "close": 43.75}, {"date": "2026-12-02", "close": 44.51}],
+        "US10Y": [{"date": "2026-11-24", "close": 4.94}, {"date": "2026-12-02", "close": 5.06}],
+        "CN10Y": [{"date": "2026-11-24", "close": 1.55}, {"date": "2026-12-02", "close": 1.55}],
+    }
+    ratios = GlobalMarketService._compute_macro_ratios(items, daily_map=daily_map)
+    gsr = next(r for r in ratios if r["id"] == "GOLD_SILVER_RATIO")
+    spread = next(r for r in ratios if r["id"] == "US_CN_SPREAD")
+    assert gsr["delta_text"] == "+0.7" and gsr["week_delta_text"] == "+2.1"
+    assert spread["delta_text"] == "+4bp" and spread["week_delta_text"] == "+12bp"
+
+    # 4) Monthly CN/US macro cards: MoM deltas & Fed bp formatting
+    macro_bundle = {
+        "US_CPI": [
+            {"date": "2026-09-01", "month": "2026-09", "cpi": 3.5, "core_cpi": 3.2},
+            {"date": "2026-10-01", "month": "2026-10", "cpi": 3.7, "core_cpi": 3.3},
+        ],
+        "US_FED_RATE": [
+            {"date": "2026-09-01", "month": "2026-09", "upper": 4.25, "lower": 4.0},
+            {"date": "2026-10-01", "month": "2026-10", "upper": 4.0, "lower": 3.75},
+        ],
+        "CN_PMI": [
+            {"date": "2026-09-01", "month": "2026-09", "mfg": 49.7, "svc": 50.8},
+            {"date": "2026-10-01", "month": "2026-10", "mfg": 50.3, "svc": 51.2},
+        ],
+    }
+    cards = {c["id"]: c for c in GlobalMarketService._build_macro_economy_cards(macro_bundle, None)}
+    assert cards["US_CPI"]["delta_text"] == "+0.2%" and cards["US_CPI"]["delta_label"] == "较上月"
+    assert cards["US_FED_RATE"]["delta_text"] == "-25bp" and cards["US_FED_RATE"]["delta_label"] == "较上期"
+    assert cards["CN_PMI"]["delta_text"] == "+0.6" and cards["CN_PMI"]["delta_label"] == "较上月"
+
+
+def test_global_market_overseas_intraday_timezone_parsing() -> None:
+    """US Sina/Eastmoney intraday timestamps (America/New_York) must convert accurately to UTC -> Beijing (+13h EST / +12h EDT)."""
+    from zoneinfo import ZoneInfo
+
+    from cairn.core.models import Period
+    from cairn.service.global_market_service import (
+        ASSETS_BY_ID,
+        NEW_YORK_TZ,
+        SHANGHAI_TZ,
+        _parse_eastmoney_kline_rows,
+        _parse_sina_intraday_bars,
+    )
+
+    spx = ASSETS_BY_ID["SPX"]
+    szzs = ASSETS_BY_ID["SZZS"]
+
+    # Winter EST (UTC-5): US 2026-12-02 12:50 -> UTC 2026-12-02 17:50 -> Beijing 2026-12-03 01:50
+    sina_us_payload = 'x=([{"d":"2026-12-02 12:50:00","o":"7418.88","h":"7419.26","l":"7417.05","c":"7419.26","v":"20388000"}]);'
+    us_bars = _parse_sina_intraday_bars(sina_us_payload, spx, Period.MIN_5, source_tz=NEW_YORK_TZ)
+    assert len(us_bars) == 1
+    assert us_bars[0].timestamp.astimezone(SHANGHAI_TZ).strftime("%Y-%m-%d %H:%M") == "2026-12-03 01:50"
+
+    # Eastmoney US intraday 5m also uses New York local time; daily stays calendar date
+    em_us_5m = _parse_eastmoney_kline_rows(
+        ["2026-12-02 12:50,7418.88,7419.26,7419.26,7417.05,20388000,0"],
+        spx,
+        Period.MIN_5,
+    )
+    assert em_us_5m[0].timestamp.astimezone(SHANGHAI_TZ).strftime("%Y-%m-%d %H:%M") == "2026-12-03 01:50"
+
+    # Summer EDT (UTC-4): US 2026-07-15 10:00 -> Beijing 2026-07-15 22:00
+    em_us_summer = _parse_eastmoney_kline_rows(
+        ["2026-07-15 10:00,7000,7010,7015,6995,1000,0"],
+        spx,
+        Period.MIN_5,
+    )
+    assert em_us_summer[0].timestamp.astimezone(SHANGHAI_TZ).strftime("%Y-%m-%d %H:%M") == "2026-07-15 22:00"
+
+    # CN intraday stays Beijing time unchanged
+    em_cn_5m = _parse_eastmoney_kline_rows(
+        ["2026-12-02 14:55,3600,3605,3610,3598,5000,0"],
+        szzs,
+        Period.MIN_5,
+    )
+    assert em_cn_5m[0].timestamp.astimezone(ZoneInfo("Asia/Shanghai")).strftime("%Y-%m-%d %H:%M") == "2026-12-02 14:55"
+
+
+
+
+

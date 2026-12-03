@@ -797,11 +797,17 @@ export function PaperTradingView({
                             {p.market}
                           </span>
                           <div>
-                            <div className="font-mono-num text-slate-100">{p.symbol}</div>
-                            {(p.symbol_name || mergedNames[p.symbol]) && (
-                              <div className="text-[11px] font-normal text-slate-500">
-                                {p.symbol_name || mergedNames[p.symbol]}
-                              </div>
+                            {p.symbol_name || mergedNames[p.symbol] ? (
+                              <>
+                                <div className="text-slate-100">
+                                  {p.symbol_name || mergedNames[p.symbol]}
+                                </div>
+                                <div className="font-mono-num text-[11px] font-normal text-slate-500">
+                                  {p.symbol}
+                                </div>
+                              </>
+                            ) : (
+                              <div className="font-mono-num text-slate-100">{p.symbol}</div>
                             )}
                           </div>
                         </div>
@@ -935,18 +941,27 @@ export function PaperTradingView({
                         <div className="font-mono-num text-[11px] text-slate-500">{t.strategy}</div>
                       </td>
                       <td className="px-3 py-3 whitespace-nowrap">
-                        <button
-                          type="button"
-                          onClick={() => openBacktestFor(t.symbol, t.strategy)}
-                          className="inline-flex items-center gap-1 font-mono-num text-slate-100 hover:text-sky-300"
-                        >
-                          {t.symbol}
-                          <ArrowUpRight className="h-3 w-3 opacity-60" />
-                        </button>
-                        {(t.symbol_name || mergedNames[t.symbol]) && (
-                          <div className="text-[11px] text-slate-500">
-                            {t.symbol_name || mergedNames[t.symbol]}
-                          </div>
+                        {t.symbol_name || mergedNames[t.symbol] ? (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => openBacktestFor(t.symbol, t.strategy)}
+                              className="inline-flex items-center gap-1 font-medium text-slate-100 hover:text-sky-300"
+                            >
+                              {t.symbol_name || mergedNames[t.symbol]}
+                              <ArrowUpRight className="h-3 w-3 opacity-60" />
+                            </button>
+                            <div className="font-mono-num text-[11px] text-slate-500">{t.symbol}</div>
+                          </>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => openBacktestFor(t.symbol, t.strategy)}
+                            className="inline-flex items-center gap-1 font-mono-num text-slate-100 hover:text-sky-300"
+                          >
+                            {t.symbol}
+                            <ArrowUpRight className="h-3 w-3 opacity-60" />
+                          </button>
                         )}
                       </td>
                       <td className="px-3 py-3 whitespace-nowrap">
@@ -1119,13 +1134,19 @@ export function PaperTradingView({
                               <tr key={bp.symbol} className="hover:bg-slate-800/30">
                                 <th
                                   scope="row"
-                                  className="bg-[#0d1424] px-3 py-2.5 font-mono-num font-medium text-slate-100"
+                                  className="bg-[#0d1424] px-3 py-2.5 font-medium text-slate-100"
                                 >
-                                  {bp.symbol}
-                                  {bp.symbol_name && (
-                                    <span className="ml-1.5 font-sans text-[11px] font-normal text-slate-500">
-                                      {bp.symbol_name}
-                                    </span>
+                                  {bp.symbol_name || mergedNames[bp.symbol] ? (
+                                    <div>
+                                      <div className="text-slate-100">
+                                        {bp.symbol_name || mergedNames[bp.symbol]}
+                                      </div>
+                                      <div className="font-mono-num text-[11px] font-normal text-slate-500">
+                                        {bp.symbol}
+                                      </div>
+                                    </div>
+                                  ) : (
+                                    <span className="font-mono-num">{bp.symbol}</span>
                                   )}
                                 </th>
                                 <td className="px-3 py-2.5 text-right font-mono-num text-slate-200">
@@ -1215,17 +1236,28 @@ export function PaperTradingView({
                               >
                                 #{o.order_id}
                               </th>
-                              <td className="px-3 py-2 whitespace-nowrap font-mono-num">
-                                <span className="text-slate-100">{o.symbol}</span>
-                                <span
-                                  className={`ml-2 rounded px-1.5 py-0.5 text-[10px] font-semibold ${
-                                    o.side === "BUY"
-                                      ? "bg-emerald-500/15 text-emerald-300"
-                                      : "bg-rose-500/15 text-rose-300"
-                                  }`}
-                                >
-                                  {o.side}
-                                </span>
+                              <td className="px-3 py-2 whitespace-nowrap">
+                                <div className="inline-flex items-center gap-2">
+                                  <div>
+                                    {mergedNames[o.symbol] ? (
+                                      <>
+                                        <div className="text-slate-100">{mergedNames[o.symbol]}</div>
+                                        <div className="font-mono-num text-[11px] text-slate-500">{o.symbol}</div>
+                                      </>
+                                    ) : (
+                                      <span className="font-mono-num text-slate-100">{o.symbol}</span>
+                                    )}
+                                  </div>
+                                  <span
+                                    className={`rounded px-1.5 py-0.5 font-mono-num text-[10px] font-semibold ${
+                                      o.side === "BUY"
+                                        ? "bg-emerald-500/15 text-emerald-300"
+                                        : "bg-rose-500/15 text-rose-300"
+                                    }`}
+                                  >
+                                    {o.side}
+                                  </span>
+                                </div>
                               </td>
                               <td className="px-3 py-2 text-right font-mono-num text-slate-200">
                                 {o.executed_quantity} / {o.quantity}

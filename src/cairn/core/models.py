@@ -143,6 +143,7 @@ class CorpAction(BaseModel):
 class Signal(BaseModel):
     signal_id: str
     strategy: str
+    strategy_display_name: str = ""
     symbol: str
     market: Market
     period: Period

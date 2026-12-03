@@ -35,7 +35,7 @@ from cairn.service.ai_service import AiService
 from cairn.service.data_sync_service import DataSource, DataSyncService
 from cairn.service.gold_radar_service import GoldRadarService
 from cairn.service.runtime_manager import RuntimeManager
-from cairn.strategy import create_strategy
+from cairn.strategy import create_strategy, get_strategy_display_name
 from cairn.strategy.base import StrategyContext
 from cairn.strategy.builtins.macro_all_weather import MacroAllWeatherStrategy
 
@@ -482,6 +482,7 @@ class MacroSignalService:
                     signal_to_send = Signal(
                         signal_id=f"{row_stype}_snapshot:{sym}:{int(latest_dt.timestamp())}",
                         strategy=row_stype,
+                        strategy_display_name=get_strategy_display_name(row_stype),
                         symbol=sym,
                         market=Market.from_symbol(sym),
                         period=Period.DAY,

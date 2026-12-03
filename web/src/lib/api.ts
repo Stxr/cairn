@@ -1,4 +1,4 @@
-import { formatInTimeZone } from "./date";
+import { DISPLAY_TIMEZONE, formatInTimeZone } from "./date";
 import type {
   AdjustMode,
   AiAnalysisResponse,
@@ -19,7 +19,10 @@ import type {
   DoctorReport,
   GlobalKlinePeriod,
   GlobalMarketKlineResponse,
+  GlobalMarketMacroResponse,
+  GlobalMarketQuotesResponse,
   GlobalMarketSnapshotResponse,
+  GlobalMarketTimelineResponse,
   GridSearchResponse,
   Jin10CalendarResponse,
   Jin10CodesResponse,
@@ -532,6 +535,32 @@ export const api = {
       qs ? `/api/markets/global?${qs}` : "/api/markets/global"
     );
   },
+  getGlobalMarketQuotes: (params?: { forceRefresh?: boolean }) => {
+    const q = new URLSearchParams();
+    if (params?.forceRefresh) q.set("force_refresh", "true");
+    const qs = q.toString();
+    return requestJson<GlobalMarketQuotesResponse>(
+      qs ? `/api/markets/global/quotes?${qs}` : "/api/markets/global/quotes"
+    );
+  },
+  getGlobalMarketTimeline: (params?: { asOf?: string | null; forceRefresh?: boolean }) => {
+    const q = new URLSearchParams();
+    if (params?.asOf) q.set("as_of", params.asOf);
+    if (params?.forceRefresh) q.set("force_refresh", "true");
+    const qs = q.toString();
+    return requestJson<GlobalMarketTimelineResponse>(
+      qs ? `/api/markets/global/timeline?${qs}` : "/api/markets/global/timeline"
+    );
+  },
+  getGlobalMarketMacro: (params?: { asOf?: string | null; forceRefresh?: boolean }) => {
+    const q = new URLSearchParams();
+    if (params?.asOf) q.set("as_of", params.asOf);
+    if (params?.forceRefresh) q.set("force_refresh", "true");
+    const qs = q.toString();
+    return requestJson<GlobalMarketMacroResponse>(
+      qs ? `/api/markets/global/macro?${qs}` : "/api/markets/global/macro"
+    );
+  },
   getGlobalMarketKline: (params: {
     assetId: string;
     period: GlobalKlinePeriod;
@@ -720,8 +749,8 @@ export const api = {
   },
 };
 
-export function formatIsoShort(iso: string | null | undefined, tz?: string): string {
-  return formatInTimeZone(iso, tz, "YYYY/MM/DD HH:mm");
+export function formatIsoShort(iso: string | null | undefined, _tz?: string): string {
+  return formatInTimeZone(iso, DISPLAY_TIMEZONE, "YYYY/MM/DD HH:mm");
 }
 
 export function formatSignedPct(v: number, digits = 2): string {

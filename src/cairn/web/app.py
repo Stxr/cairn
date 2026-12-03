@@ -393,7 +393,10 @@ def create_app(
 
         auth_svc._on_credentials_changed = _chained_reset
 
-    news_svc = news_service or NewsService(auth_service=auth_svc)
+    news_svc = news_service or NewsService(
+        auth_service=auth_svc,
+        temp_history_cache_path=cfg.cairn_data_dir / "cache" / "market_temp_history.json",
+    )
     news_svc_holder["instance"] = news_svc
     jin10_svc = jin10_service or Jin10Service(
         auth_service=auth_svc,
@@ -409,6 +412,7 @@ def create_app(
         jin10_service=jin10_svc,
     )
     global_mkt_svc = global_market_service or GlobalMarketService(
+        cache_path=cfg.cairn_data_dir / "cache" / "global_markets_cache.json",
         ops_log=ops_db,
         jin10_service=jin10_svc,
     )
@@ -665,6 +669,10 @@ def create_app(
             yield
         finally:
             shutdown_event.set()
+            if hasattr(global_mkt_svc, "aclose"):
+                await global_mkt_svc.aclose()
+            if hasattr(news_svc, "aclose"):
+                await news_svc.aclose()
             await runtime_mgr.shutdown()
             await auth_svc.cancel_oauth_flow()
 
@@ -1407,28 +1415,82 @@ def create_app(
             ],
         }
 
-    # --- Global Markets Dashboard (Zero Longbridge Quota, Live + Timeline + Multi-Period K-line) ---
+    # --- Global Markets Dashboard (Zero Longbridge Quota, Split Parallel APIs + Disk SWR + Multi-Period K-line) ---
+
+    async def _safe_market_temperatures(
+        *,
+        as_of: str | None = None,
+        force_refresh: bool = False,
+        timeout_seconds: float = 5.0,
+    ) -> dict[str, Any]:
+        if not auth_svc.get_status().get("ready"):
+            return {}
+        try:
+            return await asyncio.wait_for(
+                news_svc.get_market_temperatures(
+                    as_of=as_of,
+                    force_refresh=force_refresh,
+                ),
+                timeout=timeout_seconds,
+            )
+        except Exception:
+            return {}
+
+    @app.get("/api/markets/global/quotes")
+    async def get_global_market_quotes(
+        force_refresh: bool = Query(default=False),
+    ) -> dict[str, Any]:
+        try:
+            return await global_mkt_svc.get_quotes_snapshot(force_refresh=force_refresh)
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail=f"拉取全球市场实时报价失败：{exc}") from exc
+
+    @app.get("/api/markets/global/timeline")
+    async def get_global_market_timeline(
+        as_of: str | None = Query(default=None, description="可选历史日期 YYYY-MM-DD，用于时间轴回溯"),
+        force_refresh: bool = Query(default=False),
+    ) -> dict[str, Any]:
+        try:
+            return await global_mkt_svc.get_timeline_snapshot(
+                as_of=as_of,
+                force_refresh=force_refresh,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail=f"拉取全球市场历史时间轴失败：{exc}") from exc
+
+    @app.get("/api/markets/global/macro")
+    async def get_global_market_macro(
+        as_of: str | None = Query(default=None, description="可选历史日期 YYYY-MM-DD，用于时间轴回溯"),
+        force_refresh: bool = Query(default=False),
+    ) -> dict[str, Any]:
+        try:
+            temps, macro_payload = await asyncio.gather(
+                _safe_market_temperatures(as_of=as_of, force_refresh=force_refresh),
+                global_mkt_svc.get_macro_snapshot(
+                    as_of=as_of,
+                    force_refresh=force_refresh,
+                ),
+            )
+            macro_payload["market_temperatures"] = temps
+            return macro_payload
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail=f"拉取全球宏观与情绪指标失败：{exc}") from exc
 
     @app.get("/api/markets/global")
     async def get_global_markets(
         as_of: str | None = Query(default=None, description="可选历史日期 YYYY-MM-DD，用于时间轴回溯"),
         force_refresh: bool = Query(default=False),
     ) -> dict[str, Any]:
-        temps: dict[str, Any] = {}
-        if auth_svc.get_status().get("ready"):
-            try:
-                temps = await news_svc.get_market_temperatures(
+        try:
+            temps, snap = await asyncio.gather(
+                _safe_market_temperatures(as_of=as_of, force_refresh=force_refresh),
+                global_mkt_svc.get_snapshot(
                     as_of=as_of,
                     force_refresh=force_refresh,
-                )
-            except Exception:
-                temps = {}
-        try:
-            return await global_mkt_svc.get_snapshot(
-                as_of=as_of,
-                force_refresh=force_refresh,
-                market_temperatures=temps,
+                ),
             )
+            snap["market_temperatures"] = temps
+            return snap
         except Exception as exc:
             raise HTTPException(status_code=503, detail=f"拉取全球市场行情失败：{exc}") from exc
 

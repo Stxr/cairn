@@ -11,6 +11,8 @@ export { dayjs };
 export type { Dayjs };
 
 export const ISO_DATE_FORMAT = "YYYY-MM-DD";
+export const DISPLAY_TIMEZONE = "Asia/Shanghai";
+export const DISPLAY_TIMEZONE_LABEL = "北京时间";
 const WEEKDAY_CN = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"] as const;
 
 export function isValidIsoDate(raw: unknown): raw is string {
@@ -24,15 +26,15 @@ export function parseIsoDate(raw: string | null | undefined): Dayjs | null {
 }
 
 export function todayIso(): string {
-  return dayjs().format(ISO_DATE_FORMAT);
+  return dayjs().tz(DISPLAY_TIMEZONE).format(ISO_DATE_FORMAT);
 }
 
 export function daysAgoIso(days: number): string {
-  return dayjs().subtract(days, "day").format(ISO_DATE_FORMAT);
+  return dayjs().tz(DISPLAY_TIMEZONE).subtract(days, "day").format(ISO_DATE_FORMAT);
 }
 
 export function ytdStartIso(): string {
-  return dayjs().startOf("year").format(ISO_DATE_FORMAT);
+  return dayjs().tz(DISPLAY_TIMEZONE).startOf("year").format(ISO_DATE_FORMAT);
 }
 
 export function subtractCalendarDays(isoDate: string, days: number): string {
@@ -61,14 +63,15 @@ export function formatDateWithWeekday(iso: string): string {
 
 export function formatInTimeZone(
   input: string | number | null | undefined,
-  tz?: string,
+  tz: string = DISPLAY_TIMEZONE,
   fmt = "YYYY/MM/DD HH:mm"
 ): string {
   if (input === null || input === undefined || input === "") return "—";
   const d = typeof input === "number" ? dayjs.unix(input) : dayjs(input);
   if (!d.isValid()) return String(input);
+  const effTz = tz || DISPLAY_TIMEZONE;
   try {
-    return tz ? d.tz(tz).format(fmt) : d.format(fmt);
+    return d.tz(effTz).format(fmt);
   } catch {
     return d.utc().format(fmt);
   }

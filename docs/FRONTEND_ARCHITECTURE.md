@@ -230,8 +230,9 @@ flowchart LR
    - 在高频切换标的、拖动历史时间轴或快速点击卡片展开 K 线时（`GlobalMarketsView`、`MarketResearchView`、`BacktestWorkbench`、`StrategyCompareView`），每次异步请求自增局部 `seqRef.current`，响应返回时校验序号一致才写入 state，彻底杜绝慢请求覆盖快请求。
 3. **Keep-Alive 节能守卫（`active` prop）**：
    - 后台保活页面虽然保留 DOM 与图表状态，但所有定时任务均以 `active` 为前置条件（例如 `GlobalMarketsView` 30s 实时行情刷新、`OpsCenterView` 后台任务进度轮询、`LiveMonitorView` SSE 连接管理），切走后零多余网络消耗。
-4. **乐观缓存与跨端持久化**：
+4. **乐观缓存、分片并行加载与骨架屏**：
    - 全球市场红心收藏以 SQLite（`/api/markets/global/favorites`）为权威数据源，同时写入 `localStorage` 作为离线/首屏秒开乐观缓存。
+   - 全球市场总览页（`GlobalMarketsView`）将首屏数据拆分为 `quotes`（极速报价）、`timeline`（3 年时间轴与 30 日 sparkline）、`macro`（三地温度 + 情绪 + 中美宏观）3 路独立并行请求，彻底消除慢接口木桶效应；实时视图额外将合成快照缓存至 `localStorage`（`cairn.global.snapshot.v1`）实现 0ms 刷新秒开，冷态则通过 `.cairn-shimmer` 分区骨架屏与卡片内迷你折线占位实现零 CLS 渐进渲染，30s 自动轮询仅请求轻量的 `quotes` 端点。
 
 ---
 

@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import os
 import time
 from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 
 from longbridge.openapi import AsyncContentContext, AsyncQuoteContext, Market as LbMarket
@@ -82,17 +85,72 @@ def _serialize_market_temp(market: Market, temp: Any) -> dict[str, Any]:
     }
 
 
+def _attach_temperature_deltas(
+    item: dict[str, Any],
+    hist: list[dict[str, Any]],
+    *,
+    ref_date: str | None = None,
+) -> dict[str, Any]:
+    """Enrich a market temperature snapshot with previous trading day and 1-week deltas."""
+    if not hist:
+        return item
+    cur_temp = int(item.get("temperature", 0) or 0)
+    cur_date = (ref_date or str(item.get("timestamp") or "")[:10]).strip()
+    if len(cur_date) != 10:
+        cur_date = date.today().isoformat()
+
+    # Previous trading day: latest record strictly before current temperature date
+    prev_rec: dict[str, Any] | None = None
+    for rec in reversed(hist):
+        rec_date = str(rec.get("date") or "")[:10]
+        if rec_date and rec_date < cur_date:
+            prev_rec = rec
+            break
+
+    # 1-week baseline: latest record on or before (cur_date - 7 days)
+    week_rec: dict[str, Any] | None = None
+    try:
+        week_cutoff = (date.fromisoformat(cur_date) - timedelta(days=7)).isoformat()
+    except ValueError:
+        week_cutoff = ""
+    if week_cutoff:
+        for rec in reversed(hist):
+            rec_date = str(rec.get("date") or "")[:10]
+            if rec_date and rec_date <= week_cutoff:
+                week_rec = rec
+                break
+
+    enriched = dict(item)
+    if prev_rec is not None:
+        prev_temp = int(prev_rec.get("temperature", 0) or 0)
+        enriched["prev_temperature"] = prev_temp
+        enriched["prev_date"] = str(prev_rec.get("date") or "")[:10]
+        enriched["delta"] = cur_temp - prev_temp
+    if week_rec is not None:
+        week_temp = int(week_rec.get("temperature", 0) or 0)
+        enriched["week_temperature"] = week_temp
+        enriched["week_date"] = str(week_rec.get("date") or "")[:10]
+        enriched["week_delta"] = cur_temp - week_temp
+    return enriched
+
+
 class NewsService:
     """Fetches Longbridge news, community discussion topics, and market temperature over HTTP."""
+
+    _TEMP_HIST_DISK_VERSION = 1
+    _TEMP_HIST_DISK_TTL = 21600.0  # 6h fresh TTL for daily baseline comparison
+    _TEMP_HIST_MAX_AGE = 7 * 86400.0
 
     def __init__(
         self,
         *,
         auth_service: AuthService,
         ttl_seconds: float = 180.0,
+        temp_history_cache_path: Path | None = None,
     ) -> None:
         self.auth_service = auth_service
         self.ttl_seconds = ttl_seconds
+        self._temp_hist_cache_path = temp_history_cache_path
         self._lock = asyncio.Lock()
         self._content_ctx: AsyncContentContext | None = None
         self._quote_ctx: AsyncQuoteContext | None = None
@@ -102,6 +160,150 @@ class NewsService:
         self._temp_hist_cache: dict[tuple[str, int], tuple[float, list[dict[str, Any]]]] = {}
         self._temp_hist_lock = asyncio.Lock()
         self._last_temp_hist_call: float = 0.0
+        self._bg_baseline_task: asyncio.Task[Any] | None = None
+        self._persist_lock = asyncio.Lock()
+        self._persist_task: asyncio.Task[Any] | None = None
+        self._persist_dirty: bool = False
+
+        if self._temp_hist_cache_path is not None:
+            self._load_temp_hist_disk_cache()
+
+    def _load_temp_hist_disk_cache(self) -> None:
+        path = self._temp_hist_cache_path
+        if path is None or not path.exists():
+            return
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            return
+        if not isinstance(raw, dict) or raw.get("version") != self._TEMP_HIST_DISK_VERSION:
+            return
+        entries = raw.get("entries")
+        if not isinstance(entries, dict):
+            return
+        now_wall = time.time()
+        now_mono = time.monotonic()
+        for mkt_code, entry in entries.items():
+            if not isinstance(entry, dict):
+                continue
+            saved_at = entry.get("saved_at")
+            records = entry.get("records")
+            if not isinstance(saved_at, (int, float)) or not isinstance(records, list) or not records:
+                continue
+            age = max(0.0, now_wall - float(saved_at))
+            if age > self._TEMP_HIST_MAX_AGE:
+                continue
+            days = int(entry.get("days") or 30)
+            self._temp_hist_cache[(str(mkt_code), days)] = (now_mono - age, records)
+
+    @staticmethod
+    def _write_disk_json_sync(path: Path, payload: dict[str, Any]) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+        try:
+            tmp_path.write_text(
+                json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
+                encoding="utf-8",
+            )
+            os.replace(tmp_path, path)
+        finally:
+            if tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
+
+    def _schedule_persist_temp_hist(self) -> None:
+        if self._temp_hist_cache_path is None:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._persist_dirty = True
+        if self._persist_task is not None and not self._persist_task.done():
+            return
+        path = self._temp_hist_cache_path
+
+        async def _persist() -> None:
+            try:
+                async with self._persist_lock:
+                    while self._persist_dirty:
+                        self._persist_dirty = False
+                        now_wall = time.time()
+                        now_mono = time.monotonic()
+                        entries: dict[str, Any] = {}
+                        for (mkt_code, days), (mono_ts, records) in self._temp_hist_cache.items():
+                            if not records:
+                                continue
+                            # Keep recent 30 records on disk (enough for prev day + 1-week delta without bloat)
+                            prev_entry = entries.get(mkt_code)
+                            if prev_entry is None or days <= int(prev_entry.get("days", 9999)):
+                                entries[mkt_code] = {
+                                    "saved_at": now_wall - max(0.0, now_mono - mono_ts),
+                                    "days": min(days, 30),
+                                    "records": records[-30:],
+                                }
+                        payload = {
+                            "version": self._TEMP_HIST_DISK_VERSION,
+                            "entries": entries,
+                        }
+                        await asyncio.to_thread(self._write_disk_json_sync, path, payload)
+            except Exception:
+                pass
+            finally:
+                self._persist_task = None
+                if self._persist_dirty:
+                    self._schedule_persist_temp_hist()
+
+        self._persist_task = loop.create_task(_persist())
+
+    def _get_cached_temp_history(self, market: Market) -> tuple[list[dict[str, Any]] | None, bool]:
+        """Return (records, is_stale) from any cached history window for this market without network IO."""
+        now = time.monotonic()
+        best: tuple[float, list[dict[str, Any]]] | None = None
+        for (mkt_code, _days), (ts, recs) in self._temp_hist_cache.items():
+            if mkt_code == market.value and recs:
+                if best is None or ts > best[0]:
+                    best = (ts, recs)
+        if best is None:
+            return None, True
+        return best[1], (now - best[0]) >= self._TEMP_HIST_DISK_TTL
+
+    def _schedule_temp_baseline_warmup(self, markets: list[Market]) -> None:
+        if not markets:
+            return
+        if self._bg_baseline_task is not None and not self._bg_baseline_task.done():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+
+        async def _warm() -> None:
+            try:
+                for m in markets:
+                    try:
+                        await self.get_market_temperature_history(m, days=30, force_refresh=False)
+                    except Exception:
+                        continue
+            finally:
+                self._bg_baseline_task = None
+
+        self._bg_baseline_task = loop.create_task(_warm())
+
+    async def aclose(self) -> None:
+        tasks = [
+            t
+            for t in (self._bg_baseline_task, self._persist_task)
+            if t is not None and not t.done()
+        ]
+        self._bg_baseline_task = None
+        self._persist_task = None
+        for t in tasks:
+            t.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     def reset_clients(self) -> None:
         self._content_ctx = None
@@ -188,7 +390,7 @@ class NewsService:
                         break
                 if picked is not None:
                     temp_val = int(picked.get("temperature", 0) or 0)
-                    out[m.value] = {
+                    base_item = {
                         "market": m.value,
                         "temperature": temp_val,
                         "valuation": int(picked.get("valuation", 0) or 0),
@@ -196,6 +398,11 @@ class NewsService:
                         "description": str(picked.get("description") or _temperature_fallback_desc(temp_val)),
                         "timestamp": f"{picked['date']}T00:00:00+00:00",
                     }
+                    out[m.value] = _attach_temperature_deltas(
+                        base_item,
+                        hist,
+                        ref_date=str(picked.get("date") or target_date)[:10],
+                    )
             return out
 
         now = time.monotonic()
@@ -210,14 +417,35 @@ class NewsService:
 
         if missing:
             _, qctx = await self._get_contexts()
-            for m in missing:
+
+            async def _fetch_temp(mkt: Market) -> tuple[Market, dict[str, Any] | None]:
                 try:
-                    raw = await qctx.market_temperature(MARKET_TO_LB[m])
-                    item = _serialize_market_temp(m, raw)
-                    self._temp_cache[m.value] = (now, item)
-                    out[m.value] = item
+                    raw = await qctx.market_temperature(MARKET_TO_LB[mkt])
+                    return mkt, _serialize_market_temp(mkt, raw)
                 except Exception:
-                    pass
+                    return mkt, None
+
+            fetched = await asyncio.gather(*(_fetch_temp(m) for m in missing))
+            fetched_at = time.monotonic()
+            for m, item in fetched:
+                if item is not None:
+                    self._temp_cache[m.value] = (fetched_at, item)
+                    out[m.value] = item
+
+        # Attach prev-day & 1-week deltas from local history cache (0ms); warm missing baselines in background
+        need_baseline: list[Market] = []
+        for m in markets:
+            item = out.get(m.value)
+            if item is None:
+                continue
+            hist_recs, is_stale = self._get_cached_temp_history(m)
+            if hist_recs:
+                out[m.value] = _attach_temperature_deltas(item, hist_recs)
+            if is_stale:
+                need_baseline.append(m)
+        if need_baseline:
+            self._schedule_temp_baseline_warmup(need_baseline)
+
         return out
 
     async def get_market_temperature_history(
@@ -266,6 +494,8 @@ class NewsService:
                 }
             ordered = [by_date[k] for k in sorted(by_date.keys())]
             self._temp_hist_cache[cache_key] = (time.monotonic(), ordered)
+            if ordered:
+                self._schedule_persist_temp_hist()
             return ordered
 
     async def get_symbol_intel(
