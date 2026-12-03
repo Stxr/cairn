@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 from cairn.core.config import CairnSettings
@@ -549,6 +550,78 @@ def test_free_csi300_etf_ratio_refresher_zero_token_end_to_end(tmp_path: Path) -
     # (500 + 300 + 200 + 200 亿份) * 4.0 元 = 4800 亿 / 500000 亿 = 0.96%
     assert rep["summary"]["latest_etf_total_mv_yi"] == 4800.0
     assert rep["summary"]["latest_ratio_pct"] == 0.96
+
+
+def test_tushare_auth_error_redacts_token_and_short_circuits_macro_sync(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Expired Tushare token must redact raw secret from error messages and abort macro batch on 1st call."""
+    import httpx
+
+    from cairn.data.tushare import TushareAuthError, TushareError, TushareHttpClient, TushareSyncer
+
+    secret_token = "deadbeef1234567890abcdef1234567890abcdef1234567890abcdef12345678"
+    call_count = 0
+
+    class _FakeResp:
+        status_code = 200
+        text = ""
+
+        def __init__(self, payload: dict) -> None:
+            self._payload = payload
+
+        def json(self) -> dict:
+            return self._payload
+
+    class _FakeHttpxClient:
+        def __init__(self, payload: dict) -> None:
+            self._payload = payload
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def post(self, _url: str, json: dict | None = None):  # noqa: A002
+            nonlocal call_count
+            call_count += 1
+            return _FakeResp(self._payload)
+
+    # 1) Token expired (code=-1) -> TushareAuthError with redacted token
+    expired_payload = {"code": -1, "msg": f"您的token已失效: {secret_token}", "data": None}
+    monkeypatch.setattr(httpx, "Client", lambda **_kw: _FakeHttpxClient(expired_payload))
+
+    client = TushareHttpClient(token=secret_token, min_interval_seconds=0.0, max_retries=2)
+    with pytest.raises(TushareAuthError) as exc_info:
+        client.query("us_tycr", {})
+    assert secret_token not in str(exc_info.value)
+    assert "***" in str(exc_info.value)
+    assert call_count == 1
+
+    # 2) sync_macro_incremental short-circuits after 1st auth error instead of firing 30 requests
+    call_count = 0
+    db = StateDatabase(tmp_path / "cairn_state.sqlite")
+    store = MarketDataStore(tmp_path, db)
+    macro = MacroDataStore(tmp_path, market_store=store)
+    syncer = TushareSyncer(client=client, store=store, state_db=db, macro=macro)
+    res = syncer.sync_macro_incremental(scopes={"us"}, lookback_days=7)
+
+    assert call_count == 1
+    assert list(res["errors"].keys()) == ["auth"]
+    assert secret_token not in res["errors"]["auth"]
+    assert "***" in res["errors"]["auth"]
+
+    # 3) Per-interface permission error (no "token" in msg) remains regular TushareError (not auth abort)
+    call_count = 0
+    perm_payload = {"code": 40203, "msg": "抱歉，您没有接口访问权限，权限的具体详情访问...", "data": None}
+    monkeypatch.setattr(httpx, "Client", lambda **_kw: _FakeHttpxClient(perm_payload))
+    client2 = TushareHttpClient(token=secret_token, min_interval_seconds=0.0, max_retries=1)
+    with pytest.raises(TushareError) as exc_info2:
+        client2.query("us_tycr", {})
+    assert not isinstance(exc_info2.value, TushareAuthError)
+
 
 
 

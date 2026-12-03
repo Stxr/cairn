@@ -34,12 +34,20 @@ LAUNCHD_LABEL = "com.cairn.gdrive-backup"
 VALID_INTERVAL_HOURS: tuple[int, ...] = (1, 2, 4, 6, 12, 24)
 DEFAULT_LAUNCHD_PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 
+STAGE_TIMEOUT_SECONDS: dict[str, float] = {
+    "sqlite_snapshot": 600.0,
+    "config": 600.0,
+    "reports": 1800.0,
+    "macro_archive": 3600.0,
+    "market_cache": 14400.0,
+}
+
 STAGE_LABELS: dict[str, str] = {
     "sqlite_snapshot": "SQLite 状态快照",
-    "market_cache": "K 线 Parquet 缓存",
-    "macro_archive": "Tushare 宏观归档",
     "config": "观察池与策略配置",
     "reports": "回测报告归档",
+    "macro_archive": "Tushare 宏观归档",
+    "market_cache": "K 线 Parquet 缓存",
 }
 
 EXCLUDED_FILE_PATTERNS: tuple[str, ...] = (
@@ -497,12 +505,11 @@ class BackupService:
         if dry_run:
             base_flags.append("--dry-run")
 
-        # Build the exact planned stage sequence upfront so UI can show 1/N .. N/N live progress
+        # Build the exact planned stage sequence upfront so UI can show 1/N .. N/N live progress.
+        # Lightweight critical stages (config/reports/macro) run BEFORE the large market_cache
+        # stage so a heavy Parquet catchup never starves config or macro backups.
         sqlite_src = self.settings.cairn_data_dir / "cairn_state.sqlite"
-        planned_dirs: list[tuple[str, Path, str]] = [
-            ("market_cache", self.settings.cairn_data_dir / "cache", f"{target_remote}/data/cache"),
-            ("macro_archive", self.settings.cairn_data_dir / "macro", f"{target_remote}/data/macro"),
-        ]
+        planned_dirs: list[tuple[str, Path, str]] = []
         if not data_only:
             planned_dirs.extend(
                 [
@@ -510,6 +517,12 @@ class BackupService:
                     ("reports", self.settings.cairn_reports_dir, f"{target_remote}/reports"),
                 ]
             )
+        planned_dirs.extend(
+            [
+                ("macro_archive", self.settings.cairn_data_dir / "macro", f"{target_remote}/data/macro"),
+                ("market_cache", self.settings.cairn_data_dir / "cache", f"{target_remote}/data/cache"),
+            ]
+        )
 
         stages: list[dict[str, Any]] = []
         if sqlite_src.is_file():
@@ -625,7 +638,15 @@ class BackupService:
                     f"{target_remote}/data/cairn_state.sqlite",
                     *base_flags,
                 ]
-                res = _exec_rclone(cmd, 600.0, "sqlite_snapshot")
+                snap_timeout = STAGE_TIMEOUT_SECONDS.get("sqlite_snapshot", 600.0)
+                try:
+                    res = _exec_rclone(cmd, snap_timeout, "sqlite_snapshot")
+                except subprocess.TimeoutExpired as exc:
+                    stage_map["sqlite_snapshot"]["status"] = "error"
+                    stage_map["sqlite_snapshot"]["detail"] = f"上传超时（>{int(snap_timeout)}s）"
+                    raise RuntimeError(
+                        f"上传 SQLite 快照超时（>{int(snap_timeout)}s）"
+                    ) from exc
                 if res.returncode != 0:
                     stage_map["sqlite_snapshot"]["status"] = "error"
                     err = (res.stderr or res.stdout or "").strip()
@@ -659,7 +680,18 @@ class BackupService:
                     *base_flags,
                     *RCLONE_FILTER_FLAGS,
                 ]
-                res = _exec_rclone(cmd, 3600.0, stage_name)
+                stage_timeout = STAGE_TIMEOUT_SECONDS.get(stage_name, 3600.0)
+                try:
+                    res = _exec_rclone(cmd, stage_timeout, stage_name)
+                except subprocess.TimeoutExpired as exc:
+                    stage_map[stage_name]["status"] = "error"
+                    stage_map[stage_name]["duration_seconds"] = round(time.monotonic() - st_t0, 2)
+                    stage_map[stage_name]["detail"] = (
+                        f"同步超时（>{int(stage_timeout)}s，已上传部分文件，下次自动续传）"
+                    )
+                    raise RuntimeError(
+                        f"同步 {stage_name} 超时（>{int(stage_timeout)}s），已完成部分增量上传，下次运行将自动断点续传"
+                    ) from exc
                 if res.returncode != 0:
                     stage_map[stage_name]["status"] = "error"
                     err = (res.stderr or res.stdout or "").strip()
@@ -730,6 +762,9 @@ class BackupService:
             finished_at = datetime.now(timezone.utc)
             duration_sec = round(time.monotonic() - t0, 2)
             err_msg = str(exc)
+            for s in stages:
+                if s.get("status") == "running":
+                    s["status"] = "error"
             completed = sum(1 for s in stages if s["status"] == "ok")
             err_progress = {
                 "completed_stages": completed,
@@ -1013,12 +1048,12 @@ class BackupService:
                 }
             )
 
-        # 2-5. Directory scopes
+        # 2-5. Directory scopes (lightweight critical stages first, matching run_backup order)
         dir_scopes: list[tuple[str, Path]] = [
-            ("market_cache", self.settings.cairn_data_dir / "cache"),
-            ("macro_archive", self.settings.cairn_data_dir / "macro"),
             ("config", self.settings.config_dir),
             ("reports", self.settings.cairn_reports_dir),
+            ("macro_archive", self.settings.cairn_data_dir / "macro"),
+            ("market_cache", self.settings.cairn_data_dir / "cache"),
         ]
         for name, folder in dir_scopes:
             if not folder.is_dir():

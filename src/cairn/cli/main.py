@@ -1784,7 +1784,7 @@ def backup_run_cmd(
             mirror=mirror,
             dry_run=dry_run,
         )
-    except (RuntimeError, ValueError) as exc:
+    except Exception as exc:
         dur = round(time.monotonic() - t0, 2)
         err_msg = str(exc)
         ops_db.safe_record_api_error(

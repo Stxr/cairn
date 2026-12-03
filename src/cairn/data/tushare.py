@@ -116,6 +116,21 @@ class TushareError(RuntimeError):
     """Raised when a Tushare HTTP API call fails after retries."""
 
 
+class TushareAuthError(TushareError):
+    """Raised when the configured Tushare token is invalid or expired."""
+
+
+_TUSHARE_AUTH_ERROR_HINTS: tuple[str, ...] = (
+    "失效",
+    "无效",
+    "不对",
+    "不正确",
+    "过期",
+    "invalid",
+    "expired",
+)
+
+
 class TushareHttpClient:
     """Polite, rate-limited, retry-capable Tushare HTTP JSON client."""
 
@@ -138,6 +153,21 @@ class TushareHttpClient:
         self._last_call_monotonic: float = 0.0
         self.total_requests: int = 0
         self.rate_limit_hits: int = 0
+
+    def _redact(self, text: str) -> str:
+        """Mask the configured token in any remote error payload before logging/persisting."""
+        if not text or not self.token:
+            return text
+        return text.replace(self.token, "***")
+
+    @staticmethod
+    def _is_token_auth_error(code: Any, msg: str) -> bool:
+        low = (msg or "").lower()
+        if "token" not in low:
+            return False
+        if code in (-1, "-1", 40101, "40101"):
+            return True
+        return any(hint in low for hint in _TUSHARE_AUTH_ERROR_HINTS)
 
     def _sleep_for_spacing(self) -> None:
         if self.min_interval_seconds <= 0 or self._last_call_monotonic <= 0:
@@ -182,7 +212,7 @@ class TushareHttpClient:
 
             if resp.status_code == 429 or resp.status_code >= 500:
                 self.rate_limit_hits += 1
-                last_err = TushareError(f"HTTP {resp.status_code}: {resp.text[:200]}")
+                last_err = TushareError(f"HTTP {resp.status_code}: {self._redact(resp.text[:200])}")
                 if attempt < self.max_retries:
                     body_txt = resp.text[:200]
                     wait_s = (
@@ -197,15 +227,18 @@ class TushareHttpClient:
             try:
                 body = resp.json()
             except Exception as exc:
-                raise TushareError(f"Tushare {api_name} 返回非 JSON: {resp.text[:200]}") from exc
+                raise TushareError(f"Tushare {api_name} 返回非 JSON: {self._redact(resp.text[:200])}") from exc
 
             code = body.get("code")
-            msg = str(body.get("msg") or "")
+            msg = self._redact(str(body.get("msg") or ""))
             if code in (0, "0", None):
                 data = body.get("data") or {}
                 cols = data.get("fields") or []
                 items = data.get("items") or []
                 return [dict(zip(cols, row)) for row in items]
+
+            if self._is_token_auth_error(code, msg):
+                raise TushareAuthError(f"Tushare {api_name} 鉴权失败 (code={code}): {msg}")
 
             is_concurrency_limited = (
                 "线程" in msg
@@ -3024,6 +3057,7 @@ class TushareSyncer:
 
         updated: dict[str, int] = {}
         errors: dict[str, str] = {}
+        auth_aborted = False
 
         def _dir_latest_yyyymmdd(category: str, col: str = "trade_date") -> str | None:
             d = self.macro.root / category
@@ -3058,9 +3092,16 @@ class TushareSyncer:
             key: str,
             fn: Callable[[], int],
         ) -> None:
+            nonlocal auth_aborted
+            if auth_aborted:
+                return
             try:
                 cnt = fn()
                 updated[key] = cnt
+            except TushareAuthError as exc:
+                auth_aborted = True
+                errors["auth"] = str(exc)
+                log(f"  WARN macro_incremental {key} (token失效，终止后续 Tushare 刷新): {exc}")
             except Exception as exc:
                 errors[key] = str(exc)
                 log(f"  WARN macro_incremental {key}: {exc}")

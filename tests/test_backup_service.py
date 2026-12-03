@@ -104,10 +104,10 @@ def test_backup_service_sqlite_wal_snapshot_and_rclone_exclusions(tmp_path: Path
     assert res["sqlite_snapshot_bytes"] > 0
     assert [s["name"] for s in res["stages"]] == [
         "sqlite_snapshot",
-        "market_cache",
-        "macro_archive",
         "config",
         "reports",
+        "macro_archive",
+        "market_cache",
     ]
 
     # Single-file copyto MUST NOT receive --exclude filter flags (rclone rejects filters on single files)
@@ -315,3 +315,87 @@ def test_backup_stage_diffs_and_progress_lifecycle(tmp_path: Path) -> None:
     assert by_name2["market_cache"]["synced"] is False
     assert by_name2["market_cache"]["pending_files"] == 1
     assert by_name2["macro_archive"]["synced"] is True
+
+
+def test_backup_timeout_marks_stage_error_preserves_lightweight_stages_and_finishes_job_run(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Timeout on heavy market_cache must not starve config/reports/macro, must mark stage error,
+    and CLI `cairn backup run` must always finalize `job_runs` as `failed` (never stuck `running`)."""
+    from typer.testing import CliRunner
+
+    from cairn.cli.main import app as cli_app
+    from cairn.data.ops_log import OpsLogDatabase
+
+    settings = load_settings(home=tmp_path)
+    settings.ensure_dirs()
+    StateDatabase(settings.cairn_data_dir / "cairn_state.sqlite")
+    (settings.cairn_data_dir / "cache" / "bars").mkdir(parents=True, exist_ok=True)
+    (settings.cairn_data_dir / "cache" / "bars" / "a.parquet").write_bytes(b"PAR1")
+    (settings.cairn_data_dir / "macro").mkdir(parents=True, exist_ok=True)
+    (settings.cairn_data_dir / "macro" / "m.parquet").write_bytes(b"PAR1")
+    (settings.cairn_reports_dir / "r.html").write_text("ok", encoding="utf-8")
+
+    timeouts_seen: dict[str, float] = {}
+
+    def _timeout_runner(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+        exe = Path(cmd[0]).name
+        if exe == "rclone":
+            sub = cmd[1] if len(cmd) > 1 else ""
+            if sub == "listremotes":
+                return subprocess.CompletedProcess(cmd, 0, stdout="gdrive:\n", stderr="")
+            if sub in ("copyto", "copy", "sync"):
+                dst = cmd[3]
+                timeouts_seen[dst] = timeout
+                if dst.endswith("/data/cache"):
+                    raise subprocess.TimeoutExpired(cmd, timeout)
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    svc = BackupService(
+        settings,
+        rclone_bin="/opt/homebrew/bin/rclone",
+        command_runner=_timeout_runner,
+        launchagents_dir=tmp_path / "LaunchAgents",
+        platform_name="darwin",
+    )
+
+    with pytest.raises(RuntimeError, match="同步 market_cache 超时"):
+        svc.run_backup(source="launchd")
+
+    # market_cache gets the 4h catchup timeout (14400s), and earlier lightweight stages finished first
+    assert timeouts_seen["gdrive:cairn-backup/data/cache"] == 14400.0
+    st = svc.get_status(include_remote=False)
+    assert st["last_status"] == "error"
+    assert st["running"] is False
+    by_stage = {s["name"]: s for s in st["stages"]}
+    assert by_stage["sqlite_snapshot"]["status"] == "ok"
+    assert by_stage["config"]["status"] == "ok"
+    assert by_stage["reports"]["status"] == "ok"
+    assert by_stage["macro_archive"]["status"] == "ok"
+    assert by_stage["market_cache"]["status"] == "error"
+
+    # CLI `cairn backup run` must catch even unexpected exceptions (e.g. raw TimeoutExpired)
+    # and finalize the `gdrive_backup` row in cairn_ops.sqlite as `failed` + log `ops_backup` error.
+    def _boom_run_backup(self: BackupService, **_kwargs: Any) -> dict[str, Any]:
+        raise subprocess.TimeoutExpired(["rclone", "copy"], 14400.0)
+
+    monkeypatch.setenv("CAIRN_HOME", str(tmp_path))
+    monkeypatch.setattr(BackupService, "run_backup", _boom_run_backup)
+
+    runner = CliRunner()
+    cli_res = runner.invoke(cli_app, ["backup", "run", "--source", "cli", "--no-alert"])
+    assert cli_res.exit_code == 1
+
+    ops_db = OpsLogDatabase(settings.cairn_data_dir / "cairn_ops.sqlite")
+    runs = ops_db.list_job_runs(job_name="gdrive_backup", limit=5)
+    assert len(runs) == 1
+    assert runs[0]["status"] == "failed"
+    assert runs[0]["finished_at"] is not None
+    assert "timed out" in runs[0]["error_message"]
+
+    errs = ops_db.list_api_errors(source="ops_backup", limit=5)
+    assert len(errs) == 1
+    assert errs[0]["error_type"] == "TimeoutExpired"
+
