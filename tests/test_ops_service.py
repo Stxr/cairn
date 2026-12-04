@@ -826,5 +826,124 @@ def test_background_sync_decoupled_from_trimmed_watchlist(tmp_path: Path) -> Non
     assert ("511010.SH", "1m") not in seen_sources
 
 
+def test_ops_daily_sync_short_circuits_tushare_auth_error_without_retries_or_macro_starvation(
+    tmp_path: Path,
+) -> None:
+    from cairn.data.tushare import TushareAuthError
+
+    # 1) TushareAuthError must be non-retryable so retry_async never burns backoff retries
+    auth_err = TushareAuthError("Tushare daily 鉴权失败 (code=-1): 您的token已失效: ***")
+    assert is_non_retryable_error(auth_err) is True
+    assert is_non_retryable_error(RuntimeError("您的token已失效")) is True
+
+    retry_calls = {"n": 0}
+
+    async def _fail_ts_auth() -> None:
+        retry_calls["n"] += 1
+        raise auth_err
+
+    with pytest.raises(RetryExhaustedError) as exc_info:
+        asyncio.run(retry_async(_fail_ts_auth, max_retries=5, sleep_fn=_noop_sleep))
+    assert retry_calls["n"] == 1
+    assert exc_info.value.retries_used == 0
+    assert exc_info.value.non_retryable is True
+
+    # 2) Stage 3 day-only CN loop must abort after 1st TushareAuthError, record 1 error, and still run free macro refresh
+    settings, state_db, store, ops_db, auth_svc = _make_ops_env(tmp_path)
+    t0 = datetime(2024, 1, 2, 0, 0, tzinfo=timezone.utc)
+    t1 = datetime(2026, 12, 2, 16, 0, tzinfo=timezone.utc)
+    day_only_syms = ["000001.SZ", "000002.SZ", "300001.SZ", "511010.SH"]
+    for sym in day_only_syms:
+        state_db.upsert_sync_coverage(
+            symbol=sym,
+            period="day",
+            session="intraday",
+            earliest_ts=t0,
+            latest_ts=t1,
+            bar_count=500,
+        )
+
+    tushare_calls: list[str] = []
+    macro_calls: list[dict[str, Any]] = []
+
+    class _ExpiredTushareSync(_FakeDataSyncService):
+        is_tushare_configured = True
+
+        async def sync_symbol(self, *, symbol: str, period: Period, source: DataSource = DataSource.AUTO, **kwargs):
+            if source == DataSource.TUSHARE:
+                tushare_calls.append(symbol)
+                raise auth_err
+            return await super().sync_symbol(symbol=symbol, period=period, source=source, **kwargs)
+
+        async def refresh_macro_datasets(self, **kwargs: Any) -> dict[str, Any]:
+            macro_calls.append(kwargs)
+            return {"updated_tables": 3, "rows_upserted": 42, "errors": {}}
+
+    fake_sync = _ExpiredTushareSync({})
+    ops_svc = OpsService(
+        settings=settings,
+        auth_service=auth_svc,
+        state_db=state_db,
+        store=store,
+        ops_db=ops_db,
+        data_sync_service=fake_sync,  # type: ignore[arg-type]
+        sleep_fn=_noop_sleep,
+    )
+
+    res = asyncio.run(
+        ops_svc.run_daily_sync(
+            markets={Market.CN, Market.HK},
+            periods=(Period.MIN_1, Period.DAY),
+            source=DataSource.LONGBRIDGE,
+            max_retries=15,
+            trigger_source="launchd",
+            alert_on_failure=False,
+            sync_macro=True,
+        )
+    )
+
+    # Longbridge synced 600519.SH + 700.HK (4 tasks); Tushare tried ONLY 1 symbol, 0 retries, skipped remaining 3
+    assert res["status"] == "partial_failed"
+    assert res["succeeded_items"] == 4
+    assert res["total_items"] == 8
+    assert res["failed_count"] == 1
+    assert res["retries_total"] == 0
+    assert len(tushare_calls) == 1
+    assert "跳过其余 3" in res["summary"]
+
+    # Only 1 ops_sync error row logged in cairn_ops.sqlite (not 4 or 24!)
+    errs = ops_db.list_api_errors(source="ops_sync")
+    assert len(errs) == 1
+    assert errs[0]["error_type"] == "TushareAuthError"
+    assert errs[0]["context"]["attempts"] == 1
+    assert errs[0]["context"]["retries_used"] == 0
+    assert errs[0]["context"]["non_retryable"] is True
+    assert errs[0]["context"]["aborted_remaining"] == 3
+
+    # Stage 4 macro refresh still ran with include_tushare=False (free public refreshers unblocked!)
+    assert len(macro_calls) == 1
+    assert macro_calls[0]["include_free"] is True
+    assert macro_calls[0]["include_tushare"] is False
+
+    # 3) Explicit source=TUSHARE in Stage 2 also aborts immediately after 1st auth error
+    tushare_calls.clear()
+    res_ts = asyncio.run(
+        ops_svc.run_daily_sync(
+            markets={Market.CN, Market.HK},
+            periods=(Period.DAY,),
+            source=DataSource.TUSHARE,
+            max_retries=15,
+            trigger_source="cli",
+            alert_on_failure=False,
+            sync_macro=False,
+        )
+    )
+    assert res_ts["status"] == "failed"
+    assert res_ts["failed_count"] == 1
+    assert res_ts["retries_total"] == 0
+    assert len(tushare_calls) == 1
+
+
+
 
 

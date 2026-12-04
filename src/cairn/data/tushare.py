@@ -151,6 +151,7 @@ class TushareHttpClient:
         self.max_retries = max(1, max_retries)
         self.timeout_seconds = timeout_seconds
         self._last_call_monotonic: float = 0.0
+        self._auth_error: TushareAuthError | None = None
         self.total_requests: int = 0
         self.rate_limit_hits: int = 0
 
@@ -185,6 +186,8 @@ class TushareHttpClient:
         """Execute a single Tushare HTTP JSON query with spacing & 429 retry."""
         if not self.token:
             raise TushareError("未配置 TUSHARE_TOKEN，无法调用 Tushare 接口。")
+        if self._auth_error is not None:
+            raise self._auth_error
 
         payload: dict[str, Any] = {
             "api_name": api_name,
@@ -238,7 +241,9 @@ class TushareHttpClient:
                 return [dict(zip(cols, row)) for row in items]
 
             if self._is_token_auth_error(code, msg):
-                raise TushareAuthError(f"Tushare {api_name} 鉴权失败 (code={code}): {msg}")
+                err = TushareAuthError(f"Tushare {api_name} 鉴权失败 (code={code}): {msg}")
+                self._auth_error = err
+                raise err
 
             is_concurrency_limited = (
                 "线程" in msg
@@ -2208,6 +2213,8 @@ class TushareSyncer:
                             end_date=end_str,
                             close_by_date=close_by_date,
                         )
+                    except TushareAuthError:
+                        raise
                     except Exception:
                         pass
             else:

@@ -600,12 +600,18 @@ def test_tushare_auth_error_redacts_token_and_short_circuits_macro_sync(
     assert "***" in str(exc_info.value)
     assert call_count == 1
 
+    # 1b) Subsequent queries on the same client instance immediately re-raise without extra HTTP calls
+    with pytest.raises(TushareAuthError):
+        client.query("daily", {"ts_code": "000001.SZ"})
+    assert call_count == 1
+
     # 2) sync_macro_incremental short-circuits after 1st auth error instead of firing 30 requests
     call_count = 0
+    client_macro = TushareHttpClient(token=secret_token, min_interval_seconds=0.0, max_retries=2)
     db = StateDatabase(tmp_path / "cairn_state.sqlite")
     store = MarketDataStore(tmp_path, db)
     macro = MacroDataStore(tmp_path, market_store=store)
-    syncer = TushareSyncer(client=client, store=store, state_db=db, macro=macro)
+    syncer = TushareSyncer(client=client_macro, store=store, state_db=db, macro=macro)
     res = syncer.sync_macro_incremental(scopes={"us"}, lookback_days=7)
 
     assert call_count == 1

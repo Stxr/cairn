@@ -518,6 +518,7 @@ class DataSyncService:
         lookback_days: int = 20,
         include_daily_basic: bool = True,
         include_free: bool = True,
+        include_tushare: bool = True,
         sync_csi300_bars: bool = False,
         interval: float = 1.65,
         backoff: float = 65.0,
@@ -539,7 +540,7 @@ class DataSyncService:
         errors: dict[str, str] = {}
 
         # 1) Tushare full-column incremental refresh first (when enabled & configured)
-        if self.is_tushare_configured:
+        if include_tushare and self.is_tushare_configured:
             try:
                 ts_syncer = self.build_tushare_syncer(interval=interval, backoff=backoff)
                 tushare_out = await asyncio.to_thread(
@@ -555,7 +556,10 @@ class DataSyncService:
                 tushare_out = {"skipped": False, "error": str(exc)}
                 errors["tushare"] = str(exc)
         else:
-            tushare_out = {"skipped": True, "reason": "tushare_not_configured_or_disabled"}
+            tushare_out = {
+                "skipped": True,
+                "reason": "tushare_auth_short_circuited" if not include_tushare else "tushare_not_configured_or_disabled",
+            }
 
         # 2) Free public refreshers (0-token fallback & daily fill for anything Tushare missed/skipped)
         if include_free:

@@ -38,6 +38,7 @@ from cairn.data.integrity import BarGap
 from cairn.data.ops_log import OpsLogDatabase
 from cairn.data.quota import QuotaBudgetExceededError, StateDatabase
 from cairn.data.storage import MarketDataStore
+from cairn.data.tushare import TushareAuthError
 from cairn.notify.cards import build_ops_alert_card
 from cairn.notify.dispatcher import compute_feishu_sign
 from cairn.notify.lark_bot import LarkAppNotifier
@@ -101,14 +102,26 @@ class RetryExhaustedError(RuntimeError):
 
 def is_non_retryable_error(exc: Exception) -> bool:
     """Return True for permanent auth/quota/validation errors where retrying 15x is pointless."""
-    if isinstance(exc, (QuotaBudgetExceededError, AuthRequiredError, ValueError, PermissionError)):
+    if isinstance(
+        exc,
+        (QuotaBudgetExceededError, AuthRequiredError, TushareAuthError, ValueError, PermissionError),
+    ):
         return True
     if isinstance(exc, OpenApiException):
         code = getattr(exc, "code", None)
         if code in _NON_RETRYABLE_OPENAPI_CODES:
             return True
     msg = str(exc).lower()
-    if "301607" in msg or "unauthorized" in msg or "invalid token" in msg or "token expired" in msg:
+    if (
+        "301607" in msg
+        or "unauthorized" in msg
+        or "invalid token" in msg
+        or "token expired" in msg
+        or "鉴权失败" in msg
+        or "token已失效" in msg
+        or "token无效" in msg
+        or "token过期" in msg
+    ):
         return True
     return False
 
@@ -575,11 +588,13 @@ class OpsService:
                             f"{'不可重试中止' if exc.non_retryable else f'重试 {exc.retries_used} 次后仍失败'}: "
                             f"{err_msg[:140]}[/bold red]"
                         )
-                        if isinstance(exc.last_error, (QuotaBudgetExceededError, AuthRequiredError)):
+                        if isinstance(exc.last_error, (QuotaBudgetExceededError, AuthRequiredError, TushareAuthError)):
                             aborted_reason = err_msg
                             break
 
         # 3) Best-effort refresh of day-only CN symbols (Tushare, 0 Longbridge quota)
+        tushare_auth_failed = False
+        tushare_skipped = 0
         if not aborted_reason and day_only_cn_list:
             start_day_dt = now_utc - timedelta(days=days_daily)
             for d_idx, sym in enumerate(day_only_cn_list, 1):
@@ -619,6 +634,8 @@ class OpsService:
                     item_ms = (time.monotonic() - t_item) * 1000.0
                     retries_total += exc.retries_used
                     err_msg = str(exc.last_error)
+                    is_ts_auth = isinstance(exc.last_error, TushareAuthError)
+                    skipped_remaining = (len(day_only_cn_list) - d_idx) if is_ts_auth else 0
                     self.ops_db.safe_record_api_error(
                         source="ops_sync",
                         endpoint=f"{sym}:day:tushare",
@@ -633,12 +650,18 @@ class OpsService:
                             "provider": "tushare",
                             "attempts": exc.attempts,
                             "retries_used": exc.retries_used,
+                            "non_retryable": exc.non_retryable,
+                            **({"aborted_remaining": skipped_remaining} if is_ts_auth else {}),
                             "trigger": trigger_source,
                         },
                     )
                     failed_items.append(
                         {
-                            "target": f"{sym} (day · tushare)",
+                            "target": (
+                                f"tushare:auth (跳过其余 {skipped_remaining} 只仅日线 A 股)"
+                                if is_ts_auth and skipped_remaining > 0
+                                else f"{sym} (day · tushare)"
+                            ),
                             "symbol": sym,
                             "period": "day",
                             "attempts": exc.attempts,
@@ -646,6 +669,15 @@ class OpsService:
                             "error": err_msg,
                         }
                     )
+                    if is_ts_auth:
+                        tushare_auth_failed = True
+                        tushare_skipped = skipped_remaining
+                        self.console.print(
+                            f"[bold yellow]⚠ Tushare 鉴权失败，已终止仅日线 A 股刷新"
+                            f"（跳过其余 {skipped_remaining} 只；如需静默请在 ~/.cairn/.env 设置 "
+                            f"TUSHARE_ENABLED=false 或更新 TUSHARE_TOKEN）: {err_msg[:140]}[/bold yellow]"
+                        )
+                        break
 
         # 4) Incremental macro/research archive refresh (CN/US) so macro dashboards & D1 strategies never go stale
         macro_refresh_result: dict[str, Any] | None = None
@@ -658,12 +690,15 @@ class OpsService:
                 macro_scopes.add("us")
             if macro_scopes:
                 try:
-                    macro_refresh_result = await refresh_macro_fn(
-                        scopes=macro_scopes,
-                        lookback_days=max(days_daily, 20),
-                        include_daily_basic=("cn" in macro_scopes),
-                        include_free=True,
-                    )
+                    macro_kwargs: dict[str, Any] = {
+                        "scopes": macro_scopes,
+                        "lookback_days": max(days_daily, 20),
+                        "include_daily_basic": ("cn" in macro_scopes),
+                        "include_free": True,
+                    }
+                    if tushare_auth_failed:
+                        macro_kwargs["include_tushare"] = False
+                    macro_refresh_result = await refresh_macro_fn(**macro_kwargs)
                     m_errs = (macro_refresh_result or {}).get("errors") or {}
                     for err_k, err_v in m_errs.items():
                         self.ops_db.safe_record_api_error(
@@ -705,9 +740,10 @@ class OpsService:
             )
         elif succeeded > 0:
             status = "partial_failed"
+            skip_note = f"，因 Tushare 鉴权失败跳过其余 {tushare_skipped} 项" if tushare_skipped > 0 else ""
             summary = (
-                f"部分失败：成功 {succeeded}/{total_tasks}，失败 {len(failed_items)} 项"
-                f"（最多重试 {max_retries} 次，累计重试 {retries_total} 次）"
+                f"部分失败：成功 {succeeded}/{total_tasks}，失败 {len(failed_items)} 项{skip_note}"
+                f"（最多重试 {max_retries} 次，累计重试 {retries_total} 次{macro_note}）"
             )
         else:
             status = "failed"
@@ -753,6 +789,8 @@ class OpsService:
                 "api_calls": api_calls_total,
                 "macro_updated_tables": int((macro_refresh_result or {}).get("updated_tables", 0)),
                 "macro_errors": len((macro_refresh_result or {}).get("errors") or {}),
+                "tushare_auth_aborted": tushare_auth_failed,
+                "tushare_skipped_count": tushare_skipped,
             },
         )
 
