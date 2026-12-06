@@ -1,4 +1,4 @@
-"""Free, zero-token public Chinese macro data refresher (Eastmoney + CSIndex + SSE).
+"""Free, zero-token public Chinese macro data refresher (Eastmoney + CSIndex + SSE + SZSE + Tencent).
 
 Keeps `~/.cairn/data/macro/` up-to-date even when Tushare is disabled or expired,
 strictly matching Cairn's existing Parquet schemas (`CN10Y`, `000300.SH` `index_dailybasic`,
@@ -8,6 +8,7 @@ parallel tables.
 
 from __future__ import annotations
 
+import re
 from datetime import date, datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -20,7 +21,13 @@ EASTMONEY_DATACENTER_URL = "https://datacenter-web.eastmoney.com/api/data/v1/get
 EASTMONEY_PUSH2_URL = "https://push2.eastmoney.com/api/qt/stock/get"
 EASTMONEY_FUND_LSJZ_URL = "https://api.fund.eastmoney.com/f10/lsjz"
 SSE_COMMON_QUERY_URL = "https://query.sse.com.cn/commonQuery.do"
+SZSE_SHOW_REPORT_URL = "https://www.szse.cn/api/report/ShowReport/data"
+TENCENT_QUOTE_URL = "https://qt.gtimg.cn/q="
 CSINDEX_PERF_URL = "https://www.csindex.com.cn/csindex-home/perf/index-perf"
+
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+_SIX_DIGIT_RE = re.compile(r"\b(\d{6})\b")
+_ISO_DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
 
 _TZ_SH = ZoneInfo("Asia/Shanghai")
 
@@ -140,6 +147,155 @@ def _ts_code_to_eastmoney_secid(ts_code: str) -> str:
     code, _, suffix = ts_code.upper().strip().partition(".")
     prefix = "1" if suffix == "SH" else "0"
     return f"{prefix}.{code}"
+
+
+def _ts_code_to_tencent_symbol(ts_code: str) -> str:
+    code, _, suffix = ts_code.upper().strip().partition(".")
+    prefix = "sh" if suffix == "SH" else "sz"
+    return f"{prefix}{code}"
+
+
+def _extract_tencent_quote_parts(text: str, ts_code: str) -> list[str] | None:
+    """Extract `~`-delimited quote fields for `ts_code` from a Tencent `qt.gtimg.cn` response."""
+    qq_sym = _ts_code_to_tencent_symbol(ts_code).lower()
+    prefix = f"v_{qq_sym}="
+    for raw_line in (text or "").splitlines():
+        line = raw_line.strip()
+        if not line.lower().startswith(prefix):
+            continue
+        _, _, rhs = line.partition("=")
+        payload = rhs.strip().rstrip(";").strip()
+        if len(payload) >= 2 and payload[0] == '"' and payload[-1] == '"':
+            payload = payload[1:-1]
+        if not payload:
+            return None
+        return payload.split("~")
+    return None
+
+
+def parse_tencent_index_mv(
+    text: str,
+    *,
+    ts_code: str = "000300.SH",
+    require_post_close: bool = True,
+) -> tuple[bool, dict[str, Any] | None]:
+    """Parse Tencent `qt.gtimg.cn` snapshot for index float market cap (`[44]` in 亿元) and float shares (`[72]`).
+
+    Returns `(valid_quote, row)`:
+    - `(False, None)` when payload is missing/malformed (caller should try fallback source).
+    - `(True, None)` when quote is valid but skipped by `require_post_close` (mid-session intraday).
+    - `(True, row)` when a post-close `float_mv` row is extracted.
+    """
+    parts = _extract_tencent_quote_parts(text, ts_code)
+    if not parts or len(parts) <= 45:
+        return False, None
+    ts_raw = parts[30].strip() if len(parts) > 30 else ""
+    if len(ts_raw) < 14 or not ts_raw[:14].isdigit():
+        return False, None
+    try:
+        quote_dt = datetime.strptime(ts_raw[:14], "%Y%m%d%H%M%S").replace(tzinfo=_TZ_SH)
+    except ValueError:
+        return False, None
+    float_mv_yi = _to_float(parts[44])
+    if float_mv_yi is None or float_mv_yi <= 0:
+        return False, None
+    if require_post_close and quote_dt.date() == datetime.now(_TZ_SH).date() and quote_dt.hour < 15:
+        return True, None
+    out: dict[str, Any] = {
+        "ts_code": ts_code.upper().strip(),
+        "trade_date": quote_dt.strftime("%Y%m%d"),
+        "float_mv": round(float_mv_yi * 1e8, 2),
+    }
+    if len(parts) > 72:
+        float_share = _to_float(parts[72])
+        if float_share is not None and float_share > 0:
+            out["float_share"] = float_share
+    return True, out
+
+
+def parse_szse_etf_shares(
+    payload: Any,
+    target_codes: set[str],
+) -> dict[str, list[dict[str, Any]]]:
+    """Parse SZSE `ShowReport/data` (`CATALOGID=1945`, `TABKEY=tab1`) into `fund_share` schema (`fd_share` in 万份)."""
+    blocks = payload if isinstance(payload, list) else ([payload] if isinstance(payload, dict) else [])
+    block: dict[str, Any] | None = None
+    for item in blocks:
+        if isinstance(item, dict) and isinstance(item.get("data"), list):
+            block = item
+            break
+    if block is None:
+        return {}
+
+    meta = block.get("metadata") if isinstance(block.get("metadata"), dict) else {}
+    d8 = _date_str_to_yyyymmdd(meta.get("subname"))
+    if not d8:
+        cols = meta.get("cols") if isinstance(meta.get("cols"), dict) else {}
+        m_date = _ISO_DATE_RE.search(str(cols.get("dqgm") or ""))
+        if m_date:
+            d8 = _date_str_to_yyyymmdd(m_date.group(0))
+    if not d8:
+        return {}
+
+    clean_targets = {c.split(".")[0].strip() for c in target_codes}
+    by_ts: dict[str, list[dict[str, Any]]] = {}
+    for r in block["data"]:
+        if not isinstance(r, dict):
+            continue
+        raw_key = _HTML_TAG_RE.sub("", str(r.get("sys_key") or "")).strip()
+        m_code = _SIX_DIGIT_RE.search(raw_key)
+        sec_code = m_code.group(1) if m_code else raw_key
+        if not sec_code or sec_code not in clean_targets:
+            continue
+        raw_vol = str(r.get("dqgm") or "").replace(",", "").strip()
+        vol_wan = _to_float(raw_vol)
+        if vol_wan is None or vol_wan <= 0:
+            continue
+        ts_code = f"{sec_code}.SZ"
+        by_ts.setdefault(ts_code, []).append(
+            {
+                "ts_code": ts_code,
+                "trade_date": d8,
+                "fd_share": round(vol_wan, 4),
+                "fund_type": "ETF",
+                "market": "SZ",
+            }
+        )
+    return by_ts
+
+
+def parse_tencent_etf_share(
+    text: str,
+    *,
+    ts_code: str,
+    share_date: str | None = None,
+) -> dict[str, Any] | None:
+    """Parse Tencent `qt.gtimg.cn` ETF total shares (`[72]`/`[73]` in 份) into `fund_share` schema (万份)."""
+    parts = _extract_tencent_quote_parts(text, ts_code)
+    if not parts or len(parts) <= 72:
+        return None
+    shares_raw = _to_float(parts[72]) or (len(parts) > 73 and _to_float(parts[73])) or None
+    if not isinstance(shares_raw, float) or shares_raw <= 0:
+        return None
+    d8 = _date_str_to_yyyymmdd(share_date) if share_date else None
+    if not d8:
+        ts_raw = parts[30].strip() if len(parts) > 30 else ""
+        if len(ts_raw) < 14 or not ts_raw[:14].isdigit():
+            return None
+        try:
+            q_date = datetime.strptime(ts_raw[:14], "%Y%m%d%H%M%S").date()
+        except ValueError:
+            return None
+        d8 = _prev_weekday(q_date).strftime("%Y%m%d")
+    clean_ts = ts_code.upper().strip()
+    _, _, mkt = clean_ts.partition(".")
+    return {
+        "ts_code": clean_ts,
+        "trade_date": d8,
+        "fd_share": round(shares_raw / 1e4, 4),
+        "fund_type": "ETF",
+        "market": mkt or "SZ",
+    }
 
 
 def parse_eastmoney_push2_index_mv(
@@ -281,22 +437,23 @@ def refresh_csi300_etf_ratio_free(
     lookback_days: int = 10,
     timeout: float = 12.0,
     client: httpx.Client | None = None,
+    as_of: date | None = None,
 ) -> dict[str, Any]:
     """Zero-token refresher for CSI 300 float_mv + Top-4 CSI 300 ETF `fund_share` & `fund_nav`.
 
     Sources:
-    - `000300.SH` post-close `float_mv` / `total_mv`: Eastmoney `push2` (`1.000300`, `f117`/`f116`).
+    - `000300.SH` post-close `float_mv`: Tencent `qt.gtimg.cn` (`sh000300`) with Eastmoney `push2` fallback.
       Enriches existing PE-only rows without losing `pe_ttm`, and skips dates that already carry `float_mv`.
     - SH ETFs (`510300.SH`, `510310.SH`, `510330.SH`) daily `fund_share`: SSE official `query.sse.com.cn`
-      (supports recent historical lookback) with Eastmoney `push2` fallback.
-    - SZ ETF (`159919.SZ`) daily `fund_share`: Eastmoney `push2` (`0.159919`, `f84`), date-aligned to SSE
-      confirmed settlement date (`T-1`).
+      (supports recent historical lookback) with Tencent `qt.gtimg.cn` -> Eastmoney `push2` fallback.
+    - SZ ETF (`159919.SZ`) daily `fund_share`: SZSE official `www.szse.cn/api/report/ShowReport/data`
+      (`CATALOGID=1945`) with Tencent `qt.gtimg.cn` -> Eastmoney `push2` fallback.
     - All 4 ETFs daily `fund_nav`: Eastmoney Tiantian Fund `f10/lsjz` (full historical daily NAV).
     """
     summary: dict[str, Any] = {"updated": {}, "errors": {}}
     own_client = client is None
     http = client or httpx.Client(timeout=timeout, headers=_DEFAULT_HEADERS, follow_redirects=True)
-    today_cn = datetime.now(_TZ_SH).date()
+    today_cn = as_of or datetime.now(_TZ_SH).date()
 
     def _get_json_retry(url: str, *, params: dict[str, Any], headers: dict[str, str] | None = None, attempts: int = 2) -> Any:
         last_exc: Exception | None = None
@@ -313,14 +470,43 @@ def refresh_csi300_etf_ratio_free(
         assert last_exc is not None
         raise last_exc
 
+    def _get_tencent_quote(ts_code: str) -> str:
+        qq_sym = _ts_code_to_tencent_symbol(ts_code)
+        r = http.get(f"{TENCENT_QUOTE_URL}{qq_sym}")
+        r.raise_for_status()
+        return r.text
+
     try:
-        # 1) CSI 300 post-close float_mv from Eastmoney push2
+        # 1) CSI 300 post-close float_mv: Tencent qt.gtimg.cn primary -> Eastmoney push2 fallback
         try:
-            body_mv = _get_json_retry(
-                EASTMONEY_PUSH2_URL,
-                params={"secid": "1.000300", "fields": "f43,f57,f58,f84,f85,f86,f116,f117"},
-            )
-            mv_row = parse_eastmoney_push2_index_mv(body_mv, ts_code="000300.SH", require_post_close=True)
+            mv_row: dict[str, Any] | None = None
+            mv_errors: list[str] = []
+            mv_fetched = False
+            try:
+                qq_text = _get_tencent_quote("000300.SH")
+                ok_qq, qq_row = parse_tencent_index_mv(qq_text, ts_code="000300.SH", require_post_close=True)
+                if ok_qq:
+                    mv_fetched = True
+                    mv_row = qq_row
+                else:
+                    mv_errors.append("tencent: invalid or empty sh000300 quote payload")
+            except Exception as exc:
+                mv_errors.append(f"tencent: {exc}")
+
+            if not mv_fetched:
+                try:
+                    body_mv = _get_json_retry(
+                        EASTMONEY_PUSH2_URL,
+                        params={"secid": "1.000300", "fields": "f43,f57,f58,f84,f85,f86,f116,f117"},
+                    )
+                    mv_row = parse_eastmoney_push2_index_mv(body_mv, ts_code="000300.SH", require_post_close=True)
+                    mv_fetched = True
+                except Exception as exc:
+                    mv_errors.append(f"eastmoney_push2: {exc}")
+
+            if not mv_fetched:
+                raise RuntimeError("; ".join(mv_errors))
+
             added_mv = 0
             if mv_row is not None:
                 td = mv_row["trade_date"]
@@ -366,7 +552,7 @@ def refresh_csi300_etf_ratio_free(
         try:
             probe_days: list[date] = []
             cur = today_cn
-            for _ in range(max(lookback_days, 5)):
+            for _ in range(max(lookback_days, 7)):
                 if cur.weekday() < 5:
                     probe_days.append(cur)
                 cur -= timedelta(days=1)
@@ -412,24 +598,100 @@ def refresh_csi300_etf_ratio_free(
         except Exception as exc:
             summary["errors"]["SSE_ETF_SHARE"] = str(exc)
 
-        # 3) SZ ETF (`159919.SZ`) + any SH ETF still missing latest settlement date via Eastmoney push2
-        push2_targets = list(sz_etfs) + [
+        # 2b) SZ ETFs (`159919.SZ`) daily `fund_share` from SZSE official endpoint (CATALOGID=1945)
+        szse_satisfied: set[str] = set()
+        szse_added_total = 0
+        for code in sz_etfs:
+            fund_code = code.split(".")[0].strip()
+            try:
+                r_szse = http.get(
+                    SZSE_SHOW_REPORT_URL,
+                    params={
+                        "SHOWTYPE": "JSON",
+                        "CATALOGID": "1945",
+                        "TABKEY": "tab1",
+                        "txtQueryKeyAndJC": fund_code,
+                        "PAGENO": "1",
+                    },
+                    headers={
+                        **_DEFAULT_HEADERS,
+                        "Referer": "https://www.szse.cn/market/product/list/etfList/index.html",
+                    },
+                )
+                r_szse.raise_for_status()
+                parsed_szse = parse_szse_etf_shares(r_szse.json(), {code})
+                items = parsed_szse.get(code) or []
+                if items:
+                    df_sz = macro.read_table("fund_share", code)
+                    have_sz: dict[str, float] = {}
+                    if df_sz is not None and not df_sz.is_empty() and "trade_date" in df_sz.columns:
+                        for row_ex in df_sz.iter_rows(named=True):
+                            td_ex = str(row_ex.get("trade_date") or "")[:8]
+                            val_ex = _to_float(row_ex.get("fd_share"))
+                            if td_ex and val_ex is not None:
+                                have_sz[td_ex] = val_ex
+                    fresh_sz = [
+                        it
+                        for it in items
+                        if it["trade_date"] not in have_sz
+                        or abs(have_sz[it["trade_date"]] - float(it["fd_share"])) > 1e-4
+                    ]
+                    if fresh_sz:
+                        macro.upsert_rows(
+                            "fund_share",
+                            code,
+                            fresh_sz,
+                            unique_cols=["ts_code", "trade_date"],
+                            sort_col="trade_date",
+                        )
+                        szse_added_total += len(fresh_sz)
+                    szse_satisfied.add(code)
+            except Exception:
+                # Fall through to Step 3 (Tencent -> Eastmoney push2 fallback)
+                continue
+        summary["updated"]["SZSE_ETF_SHARE"] = szse_added_total
+
+        # 3) Fallback for any SZ/SH ETF not satisfied by SZSE/SSE official endpoints:
+        #    Tencent qt.gtimg.cn primary -> Eastmoney push2 fallback
+        fallback_targets = [c for c in sz_etfs if c not in szse_satisfied] + [
             c for c in sh_etfs if sse_latest_stat_date and sse_latest_stat_date not in sh_existing_dates[c]
         ]
         if not sse_latest_stat_date:
-            push2_targets = [e["ts_code"] for e in TOP_CSI300_ETFS]
+            fallback_targets = [c for c in sh_etfs] + [c for c in sz_etfs if c not in szse_satisfied]
         push2_share_added = 0
-        for code in dict.fromkeys(push2_targets):
+        for code in dict.fromkeys(fallback_targets):
             try:
-                body_p2 = _get_json_retry(
-                    EASTMONEY_PUSH2_URL,
-                    params={"secid": _ts_code_to_eastmoney_secid(code), "fields": "f57,f84,f85,f86"},
-                )
-                sh_row = parse_eastmoney_push2_etf_share(
-                    body_p2,
-                    ts_code=code,
-                    share_date=sse_latest_stat_date,
-                )
+                sh_row: dict[str, Any] | None = None
+                sh_errors: list[str] = []
+                try:
+                    qq_text = _get_tencent_quote(code)
+                    sh_row = parse_tencent_etf_share(
+                        qq_text,
+                        ts_code=code,
+                        share_date=sse_latest_stat_date,
+                    )
+                    if sh_row is None:
+                        sh_errors.append("tencent: invalid or empty ETF share payload")
+                except Exception as exc:
+                    sh_errors.append(f"tencent: {exc}")
+
+                if sh_row is None:
+                    try:
+                        body_p2 = _get_json_retry(
+                            EASTMONEY_PUSH2_URL,
+                            params={"secid": _ts_code_to_eastmoney_secid(code), "fields": "f57,f84,f85,f86"},
+                        )
+                        sh_row = parse_eastmoney_push2_etf_share(
+                            body_p2,
+                            ts_code=code,
+                            share_date=sse_latest_stat_date,
+                        )
+                    except Exception as exc:
+                        sh_errors.append(f"eastmoney_push2: {exc}")
+
+                if sh_row is None and sh_errors:
+                    raise RuntimeError("; ".join(sh_errors))
+
                 if sh_row is not None:
                     df = macro.read_table("fund_share", code)
                     have = (

@@ -435,7 +435,7 @@ def test_macro_signal_supports_etf_flow_regime() -> None:
 def test_free_csi300_etf_ratio_refresher_zero_token_end_to_end(tmp_path: Path) -> None:
     """Zero-token refresher updates `000300.SH` float_mv, SSE/push2 ETF shares & Tiantian NAV
     without overwriting existing richer Tushare rows, and produces a valid updated ratio report."""
-    from datetime import datetime
+    from datetime import date, datetime
     from zoneinfo import ZoneInfo
 
     import httpx
@@ -534,7 +534,7 @@ def test_free_csi300_etf_ratio_refresher_zero_token_end_to_end(tmp_path: Path) -
         return httpx.Response(404)
 
     with httpx.Client(transport=httpx.MockTransport(_handler)) as mock_cli:
-        res = refresh_csi300_etf_ratio_free(macro, lookback_days=5, client=mock_cli)
+        res = refresh_csi300_etf_ratio_free(macro, lookback_days=5, client=mock_cli, as_of=date(2026, 12, 2))
 
     assert res["errors"] == {}
     assert res["updated"]["CSI300_FLOAT_MV"] == 1
@@ -627,6 +627,184 @@ def test_tushare_auth_error_redacts_token_and_short_circuits_macro_sync(
     with pytest.raises(TushareError) as exc_info2:
         client2.query("us_tycr", {})
     assert not isinstance(exc_info2.value, TushareAuthError)
+
+
+def test_cn_macro_free_tencent_and_szse_resilience_when_push2_disconnects(tmp_path: Path) -> None:
+    """CSI 300 float_mv and SZ ETF fund_share must succeed via Tencent + SZSE even when Eastmoney push2 disconnects."""
+    from datetime import date, datetime
+    from zoneinfo import ZoneInfo
+
+    import httpx
+
+    from cairn.data.cn_macro_free import (
+        parse_szse_etf_shares,
+        parse_tencent_etf_share,
+        parse_tencent_index_mv,
+        refresh_csi300_etf_ratio_free,
+    )
+
+    def _make_qq_line(sym: str, ts14: str, float_mv_yi: str, shares_raw: str) -> str:
+        fields = [""] * 80
+        fields[0] = "1"
+        fields[30] = ts14
+        fields[44] = float_mv_yi
+        fields[45] = float_mv_yi
+        fields[72] = shares_raw
+        fields[73] = shares_raw
+        return f'v_{sym}="{"~".join(fields)}";\n'
+
+    # 1) Pure parser checks for Tencent & SZSE
+    qq_idx_text = _make_qq_line("sh000300", "20261204161409", "484033.42", "3360342083599")
+    ok_idx, mv_row = parse_tencent_index_mv(qq_idx_text, require_post_close=False)
+    assert ok_idx is True and mv_row is not None
+    assert mv_row["trade_date"] == "20261204"
+    assert mv_row["float_mv"] == 48_403_342_000_000.0
+    assert mv_row["float_share"] == 3_360_342_083_599.0
+
+    # Pre-close intraday quote for today returns (True, None) without triggering fallback error
+    today_intraday = datetime.now(ZoneInfo("Asia/Shanghai")).strftime("%Y%m%d") + "103000"
+    ok_intra, mv_intra = parse_tencent_index_mv(
+        _make_qq_line("sh000300", today_intraday, "484033.42", "3360342083599"),
+        require_post_close=True,
+    )
+    assert ok_intra is True and mv_intra is None
+
+    # Malformed Tencent payload returns (False, None) so fallback runs
+    assert parse_tencent_index_mv("v_sh000300=\"\";", require_post_close=False) == (False, None)
+
+    szse_payload = [
+        {
+            "metadata": {
+                "catalogid": "1945",
+                "subname": "2026-12-04",
+                "cols": {"dqgm": "当前规模<br>（万份）<br>（2026-12-04）"},
+            },
+            "data": [
+                {
+                    "sys_key": "<a href='http://www.szse.cn/market/trend/index.html?code=159919'><u>159919</u></a>",
+                    "dqgm": "2,128,881.66",
+                },
+                {
+                    "sys_key": "<a href='http://www.szse.cn/market/trend/index.html?code=158088'><u>158088</u></a>",
+                    "dqgm": "4,679.01",
+                },
+            ],
+        }
+    ]
+    szse_map = parse_szse_etf_shares(szse_payload, {"159919.SZ"})
+    assert list(szse_map.keys()) == ["159919.SZ"]
+    assert szse_map["159919.SZ"][0]["trade_date"] == "20261204"
+    assert szse_map["159919.SZ"][0]["fd_share"] == 2_128_881.66
+    assert szse_map["159919.SZ"][0]["market"] == "SZ"
+
+    qq_etf_text = _make_qq_line("sz159919", "20261204161445", "909.78", "21356316676")
+    qq_etf_row = parse_tencent_etf_share(qq_etf_text, ts_code="159919.SZ", share_date="20261204")
+    assert qq_etf_row is not None
+    assert qq_etf_row["trade_date"] == "20261204"
+    assert qq_etf_row["fd_share"] == 2_135_631.6676
+
+    # 2) End-to-end refresh where Eastmoney push2 ALWAYS disconnects (simulating production outage)
+    db = StateDatabase(tmp_path / "cairn_state.sqlite")
+    store = MarketDataStore(tmp_path, db)
+    macro = MacroDataStore(tmp_path, market_store=store)
+    macro.upsert_rows(
+        "index_dailybasic",
+        "000300.SH",
+        [{"ts_code": "000300.SH", "trade_date": "20261204", "pe": 13.13, "pe_ttm": 13.13}],
+        unique_cols=["ts_code", "trade_date"],
+    )
+
+    def _handler_primary(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "push2.eastmoney.com" in url:
+            raise httpx.RemoteProtocolError("Server disconnected without sending a response.")
+        if "qt.gtimg.cn" in url and "sh000300" in url:
+            return httpx.Response(200, text=qq_idx_text)
+        if "www.szse.cn" in url:
+            return httpx.Response(200, json=szse_payload)
+        if "query.sse.com.cn" in url:
+            if request.url.params.get("STAT_DATE") == "2026-12-04":
+                return httpx.Response(
+                    200,
+                    json={
+                        "result": [
+                            {"STAT_DATE": "2026-12-04", "SEC_CODE": "510300", "TOT_VOL": "5793438.77"},
+                            {"STAT_DATE": "2026-12-04", "SEC_CODE": "510310", "TOT_VOL": "3367864.40"},
+                            {"STAT_DATE": "2026-12-04", "SEC_CODE": "510330", "TOT_VOL": "2344344.98"},
+                        ]
+                    },
+                )
+            return httpx.Response(200, json={"result": []})
+        if "api.fund.eastmoney.com" in url:
+            return httpx.Response(
+                200,
+                json={"Data": {"LSJZList": [{"FSRQ": "2026-12-04", "DWJZ": "4.10", "LJJZ": "1.90"}]}},
+            )
+        return httpx.Response(404)
+
+    with httpx.Client(transport=httpx.MockTransport(_handler_primary)) as mock_cli:
+        res = refresh_csi300_etf_ratio_free(macro, lookback_days=5, client=mock_cli, as_of=date(2026, 12, 6))
+
+    assert res["errors"] == {}
+    assert res["updated"]["CSI300_FLOAT_MV"] == 1
+    assert res["updated"]["SSE_ETF_SHARE"] == 3
+    assert res["updated"]["SZSE_ETF_SHARE"] == 1
+    assert res["updated"]["PUSH2_ETF_SHARE"] == 0
+    assert res["updated"]["ETF_NAV"] == 4
+
+    idx_after = macro.read_table("index_dailybasic", "000300.SH")
+    assert idx_after is not None
+    row_04 = idx_after.filter(idx_after["trade_date"] == "20261204").to_dicts()[0]
+    assert row_04["pe_ttm"] == 13.13
+    assert row_04["float_mv"] == 48_403_342_000_000.0
+
+    sz_after = macro.read_table("fund_share", "159919.SZ")
+    assert sz_after is not None
+    assert sz_after.to_dicts()[-1]["fd_share"] == 2_128_881.66
+
+    # 3) Fallback test: when BOTH SZSE and Eastmoney push2 fail, Tencent qt.gtimg.cn fills 159919.SZ
+    db2 = StateDatabase(tmp_path / "cairn_state2.sqlite")
+    store2 = MarketDataStore(tmp_path / "m2", db2)
+    macro2 = MacroDataStore(tmp_path / "m2", market_store=store2)
+
+    def _handler_tencent_fallback(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "push2.eastmoney.com" in url or "www.szse.cn" in url:
+            raise httpx.RemoteProtocolError("Server disconnected without sending a response.")
+        if "qt.gtimg.cn" in url and "sh000300" in url:
+            return httpx.Response(200, text=qq_idx_text)
+        if "qt.gtimg.cn" in url and "sz159919" in url:
+            return httpx.Response(200, text=qq_etf_text)
+        if "query.sse.com.cn" in url:
+            if request.url.params.get("STAT_DATE") == "2026-12-04":
+                return httpx.Response(
+                    200,
+                    json={
+                        "result": [
+                            {"STAT_DATE": "2026-12-04", "SEC_CODE": "510300", "TOT_VOL": "5793438.77"},
+                            {"STAT_DATE": "2026-12-04", "SEC_CODE": "510310", "TOT_VOL": "3367864.40"},
+                            {"STAT_DATE": "2026-12-04", "SEC_CODE": "510330", "TOT_VOL": "2344344.98"},
+                        ]
+                    },
+                )
+            return httpx.Response(200, json={"result": []})
+        if "api.fund.eastmoney.com" in url:
+            return httpx.Response(
+                200,
+                json={"Data": {"LSJZList": [{"FSRQ": "2026-12-04", "DWJZ": "4.10", "LJJZ": "1.90"}]}},
+            )
+        return httpx.Response(404)
+
+    with httpx.Client(transport=httpx.MockTransport(_handler_tencent_fallback)) as mock_cli2:
+        res2 = refresh_csi300_etf_ratio_free(macro2, lookback_days=5, client=mock_cli2, as_of=date(2026, 12, 6))
+
+    assert res2["errors"] == {}
+    assert res2["updated"]["SZSE_ETF_SHARE"] == 0
+    assert res2["updated"]["PUSH2_ETF_SHARE"] == 1
+    sz2 = macro2.read_table("fund_share", "159919.SZ")
+    assert sz2 is not None
+    assert sz2.to_dicts()[-1]["fd_share"] == 2_135_631.6676
+
 
 
 
