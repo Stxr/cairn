@@ -73,7 +73,29 @@ class OpenMomentumIntradayStrategy(BaseStrategy):
         # Regular session open=09:30 (570), close=16:00 (960) for both US & HK
         session_open_mod = 570
         session_close_mod = 960
-        if mod < session_open_mod or mod > session_close_mod:
+        if not bar.is_rth or mod < session_open_mod or mod > session_close_mod:
+            # Safety net for half-day early closes (e.g. US 13:00 ET) under `session=all`:
+            # if a position somehow stayed open past regular close into Post/Overnight, flatten immediately.
+            sym_key = bar.symbol.upper()
+            pos = ctx.positions.get(sym_key)
+            state_key = f"open_mom:{self.name}:{bar.symbol}"
+            st = ctx.state.get(state_key)
+            holding_ext = (
+                pos.quantity > 0
+                if pos is not None
+                else bool(st and st.get("virtual_holding", False))
+            )
+            if holding_ext and mod > session_open_mod:
+                if st is not None:
+                    st["virtual_holding"] = False
+                return [
+                    self.make_signal(
+                        bar,
+                        SignalSide.SELL,
+                        reason="常规盘外强制平仓兜底（半日市/盘后清仓，零隔夜风险）",
+                        indicators={"session": bar.session},
+                    )
+                ]
             return []
 
         bar_mins = _PERIOD_MINUTES.get(bar.period, 1)

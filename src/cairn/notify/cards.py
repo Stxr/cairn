@@ -38,6 +38,10 @@ class QuoteSnapshot:
     volume: int
     turnover: float
     timestamp_str: str
+    extended_price: float | None = None
+    extended_prev_close: float | None = None
+    extended_session: str | None = None
+    extended_timestamp_str: str | None = None
 
     @property
     def change_value(self) -> float:
@@ -48,6 +52,15 @@ class QuoteSnapshot:
         if self.prev_close <= 0:
             return 0.0
         return (self.last_done - self.prev_close) / self.prev_close * 100.0
+
+    @property
+    def extended_change_pct(self) -> float | None:
+        if self.extended_price is None or self.extended_price <= 0:
+            return None
+        base = self.extended_prev_close or self.last_done or self.prev_close
+        if not base or base <= 0:
+            return None
+        return (self.extended_price - base) / base * 100.0
 
 
 def fmt_compact_amount(value: float) -> str:
@@ -465,24 +478,34 @@ def build_quote_card(q: QuoteSnapshot) -> dict[str, Any]:
     else:
         template, accent, sign = "blue", "blue", ""
 
+    fields_list: list[tuple[str, str]] = [
+        ("今开", f"{q.open:.3f}"),
+        ("昨收", f"{q.prev_close:.3f}"),
+        ("最高", f"{q.high:.3f}"),
+        ("最低", f"{q.low:.3f}"),
+        ("成交量", fmt_compact_volume(q.volume, q.market)),
+        ("成交额", fmt_compact_amount(q.turnover)),
+    ]
+    tags: list[tuple[str, str]] = [(q.market.value, "blue"), (f"{sign}{pct:.2f}%", accent)]
+    if q.extended_price is not None and q.extended_price > 0 and q.extended_session:
+        ext_labels = {"Pre": "盘前", "Post": "盘后", "Overnight": "夜盘 23h"}
+        ext_label = ext_labels.get(q.extended_session, q.extended_session)
+        ext_pct = q.extended_change_pct
+        ext_pct_str = f" ({'+' if ext_pct >= 0 else ''}{ext_pct:.2f}%)" if ext_pct is not None else ""
+        fields_list.append((f"{ext_label}最新", f"{q.extended_price:.3f}{ext_pct_str}"))
+        if q.extended_timestamp_str:
+            fields_list.append((f"{ext_label}时间", q.extended_timestamp_str))
+        tags.append((ext_label, "purple"))
+
     elements: list[dict[str, Any]] = [
         _kpi_row(
             [
-                ("最新价", f"{q.last_done:.3f}", accent),
+                ("常规盘最新价", f"{q.last_done:.3f}", accent),
                 ("涨跌幅", f"{sign}{pct:.2f}%", accent),
                 ("涨跌额", f"{sign}{chg:.3f}", accent),
             ]
         ),
-        _fields_div(
-            [
-                ("今开", f"{q.open:.3f}"),
-                ("昨收", f"{q.prev_close:.3f}"),
-                ("最高", f"{q.high:.3f}"),
-                ("最低", f"{q.low:.3f}"),
-                ("成交量", fmt_compact_volume(q.volume, q.market)),
-                ("成交额", fmt_compact_amount(q.turnover)),
-            ]
-        ),
+        _fields_div(fields_list),
         _button_row(
             [
                 _cb_button(
@@ -497,7 +520,7 @@ def build_quote_card(q: QuoteSnapshot) -> dict[str, Any]:
         title=f"{q.symbol} 实时行情快照",
         subtitle=f"行情时间：{q.timestamp_str}",
         template=template,
-        tags=[(q.market.value, "blue"), (f"{sign}{pct:.2f}%", accent)],
+        tags=tags,
         elements=elements,
         summary=f"{q.symbol} {q.last_done:.3f} ({sign}{pct:.2f}%)",
     )

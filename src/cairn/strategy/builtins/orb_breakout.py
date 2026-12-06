@@ -10,7 +10,8 @@ from cairn.strategy.base import BaseStrategy, StrategyContext, StrategyParamSpec
 
 class OrbBreakoutStrategy(BaseStrategy):
     DISPLAY_NAME: ClassVar[str] = "ORB 开盘区间突破"
-    DESCRIPTION: ClassVar[str] = "锁定每日开盘前 N 根 K 线高低点，放量突破高点买入、跌破低点止损。"
+    DESCRIPTION: ClassVar[str] = "锁定每日常规盘开盘前 N 根 K 线高低点，放量突破高点买入、跌破低点止损。"
+    ALLOWED_SESSIONS: ClassVar[frozenset[str] | None] = frozenset({"Intraday"})
     PARAM_SPECS: ClassVar[list[StrategyParamSpec]] = [
         StrategyParamSpec("opening_minutes", "开盘观察 K 线数", "int", 15, 3, 90, 1, "用于确立开盘高低区间的 K 线根数"),
         StrategyParamSpec("vol_multiplier", "突破量比倍数", "float", 1.2, 0.0, 5.0, 0.1, "突破时成交量相对 20 均量的倍数"),
@@ -21,12 +22,14 @@ class OrbBreakoutStrategy(BaseStrategy):
         return int(params.get("opening_minutes", 15)) >= 1
 
     def on_bar(self, bar: Bar, ctx: StrategyContext) -> list[Signal]:
+        # ORB anchors strictly to official regular-session open (never 00:00 ET thin overnight)
+        if bar.period.is_intraday and not bar.is_rth:
+            return []
+
         opening_minutes = int(self.params.get("opening_minutes", 15))
         vol_mult = float(self.params.get("vol_multiplier", 1.2))
 
-        tz = MARKET_TIMEZONES[bar.market]
-        local_dt = bar.timestamp.astimezone(tz)
-        day_key = local_dt.strftime("%Y-%m-%d")
+        day_key = bar.trading_date_str
         state_key = f"orb:{self.name}:{bar.symbol}"
         orb = ctx.state.get(state_key)
 
@@ -52,8 +55,8 @@ class OrbBreakoutStrategy(BaseStrategy):
         if not orb["locked"]:
             return []
 
-        vols = [float(v) for v in ctx.volumes(bar.symbol, 20)]
-        vol_ma = calc_sma(vols, min(len(vols), 20)) or 0.0
+        rth_vols = [float(b.volume) for b in ctx.history(bar.symbol, 80) if b.is_rth][-20:]
+        vol_ma = calc_sma(rth_vols, min(len(rth_vols), 20)) or 0.0
         vol_ratio = (bar.volume / vol_ma) if vol_ma > 0 else 1.0
 
         indicators = {

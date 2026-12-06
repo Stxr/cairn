@@ -228,3 +228,111 @@ def test_drawdown_calculation() -> None:
     st = {"baseline_nav_hkd": 740_000.0, "peak_nav_hkd": 900_000.0}
     assert compute_current_drawdown_pct(st, 810_000.0) == pytest.approx(0.10)
     assert compute_current_drawdown_pct(st, 950_000.0) == pytest.approx(0.0)
+
+
+def test_oms_shadow_only_never_calls_broker(tmp_path: Path) -> None:
+    from cairn.core.models import Signal, SignalSide
+
+    db = StateDatabase(tmp_path / "state.sqlite")
+    fake_tctx = MagicMock()
+    fake_tctx.submit_order = AsyncMock()
+    oms = OrderManager(
+        mode=ExecutionMode.PAPER,
+        risk_manager=RiskManager(),
+        state_db=db,
+        trade_ctx=fake_tctx,
+        shadow_only=True,
+    )
+    buy_sig = Signal(
+        signal_id="sig-buy-1",
+        strategy="st_sndk_open_mom_1m",
+        symbol="SNDK.US",
+        market=Market.US,
+        period=Period.MIN_1,
+        side=SignalSide.BUY,
+        price=100.0,
+        timestamp=datetime(2026, 12, 3, 14, 45, tzinfo=timezone.utc),
+        reason="shadow buy test",
+    )
+    res_buy = asyncio.run(oms.submit_signal(buy_sig))
+    assert res_buy["accepted"] is False
+    assert res_buy["status"] == "SHADOW_ONLY"
+    fake_tctx.submit_order.assert_not_called()
+    pos = db.get_paper_position("st_sndk_open_mom_1m", "SNDK.US")
+    assert pos is not None and int(pos["quantity"]) == 49  # 5000 // 100.30 = 49
+
+    sell_sig = Signal(
+        signal_id="sig-sell-1",
+        strategy="st_sndk_open_mom_1m",
+        symbol="SNDK.US",
+        market=Market.US,
+        period=Period.MIN_1,
+        side=SignalSide.SELL,
+        price=105.0,
+        timestamp=datetime(2026, 12, 3, 20, 55, tzinfo=timezone.utc),
+        reason="shadow sell test",
+    )
+    res_sell = asyncio.run(oms.submit_signal(sell_sig))
+    assert res_sell["accepted"] is False
+    assert res_sell["status"] == "SHADOW_ONLY"
+    fake_tctx.submit_order.assert_not_called()
+    pos_after = db.get_paper_position("st_sndk_open_mom_1m", "SNDK.US")
+    assert pos_after is not None and int(pos_after["quantity"]) == 0
+    assert float(pos_after["realized_pnl"]) > 0
+
+
+def test_catalyst_overlay_veto_cap_and_expiry(tmp_path: Path) -> None:
+    from cairn.research.alpha_campaign import CatalystOverlayItem, upsert_catalyst
+
+    _, store = _seed_synthetic_store(tmp_path)
+    cat_path = tmp_path / "catalysts.json"
+    # Active LONG catalyst on non-cached symbol NET.US
+    upsert_catalyst(
+        cat_path,
+        CatalystOverlayItem(
+            symbol="NET.US",
+            direction="LONG",
+            weight=0.12,
+            theme="NSA_PQC",
+            thesis="NSA post-quantum migration mandate",
+            expires_at="2027-01-15",
+        ),
+    )
+    # Expired catalyst must be ignored
+    upsert_catalyst(
+        cat_path,
+        CatalystOverlayItem(
+            symbol="OLD.US",
+            direction="LONG",
+            weight=0.15,
+            theme="Expired",
+            thesis="stale",
+            expires_at="2020-01-01",
+        ),
+    )
+    # VETO_LONG blocks US11.US (which has the strongest synthetic upward drift)
+    upsert_catalyst(
+        cat_path,
+        CatalystOverlayItem(
+            symbol="US11.US",
+            direction="VETO_LONG",
+            weight=0.0,
+            theme="NegativeNews",
+            thesis="regulatory probe",
+            expires_at="2027-01-15",
+        ),
+    )
+
+    plan = build_alpha_plan(
+        store,
+        AlphaCampaignConfig(us_top_k=4, us_short_k=2, hk_core_top_k=3),
+        as_of_date="2026-12-03",
+        catalysts_path=cat_path,
+    )
+    syms = {l.symbol for l in plan.legs}
+    assert "NET.US" in syms
+    assert "OLD.US" not in syms
+    assert "US11.US" not in syms
+    assert any("VETO_LONG:US11.US" in v for v in plan.diagnostics.get("catalyst_vetoes", []))
+
+

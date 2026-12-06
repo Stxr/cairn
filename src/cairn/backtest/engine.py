@@ -83,7 +83,7 @@ class BacktestEngine:
         )
 
         for bar in bars:
-            local_day = bar.timestamp.astimezone(tz).strftime("%Y-%m-%d")
+            local_day = bar.trading_date_str
 
             # New local trading day transition: release CN T+1 locked shares & accrue idle cash yield
             if current_local_day is None:
@@ -123,7 +123,7 @@ class BacktestEngine:
                 if qty <= 0:
                     return False
                 base_px = bar.open if ref_price is None else ref_price
-                exec_px = rule.apply_slippage(SignalSide.SELL, base_px)
+                exec_px = rule.apply_slippage(SignalSide.SELL, base_px, session=bar.session)
                 comm, stamp = rule.calc_fees(SignalSide.SELL, qty, exec_px)
                 proceeds = qty * exec_px - comm - stamp
                 cash += proceeds
@@ -152,7 +152,9 @@ class BacktestEngine:
 
             # 1. Execute pending signals from previous bar at THIS bar's open (zero look-ahead)
             just_bought = False
-            if pending_signals:
+            # In US extended/overnight sessions, defer fill across 0-volume placeholder bars
+            can_fill_bar = not (bar.market == Market.US and not bar.is_rth and bar.volume <= 0)
+            if pending_signals and can_fill_bar:
                 sig = pending_signals[-1]
                 pending_signals.clear()
 
@@ -161,7 +163,7 @@ class BacktestEngine:
                     if _is_limit_blocked(SignalSide.BUY):
                         rejected_orders += 1
                         return
-                    exec_px = rule.apply_slippage(SignalSide.BUY, bar.open)
+                    exec_px = rule.apply_slippage(SignalSide.BUY, bar.open, session=bar.session)
                     raw_qty = int(budget // exec_px) if exec_px > 0 else 0
                     qty = rule.round_quantity(raw_qty, lot_size=self.lot_size)
                     if qty <= 0:
@@ -214,7 +216,7 @@ class BacktestEngine:
                         if diff_val > 0.0:
                             _exec_buy(min(cash, diff_val))
                         elif diff_val < 0.0 and pos.quantity > 0:
-                            exec_px_est = rule.apply_slippage(SignalSide.SELL, bar.open)
+                            exec_px_est = rule.apply_slippage(SignalSide.SELL, bar.open, session=bar.session)
                             raw_sell = int((-diff_val) // exec_px_est) if exec_px_est > 0 else 0
                             sell_qty = rule.round_quantity(raw_sell, lot_size=self.lot_size)
                             if sell_qty > 0:
@@ -258,10 +260,11 @@ class BacktestEngine:
                 )
             )
 
-            # 3. Let strategy evaluate newly closed bar
-            emitted = strategy.on_bar(bar, ctx)
-            if emitted:
-                pending_signals.extend(emitted)
+            # 3. Let strategy evaluate newly closed bar (respecting strategy session filter)
+            if strategy.accepts_bar_session(bar):
+                emitted = strategy.on_bar(bar, ctx)
+                if emitted:
+                    pending_signals.extend(emitted)
 
         ind_series = ctx.get_indicator_series() if record_indicators else {}
         ind_panes = {k: strategy.indicator_pane(k) for k in ind_series}

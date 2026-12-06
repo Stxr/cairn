@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from enum import StrEnum
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -32,6 +32,97 @@ MARKET_TIMEZONES: dict[Market, ZoneInfo] = {
     Market.CN: ZoneInfo("Asia/Shanghai"),
     Market.US: ZoneInfo("America/New_York"),
 }
+
+# Canonical bar session names emitted by Longbridge TradeSession enum
+CANONICAL_BAR_SESSIONS: frozenset[str] = frozenset({"Intraday", "Pre", "Post", "Overnight"})
+US_EXTENDED_SESSIONS: frozenset[str] = frozenset({"Pre", "Post", "Overnight"})
+
+
+def normalize_bar_session(raw: str | None) -> str:
+    """Normalize bar session tags (e.g. 'TradeSession.Overnight', 'pre') to canonical form."""
+    if not raw:
+        return "Intraday"
+    val = str(raw).strip()
+    if "." in val:
+        val = val.rsplit(".", maxsplit=1)[-1]
+    low = val.lower()
+    if low in ("intraday", "rth", "regular"):
+        return "Intraday"
+    if low in ("pre", "pre_market", "premarket"):
+        return "Pre"
+    if low in ("post", "post_market", "postmarket", "after_hours", "afterhours"):
+        return "Post"
+    if low in ("overnight", "night"):
+        return "Overnight"
+    return val or "Intraday"
+
+
+def classify_us_session(ts_utc: datetime) -> str:
+    """Classify a UTC timestamp into US 23/5 trading sessions (America/New_York).
+
+    Schedule (ET):
+      - Overnight:   21:00–04:00 (Sun–Thu evenings into Mon–Fri early mornings)
+      - Pre:         04:00–09:30 (Mon–Fri)
+      - Intraday:    09:30–16:00 (Mon–Fri, official primary exchange RTH)
+      - Post:        16:00–20:00 (Mon–Fri)
+      - Maintenance: 20:00–21:00 (Mon–Thu daily 1h break) or weekend (Fri 20:00–Sun 21:00)
+    """
+    utc_dt = ts_utc.replace(tzinfo=timezone.utc) if ts_utc.tzinfo is None else ts_utc.astimezone(timezone.utc)
+    local_dt = utc_dt.astimezone(MARKET_TIMEZONES[Market.US])
+    wd = local_dt.weekday()  # Mon=0 .. Sun=6
+    hm = local_dt.hour * 60 + local_dt.minute
+
+    # Weekend closure: Fri >= 20:00, all Saturday, Sun < 21:00
+    if wd == 5 or (wd == 4 and hm >= 20 * 60) or (wd == 6 and hm < 21 * 60):
+        return "Maintenance"
+    # Daily 1h maintenance break: Mon–Thu 20:00–21:00 ET
+    if 20 * 60 <= hm < 21 * 60:
+        return "Maintenance"
+    if hm >= 21 * 60 or hm < 4 * 60:
+        return "Overnight"
+    if hm < 9 * 60 + 30:
+        return "Pre"
+    if hm < 16 * 60:
+        return "Intraday"
+    return "Post"
+
+
+def is_us_maintenance_window(ts_utc: datetime) -> bool:
+    """Return True during the US 23/5 daily 20:00–21:00 ET break or weekend closure."""
+    return classify_us_session(ts_utc) == "Maintenance"
+
+
+def resolve_trading_date(
+    ts_utc: datetime,
+    market: Market,
+    bar_session: str | None = None,
+) -> date:
+    """Resolve exchange trading date for a bar/event timestamp.
+
+    Under US 23/5 trading, overnight executions between 21:00–23:59 ET (and legacy
+    20:00–23:59 ET ATS overnight bars tagged `Overnight`) belong to the NEXT trading date
+    (e.g., Sunday 21:00 ET counts toward Monday's trade date).
+    """
+    utc_dt = ts_utc.replace(tzinfo=timezone.utc) if ts_utc.tzinfo is None else ts_utc.astimezone(timezone.utc)
+    local_dt = utc_dt.astimezone(MARKET_TIMEZONES[market])
+    d = local_dt.date()
+    if market == Market.US:
+        norm_sess = normalize_bar_session(bar_session) if bar_session else None
+        if local_dt.hour >= 21 or (norm_sess == "Overnight" and local_dt.hour >= 20):
+            next_d = d + timedelta(days=1)
+            # Guard against synthetic Fri/Sat evening timestamps rolling onto a weekend
+            while next_d.weekday() >= 5:
+                next_d += timedelta(days=1)
+            return next_d
+    return d
+
+
+def resolve_trading_date_str(
+    ts_utc: datetime,
+    market: Market,
+    bar_session: str | None = None,
+) -> str:
+    return resolve_trading_date(ts_utc, market, bar_session).isoformat()
 
 
 def normalize_volume(market: Market, raw_volume: int) -> int:
@@ -117,6 +208,19 @@ class Bar(BaseModel):
             self.timestamp = self.timestamp.replace(tzinfo=timezone.utc)
         else:
             self.timestamp = self.timestamp.astimezone(timezone.utc)
+        self.session = normalize_bar_session(self.session)
+
+    @property
+    def trading_date(self) -> date:
+        return resolve_trading_date(self.timestamp, self.market, self.session)
+
+    @property
+    def trading_date_str(self) -> str:
+        return self.trading_date.isoformat()
+
+    @property
+    def is_rth(self) -> bool:
+        return self.session == "Intraday"
 
 
 class SecurityStatic(BaseModel):

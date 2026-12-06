@@ -87,7 +87,7 @@ export const BACKTEST_ADJUST_OPTIONS: SelectOption<AdjustMode>[] = [
 
 export const BACKTEST_SESSION_OPTIONS: SelectOption<TradeSessionFilter>[] = [
   { value: "intraday", label: "常规盘 (Intraday)" },
-  { value: "all", label: "全时段 (含盘前盘后)" },
+  { value: "all", label: "全时段 (含盘前/盘后/夜盘 23h)" },
 ];
 
 export function buildDefaultStrategyParams(

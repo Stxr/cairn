@@ -18,7 +18,12 @@ from dataclasses import asdict, dataclass
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Any
 
-from cairn.core.models import Market, Period, TradeSessionFilter
+from cairn.core.models import (
+    Market,
+    Period,
+    TradeSessionFilter,
+    resolve_trading_date,
+)
 from cairn.data.storage import MARKET_TIMEZONES, MarketDataStore
 
 
@@ -47,6 +52,12 @@ MARKET_CLOSE_LOCAL: dict[Market, time] = {
     Market.CN: time(15, 5),
     Market.HK: time(16, 5),
     Market.US: time(16, 5),
+}
+# Extended-session close time for `session=all` (US 23/5 post-market closes 20:00 ET before 20:00-21:00 break)
+MARKET_CLOSE_LOCAL_EXTENDED: dict[Market, time] = {
+    Market.CN: time(15, 5),
+    Market.HK: time(16, 5),
+    Market.US: time(20, 5),
 }
 
 
@@ -87,8 +98,14 @@ def expected_session_minutes(
     *,
     peer_max_minute: tuple[int, int] | None = None,
     day_actual_minutes: set[tuple[int, int]] | None = None,
+    session: TradeSessionFilter = TradeSessionFilter.INTRADAY,
 ) -> tuple[tuple[int, int], ...]:
-    """Return canonical expected `(hour, minute)` grid for `market`, handling half-days cleanly."""
+    """Return canonical expected `(hour, minute)` grid for `market`, handling half-days cleanly.
+
+    For US `session=all` (23/5 trading), overnight/pre/post sessions naturally have sparse zero-trade
+    minutes; gap detection therefore enforces continuity strictly on the core RTH window (09:30–15:59 ET)
+    while filtering out extended-hours timestamps when inferring half-day early closes.
+    """
     if market == Market.CN:
         return CN_FULL_MINUTES
     if market == Market.HK:
@@ -101,11 +118,16 @@ def expected_session_minutes(
                 return HK_HALF_MINUTES
         return HK_FULL_MINUTES
     # US: Black Friday / July 3 / Dec 24 half-days close at 13:00 ET (last 1m bar = 12:59)
+    rth_actual = (
+        {hm for hm in day_actual_minutes if (9, 30) <= hm <= (16, 0)}
+        if (day_actual_minutes and session == TradeSessionFilter.ALL)
+        else day_actual_minutes
+    )
     if peer_max_minute is not None and peer_max_minute <= (13, 5):
         return US_HALF_MINUTES
-    if peer_max_minute is None and day_actual_minutes:
-        max_m = max(day_actual_minutes)
-        if (12, 55) <= max_m <= (13, 5) and len(day_actual_minutes) >= 200:
+    if peer_max_minute is None and rth_actual:
+        max_m = max(rth_actual)
+        if (12, 55) <= max_m <= (13, 5) and len(rth_actual) >= 200:
             return US_HALF_MINUTES
     return US_FULL_MINUTES
 
@@ -115,14 +137,32 @@ def _local_hm_to_utc(market: Market, d: date, hm: tuple[int, int]) -> datetime:
     return datetime(d.year, d.month, d.day, hm[0], hm[1], 0, tzinfo=tz).astimezone(timezone.utc)
 
 
-def _is_day_closed(market: Market, d: date, now_utc: datetime) -> bool:
+def _is_day_closed(
+    market: Market,
+    d: date,
+    now_utc: datetime,
+    session: TradeSessionFilter = TradeSessionFilter.INTRADAY,
+) -> bool:
     tz = MARKET_TIMEZONES[market]
     now_local = now_utc.astimezone(tz)
-    if d < now_local.date():
+    now_td = (
+        resolve_trading_date(now_utc, market)
+        if (market == Market.US and session == TradeSessionFilter.ALL)
+        else now_local.date()
+    )
+    if d < now_td:
         return True
-    if d > now_local.date():
+    if d > now_td:
         return False
-    return now_local.time() >= MARKET_CLOSE_LOCAL[market]
+    # If we're in US evening overnight (21:00–23:59 ET), now_local.date() < now_td (next trading day)
+    if now_local.date() < d:
+        return False
+    close_t = (
+        MARKET_CLOSE_LOCAL_EXTENDED[market]
+        if session == TradeSessionFilter.ALL
+        else MARKET_CLOSE_LOCAL[market]
+    )
+    return now_local.time() >= close_t
 
 
 def detect_symbol_intraday_gaps(
@@ -158,18 +198,28 @@ def detect_symbol_intraday_gaps(
     for ts in timestamps_utc:
         ts_utc = ts.replace(tzinfo=timezone.utc) if ts.tzinfo is None else ts.astimezone(timezone.utc)
         lt = ts_utc.astimezone(tz)
-        ld = lt.date()
+        # Under US 23/5 (`session=all`), Sunday 21:00–23:59 ET belongs to Monday's trading date
+        ld = (
+            resolve_trading_date(ts_utc, market)
+            if (market == Market.US and session == TradeSessionFilter.ALL)
+            else lt.date()
+        )
         if earliest_day is None or ld < earliest_day:
             earliest_day = ld
         if ld >= cutoff_date:
-            by_day.setdefault(ld, set()).add((lt.hour, lt.minute))
+            hm = (lt.hour, lt.minute)
+            # Keep RTH minutes on the trading date (skip overnight evening 21:00-23:59 from RTH minute set)
+            if market == Market.US and session == TradeSessionFilter.ALL and lt.date() != ld:
+                by_day.setdefault(ld, set())
+            else:
+                by_day.setdefault(ld, set()).add(hm)
 
     gaps: list[BarGap] = []
     sym_u = symbol.upper()
 
     # 1) Intraday minute gaps on days where the symbol has bars
     for d in sorted(by_day.keys()):
-        if not _is_day_closed(market, d, ref_now):
+        if not _is_day_closed(market, d, ref_now, session=session):
             continue
         actual = by_day[d]
         peer_max = peer_trading_days.get(d) if peer_trading_days else None
@@ -177,6 +227,7 @@ def detect_symbol_intraday_gaps(
             market,
             peer_max_minute=peer_max,
             day_actual_minutes=actual,
+            session=session,
         )
         # Group contiguous missing indices along the expected session grid
         missing_runs: list[list[tuple[int, int]]] = []
@@ -214,9 +265,13 @@ def detect_symbol_intraday_gaps(
         for d in sorted(peer_trading_days.keys()):
             if d < cutoff_date or d < earliest_day or d in by_day:
                 continue
-            if not _is_day_closed(market, d, ref_now):
+            if not _is_day_closed(market, d, ref_now, session=session):
                 continue
-            expected = expected_session_minutes(market, peer_max_minute=peer_trading_days[d])
+            expected = expected_session_minutes(
+                market,
+                peer_max_minute=peer_trading_days[d],
+                session=session,
+            )
             start_hm, end_hm = expected[0], expected[-1]
             gap = BarGap(
                 symbol=sym_u,
@@ -250,11 +305,13 @@ def scan_store_1m_gaps(
     ref_now = now_utc or datetime.now(timezone.utc)
     start_dt = ref_now - timedelta(days=max(1, int(lookback_days)) + 2)
 
-    # Pass 1: Load recent 1m timestamps per symbol and build market-level peer trading calendar
+    # Pass 1: Load recent 1m timestamps per symbol and build (market, session)-isolated peer calendar
+    # Isolating by session ensures US `session=all` (23/5) symbols never pollute `session=intraday`
+    # peer calendars with Sunday 21:00 ET timestamps or post-market max minutes.
     ts_by_sym: dict[tuple[str, TradeSessionFilter], list[datetime]] = {}
-    market_day_counts: dict[Market, dict[date, int]] = {}
-    market_day_max_hm: dict[Market, dict[date, list[tuple[int, int]]]] = {}
-    market_active_syms: dict[Market, int] = {}
+    market_day_counts: dict[tuple[Market, TradeSessionFilter], dict[date, int]] = {}
+    market_day_max_hm: dict[tuple[Market, TradeSessionFilter], dict[date, list[tuple[int, int]]]] = {}
+    market_active_syms: dict[tuple[Market, TradeSessionFilter], int] = {}
 
     for sym, mkt, sess in symbols:
         df = store.load_bars_df(sym, Period.MIN_1, start=start_dt, end=ref_now, session=sess)
@@ -263,34 +320,43 @@ def scan_store_1m_gaps(
             continue
         ts_list: list[datetime] = df["timestamp"].to_list()
         ts_by_sym[(sym.upper(), sess)] = ts_list
-        market_active_syms[mkt] = market_active_syms.get(mkt, 0) + 1
+        cal_key = (mkt, sess)
+        market_active_syms[cal_key] = market_active_syms.get(cal_key, 0) + 1
 
         tz = MARKET_TIMEZONES[mkt]
         sym_day_max: dict[date, tuple[int, int]] = {}
         for ts in ts_list:
             lt = ts.astimezone(tz)
-            ld = lt.date()
+            ld = (
+                resolve_trading_date(ts, mkt)
+                if (mkt == Market.US and sess == TradeSessionFilter.ALL)
+                else lt.date()
+            )
             hm = (lt.hour, lt.minute)
+            # For US `session=all`, track RTH max minute so half-day detection stays accurate
+            if mkt == Market.US and sess == TradeSessionFilter.ALL:
+                if lt.date() != ld or not ((9, 30) <= hm <= (16, 0)):
+                    continue
             prev = sym_day_max.get(ld)
             if prev is None or hm > prev:
                 sym_day_max[ld] = hm
         for ld, max_hm in sym_day_max.items():
-            dc = market_day_counts.setdefault(mkt, {})
+            dc = market_day_counts.setdefault(cal_key, {})
             dc[ld] = dc.get(ld, 0) + 1
-            market_day_max_hm.setdefault(mkt, {}).setdefault(ld, []).append(max_hm)
+            market_day_max_hm.setdefault(cal_key, {}).setdefault(ld, []).append(max_hm)
 
     # Build confirmed market trading calendar: day is open if >= threshold peers traded
-    peer_calendars: dict[Market, dict[date, tuple[int, int]]] = {}
-    for mkt, day_counts in market_day_counts.items():
-        n_syms = market_active_syms.get(mkt, 0)
+    peer_calendars: dict[tuple[Market, TradeSessionFilter], dict[date, tuple[int, int]]] = {}
+    for cal_key, day_counts in market_day_counts.items():
+        n_syms = market_active_syms.get(cal_key, 0)
         threshold = max(1, min(3, n_syms)) if n_syms < 10 else max(3, int(n_syms * 0.25))
         cal: dict[date, tuple[int, int]] = {}
         for ld, cnt in day_counts.items():
             if cnt >= threshold:
                 # Use median/75th-percentile max minute across peers to recognize half-days cleanly
-                hms = sorted(market_day_max_hm[mkt][ld])
+                hms = sorted(market_day_max_hm[cal_key][ld])
                 cal[ld] = hms[int(len(hms) * 0.75)]
-        peer_calendars[mkt] = cal
+        peer_calendars[cal_key] = cal
 
     # Pass 2: Detect gaps per symbol
     all_gaps: list[BarGap] = []
@@ -311,7 +377,7 @@ def scan_store_1m_gaps(
             session=sess,
             lookback_days=lookback_days,
             now_utc=ref_now,
-            peer_trading_days=peer_calendars.get(mkt),
+            peer_trading_days=peer_calendars.get((mkt, sess)),
             verified_gap_keys=verified_gap_keys,
         )
         if sym_gaps:

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from cairn.core.models import Market, SignalSide
+from cairn.core.models import Market, SignalSide, normalize_bar_session
 
 
 @dataclass(frozen=True)
@@ -41,8 +41,20 @@ class MarketRule:
         )
         return (round(comm + plat, 4), round(stamp, 4))
 
-    def apply_slippage(self, side: SignalSide, price: float) -> float:
-        factor = self.slippage_bps / 10_000.0
+    def effective_slippage_bps(self, session: str = "Intraday") -> float:
+        """Return session-adjusted slippage in bps (wider spreads in US extended/overnight books)."""
+        if self.slippage_bps <= 0.0:
+            return 0.0
+        if self.market == Market.US:
+            sess = normalize_bar_session(session)
+            if sess == "Overnight":
+                return max(self.slippage_bps * 8.0, 25.0)
+            if sess in ("Pre", "Post"):
+                return max(self.slippage_bps * 3.0, 10.0)
+        return self.slippage_bps
+
+    def apply_slippage(self, side: SignalSide, price: float, *, session: str = "Intraday") -> float:
+        factor = self.effective_slippage_bps(session) / 10_000.0
         if side == SignalSide.BUY:
             return price * (1.0 + factor)
         return price * (1.0 - factor)

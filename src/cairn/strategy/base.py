@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, ClassVar, Protocol
 
-from cairn.core.models import Bar, Position, Signal, SignalSide
+from cairn.core.models import Bar, Position, Signal, SignalSide, normalize_bar_session
 
 
 @dataclass(frozen=True)
@@ -278,7 +278,30 @@ class BaseStrategy(ABC):
     CATEGORY: ClassVar[str] = "classic"  # "macro" | "volume_price" | "ai" | "classic"
     SUPPORTS_GRID: ClassVar[bool] = True
     DYNAMIC_PORTFOLIO_ALLOCATION: ClassVar[bool] = False
+    # Optional session restriction for intraday bars (e.g. frozenset({"Intraday"})).
+    # None means the strategy accepts all sessions delivered by the bar stream unless overridden via params.
+    ALLOWED_SESSIONS: ClassVar[frozenset[str] | None] = None
     PARAM_SPECS: ClassVar[list[StrategyParamSpec]] = []
+
+    def accepts_bar_session(self, bar: Bar) -> bool:
+        """Return True if this strategy should evaluate `bar` given its trading session."""
+        if not bar.period.is_intraday:
+            return True
+        override = self.params.get("allowed_sessions")
+        allowed: frozenset[str] | None = self.ALLOWED_SESSIONS
+        if isinstance(override, str):
+            low = override.strip().lower()
+            if low == "all":
+                allowed = None
+            elif low in ("intraday", "rth", "rth_only"):
+                allowed = frozenset({"Intraday"})
+            elif low:
+                allowed = frozenset(normalize_bar_session(p) for p in override.split(",") if p.strip())
+        elif isinstance(override, (list, tuple, set, frozenset)):
+            allowed = frozenset(normalize_bar_session(str(p)) for p in override if str(p).strip())
+        if allowed is None:
+            return True
+        return normalize_bar_session(bar.session) in allowed
 
     @classmethod
     def default_params(cls) -> dict[str, Any]:

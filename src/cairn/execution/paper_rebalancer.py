@@ -31,11 +31,12 @@ from longbridge.openapi import (
     TimeInForceType,
 )
 
+from cairn.broker.auth import resolve_effective_quote
 from cairn.core.config import CairnSettings
 from cairn.core.models import ExecutionMode, Market, SignalSide
 from cairn.data.quota import AsyncSlidingWindowLimiter, StateDatabase, make_trade_api_limiter
 from cairn.data.storage import MarketDataStore
-from cairn.execution.oms import _estimate_paper_fees, _round_limit_price
+from cairn.execution.oms import OUTSIDE_RTH_MAP, _estimate_paper_fees, _round_limit_price
 from cairn.research.alpha_campaign import AlphaCampaignConfig, AlphaPlan, build_alpha_plan
 
 USD_TO_HKD_DEFAULT = 7.78
@@ -251,6 +252,7 @@ class PaperPortfolioRebalancer:
         usd_to_hkd: float = USD_TO_HKD_DEFAULT,
         force_close_symbols: set[str] | None = None,
         only_symbols: set[str] | None = None,
+        outside_rth: str = "RTH_ONLY",
     ) -> dict[str, Any]:
         """Compute target weights and optionally submit marketable LO rebalance orders to paper account."""
         self._assert_paper_safety()
@@ -295,17 +297,23 @@ class PaperPortfolioRebalancer:
             }
         )
 
-        # Fetch live quotes (0 history quota consumed!)
+        # Fetch live quotes (0 history quota consumed!); use extended-hours quote when US outside-RTH is enabled
+        us_rth_mode = (outside_rth or "RTH_ONLY").upper().strip()
         prices: dict[str, float] = {}
         if quote_syms:
             for i in range(0, len(quote_syms), 50):
                 batch = quote_syms[i : i + 50]
                 qs = await self.quote_ctx.quote(batch)
                 for q in qs:
-                    px = float(q.last_done)
-                    if px <= 0:
-                        px = float(q.prev_close)
-                    prices[str(q.symbol).upper()] = px
+                    q_sym = str(q.symbol).upper()
+                    if q_sym.endswith(".US") and us_rth_mode != "RTH_ONLY":
+                        resolved = resolve_effective_quote(q)
+                        px = float(resolved["effective_price"] or 0.0)
+                    else:
+                        px = float(q.last_done)
+                        if px <= 0:
+                            px = float(q.prev_close)
+                    prices[q_sym] = px
 
         # Resolve HK lot sizes from static DB (fallback to live static_info)
         lot_sizes: dict[str, int] = {}
@@ -355,7 +363,8 @@ class PaperPortfolioRebalancer:
                 side_enum = SignalSide.BUY if item["side"] == "BUY" else SignalSide.SELL
                 lb_side = OrderSide.Buy if side_enum == SignalSide.BUY else OrderSide.Sell
                 ref_px = float(item["ref_price"])
-                limit_px = _round_limit_price(mkt, ref_px, side_enum)
+                eff_rth = us_rth_mode if mkt == Market.US else "RTH_ONLY"
+                limit_px = _round_limit_price(mkt, ref_px, side_enum, outside_rth=eff_rth)
                 qty = int(item["qty"])
 
                 # Cap by live broker max purchase / shortable quantity
@@ -399,8 +408,17 @@ class PaperPortfolioRebalancer:
                         f"cairn:campaign:{self.config.campaign_name}:{sym}:{item['side']}:{now_tag}",
                     )
                 )
+                rth_key = outside_rth.upper().strip()
+                lb_rth_map = {
+                    "RTH_ONLY": OutsideRTH.RTHOnly,
+                    "ANY_TIME": OutsideRTH.AnyTime,
+                    "OVERNIGHT": OutsideRTH.Overnight,
+                }
+                if mkt == Market.US and rth_key not in lb_rth_map:
+                    raise ValueError(f"无效的 outside_rth 参数 '{outside_rth}'，可选: RTH_ONLY / ANY_TIME / OVERNIGHT")
                 await self.limiter.acquire()
                 try:
+                    # Strictly OrderType.LO (never MO) to comply with US extended/23h overnight rules
                     resp = await self.trade_ctx.submit_order(
                         symbol=sym,
                         order_type=OrderType.LO,
@@ -408,7 +426,7 @@ class PaperPortfolioRebalancer:
                         submitted_quantity=Decimal(qty),
                         time_in_force=TimeInForceType.Day,
                         submitted_price=Decimal(str(limit_px)),
-                        outside_rth=OutsideRTH.RTHOnly if mkt == Market.US else None,
+                        outside_rth=lb_rth_map[rth_key] if mkt == Market.US else None,
                         remark=f"cairn:alpha_campaign:{merged[sym].sleeve if sym in merged else 'exit'}"[:64],
                         client_request_id=req_id,
                     )

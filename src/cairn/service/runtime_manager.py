@@ -14,6 +14,7 @@ from longbridge.openapi import AsyncQuoteContext, AsyncTradeContext
 from rich.console import Console
 
 from cairn.backtest.engine import BacktestEngine
+from cairn.broker.auth import resolve_effective_quote
 from cairn.core.config import load_strategies_config, load_universe
 from cairn.core.errors import MonitorLockError
 from cairn.core.models import (
@@ -30,7 +31,7 @@ from cairn.data.quota import QuotaBudgetExceededError, StateDatabase
 from cairn.data.storage import MarketDataStore
 from cairn.data.syncer import HistorySyncer
 from cairn.execution.oms import OrderManager
-from cairn.execution.risk import RiskManager
+from cairn.execution.risk import RiskConfig, RiskManager
 from cairn.live.quote_hub import QuoteHub
 from cairn.notify.cards import QuoteSnapshot, build_backup_card
 from cairn.notify.channel import NotificationKind, NotificationMessage
@@ -496,6 +497,7 @@ class RuntimeManager:
             if not quotes:
                 return None
             q = quotes[0]
+            ext = resolve_effective_quote(q)
             return QuoteSnapshot(
                 symbol=q.symbol.upper(),
                 market=Market.from_symbol(q.symbol),
@@ -507,6 +509,10 @@ class RuntimeManager:
                 volume=int(q.volume),
                 turnover=float(q.turnover),
                 timestamp_str=str(q.timestamp),
+                extended_price=ext["extended_price"],
+                extended_prev_close=ext["extended_prev_close"],
+                extended_session=ext["extended_session"],
+                extended_timestamp_str=ext["extended_timestamp_str"],
             )
 
         return _fetch
@@ -884,7 +890,18 @@ class RuntimeManager:
                 )
 
                 s = self.auth_service.settings
-                if mode != ExecutionMode.SIGNAL_ONLY:
+                risk_cfg = RiskConfig(max_overnight_order_notional=s.cairn_us_overnight_max_notional)
+                if mode == ExecutionMode.PAPER and not s.cairn_legacy_strategies_broker_exec:
+                    # Isolate legacy monitor_strategies to local SQLite shadow ledger only (zero broker orders)
+                    order_mgr = OrderManager(
+                        mode=ExecutionMode.PAPER,
+                        risk_manager=RiskManager(risk_cfg),
+                        state_db=self.state_db,
+                        trade_ctx=None,
+                        shadow_only=True,
+                        us_outside_rth=s.cairn_us_outside_rth,
+                    )
+                elif mode != ExecutionMode.SIGNAL_ONLY:
                     qctx_check = AsyncQuoteContext.create(cfg)
                     actual_member = str(await qctx_check.member_id())
                     if mode == ExecutionMode.LIVE and actual_member != s.cairn_confirm_member_id.strip():
@@ -895,9 +912,10 @@ class RuntimeManager:
                     tctx = AsyncTradeContext.create(cfg, loop_=asyncio.get_running_loop())
                     order_mgr = OrderManager(
                         mode=mode,
-                        risk_manager=RiskManager(),
+                        risk_manager=RiskManager(risk_cfg),
                         state_db=self.state_db,
                         trade_ctx=tctx,
+                        us_outside_rth=s.cairn_us_outside_rth,
                     )
                     if mode == ExecutionMode.PAPER:
                         await order_mgr.verify_paper_channel()
@@ -905,8 +923,9 @@ class RuntimeManager:
                 else:
                     order_mgr = OrderManager(
                         mode=ExecutionMode.SIGNAL_ONLY,
-                        risk_manager=RiskManager(),
+                        risk_manager=RiskManager(risk_cfg),
                         state_db=self.state_db,
+                        us_outside_rth=s.cairn_us_outside_rth,
                     )
 
                 dispatcher = self.build_dispatcher()

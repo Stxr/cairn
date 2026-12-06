@@ -65,7 +65,7 @@
    - 响应 `candle.timestamp` 为**本机操作系统时区的 naive `datetime`**（例如在 `+08:00` 机器上返回北京时间），需用 `.astimezone(timezone.utc)` 转为 UTC 入库。
    - 请求 `history_candlesticks_by_offset(..., time=...)` 服务端按**交易所本地时区**（美股 `America/New_York`、港股 `Asia/Hong_Kong`、A 股 `Asia/Shanghai`）解释 `time`，分页游标必须先转换到对应交易所时区再剥离 `tzinfo`。
 2. **A 股成交量单位差异**：A 股 `volume` 返回**手（100 股）**，港美股返回**股**；入库统一换算为股。
-3. **美股全时段单日截断**：美股 `--session all`（盘前+盘中+盘后+夜盘）单日可达 1,400+ 根 1m Bar，超过单次 1,000 根上限，历史回补必须走 `history_candlesticks_by_offset` 向前回溯分页，不可按日整天调用 `by_date`。
+3. **美股 23/5 全时段单日截断与交易日归属**：美股 23/5 交易（`21:00–04:00` 夜盘 + `04:00–09:30` 盘前 + `09:30–16:00` 常规 + `16:00–20:00` 盘后，每日 `20:00–21:00 ET` 维护 1 小时）下 `--session all` 单日可达 ~1,380 根 1m Bar，超过单次 1,000 根上限，历史回补必须走 `history_candlesticks_by_offset` 向前回溯分页，不可按日整天调用 `by_date`；同时 `21:00–23:59 ET`（含周日开盘）按规则归属次一交易日，实时报价需结合 `SecurityQuote.{pre_market_quote,post_market_quote,overnight_quote}` 解析。
 4. **模拟盘开关在 OAuth 模式下失效**：官方明确警示 OAuth 下 `enable_papertrading=True` 服务端不做校验，会静默打到实盘；启用模拟盘必须使用物理隔离的 Paper Account API Token（`CAIRN_AUTH_MODE=token`）。
 5. **平仓与美股订单约束**：无独立平仓接口，卖出前必须查 `available_quantity`；美股盘前/盘后/夜盘禁 `MO`；美股碎股必须 `outside_rth=RTH_ONLY`（否则 `603200`）。
 6. **合规红线**：依据《Longbridge API Non-Commercial Licence Agreement》，OpenAPI 仅限个人非商业用途，禁止转售/二次分发数据或对外商业跟单服务。

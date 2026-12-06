@@ -33,7 +33,7 @@ from rich.console import Console
 
 from cairn.core.config import CairnSettings, load_universe
 from cairn.core.errors import AuthRequiredError
-from cairn.core.models import Market, Period, TradeSessionFilter
+from cairn.core.models import MARKET_TIMEZONES, Market, Period, TradeSessionFilter
 from cairn.data.integrity import BarGap
 from cairn.data.ops_log import OpsLogDatabase
 from cairn.data.quota import QuotaBudgetExceededError, StateDatabase
@@ -1303,6 +1303,29 @@ class OpsService:
         }
 
     # --- macOS launchd Recurring Data Sync Schedules ---
+
+    def recommended_us_sync_hm(self, now_utc: datetime | None = None) -> tuple[int, int]:
+        """Return recommended CST (hour, minute) for daily US sync.
+
+        - RTH-only (`session=intraday`): 06:45 CST (after 16:00 ET regular close year-round).
+        - 23/5 extended (`session=all`): inside the 20:00–21:00 ET daily maintenance window
+          (08:15 CST during EDT / 09:15 CST during EST) so post-market bars are fully closed.
+        """
+        has_us_all = False
+        try:
+            for row in self.state_db.list_sync_coverage():
+                sym = str(row.get("symbol") or "").upper()
+                if sym.endswith(".US") and str(row.get("session") or "").lower() == TradeSessionFilter.ALL.value:
+                    has_us_all = True
+                    break
+        except Exception:
+            has_us_all = False
+        if not has_us_all:
+            return (6, 45)
+        ref = now_utc or datetime.now(timezone.utc)
+        us_tz = MARKET_TIMEZONES[Market.US]
+        is_dst = bool(ref.astimezone(us_tz).dst())
+        return (8, 15) if is_dst else (9, 15)
 
     def _schedule_specs(
         self,

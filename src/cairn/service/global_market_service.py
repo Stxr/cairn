@@ -21,7 +21,7 @@ from zoneinfo import ZoneInfo
 
 import httpx
 
-from cairn.core.models import Bar, Market, Period
+from cairn.core.models import Bar, Market, Period, resolve_trading_date
 from cairn.data.ops_log import OpsLogDatabase
 from cairn.strategy.indicators import compute_common_indicators
 
@@ -2868,10 +2868,17 @@ class GlobalMarketService:
             filtered = [b for b in filtered if b.timestamp <= cutoff_dt]
 
         if intraday_only and filtered and p_key in ("1m", "5m"):
-            # Slice to the latest exchange trading session day so overnight US sessions stay intact in Beijing time
-            session_tz = _asset_exchange_tz(spec)
-            latest_day = filtered[-1].timestamp.astimezone(session_tz).date()
-            same_day = [b for b in filtered if b.timestamp.astimezone(session_tz).date() == latest_day]
+            # Slice cleanly by exchange trading date (rolls US 21:00–23:59 ET overnight into next trade date)
+            if spec.group == "us":
+                latest_td = resolve_trading_date(filtered[-1].timestamp, Market.US)
+                same_day = [b for b in filtered if resolve_trading_date(b.timestamp, Market.US) == latest_td]
+            elif spec.group in ("commodities", "fx_macro"):
+                cutoff_24h = filtered[-1].timestamp - timedelta(hours=24)
+                same_day = [b for b in filtered if b.timestamp >= cutoff_24h]
+            else:
+                session_tz = _asset_exchange_tz(spec)
+                latest_day = filtered[-1].timestamp.astimezone(session_tz).date()
+                same_day = [b for b in filtered if b.timestamp.astimezone(session_tz).date() == latest_day]
             if len(same_day) >= 5:
                 filtered = same_day
 

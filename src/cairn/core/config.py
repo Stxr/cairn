@@ -101,6 +101,8 @@ LONGBRIDGE_ENABLE_OVERNIGHT=true
 
 CAIRN_EXECUTION_MODE=signal_only
 CAIRN_CONFIRM_MEMBER_ID=
+CAIRN_US_OUTSIDE_RTH=RTH_ONLY
+CAIRN_US_OVERNIGHT_MAX_NOTIONAL=3000
 CAIRN_MONTHLY_QUOTA_BUDGET=380
 
 CAIRN_NOTIFY_CONSOLE=true
@@ -248,6 +250,15 @@ class CairnSettings(BaseSettings):
         alias="CAIRN_EXECUTION_MODE",
     )
     cairn_confirm_member_id: str = Field(default="", alias="CAIRN_CONFIRM_MEMBER_ID")
+    # US extended-hours order routing: RTH_ONLY (default safe) | ANY_TIME | OVERNIGHT
+    cairn_us_outside_rth: str = Field(default="RTH_ONLY", alias="CAIRN_US_OUTSIDE_RTH")
+    cairn_us_overnight_max_notional: float = Field(default=3_000.0, alias="CAIRN_US_OVERNIGHT_MAX_NOTIONAL")
+    # Isolate legacy monitor_strategies (QuoteHub / MacroSignalService) to local SQLite shadow ledger
+    # by default so they never interfere with dedicated PaperPortfolioRebalancer broker positions.
+    cairn_legacy_strategies_broker_exec: bool = Field(
+        default=False,
+        alias="CAIRN_LEGACY_STRATEGIES_BROKER_EXEC",
+    )
 
     # Free quota guard
     cairn_monthly_quota_budget: int = Field(default=380, alias="CAIRN_MONTHLY_QUOTA_BUDGET")

@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
-from cairn.core.models import Fill, Market, Period, SignalSide
+from cairn.core.models import Fill, Market, Period, SignalSide, resolve_trading_date_str
 
 
 @dataclass
@@ -138,10 +138,10 @@ def compute_metrics(
     bh_ret = (equity_curve[-1].benchmark_equity / initial_capital - 1.0) * 100.0
     max_dd = max((p.drawdown_pct for p in equity_curve), default=0.0)
 
-    # Aggregate equity by calendar day for clean annualized Sharpe/Sortino across intraday bars
+    # Aggregate equity by exchange trading date (rolls US 21:00–23:59 ET overnight into next trade date)
     daily_eq: dict[str, float] = {}
     for pt in equity_curve:
-        daily_eq[pt.timestamp.strftime("%Y-%m-%d")] = pt.equity
+        daily_eq[resolve_trading_date_str(pt.timestamp, market)] = pt.equity
     daily_items = list(daily_eq.items())
     daily_vals = [v for _, v in daily_items]
     daily_rets = [

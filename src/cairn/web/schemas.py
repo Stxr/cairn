@@ -312,6 +312,6 @@ class OpsSyncDailyRequest(BaseModel):
 class OpsScheduleRequest(BaseModel):
     enabled: bool = Field(..., description="true=安装/刷新定时任务，false=卸载")
     apac: str = Field(default="16:45", description="亚太 (CN/HK) 盘后增量时间 HH:MM")
-    us: str = Field(default="06:45", description="美股 (US) 盘后增量时间 HH:MM")
-    gap_check: str = Field(default="07:30", description="每日 1m 缺口巡检补全时间 HH:MM")
+    us: str = Field(default="06:45", description="美股 (US) 增量时间 HH:MM（常规盘 06:45；若含 23h 全时段标的建议设维护窗 09:15/夏令时 08:15）")
+    gap_check: str = Field(default="07:30", description="每日 1m 缺口巡检补全时间 HH:MM（含美股全时段建议 09:30）")
     max_retries: int = Field(default=15, ge=0, le=30)

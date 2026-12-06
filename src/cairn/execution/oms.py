@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Any
 
@@ -53,9 +54,16 @@ def _estimate_paper_fees(market: Market, symbol: str, side: SignalSide, qty: int
     return round(max(qty * 0.0049, 0.99), 4)
 
 
-def _round_limit_price(market: Market, price: float, side: SignalSide) -> float:
-    """Apply a small marketable limit buffer (+0.3% BUY / -0.3% SELL) and align tick size."""
-    buffered = price * (1.003 if side == SignalSide.BUY else 0.997)
+def _round_limit_price(
+    market: Market,
+    price: float,
+    side: SignalSide,
+    *,
+    outside_rth: str = "RTH_ONLY",
+) -> float:
+    """Apply marketable limit buffer (+0.3% RTH / +0.5% US extended-hours) and align tick size."""
+    buf_pct = 0.005 if (market == Market.US and outside_rth.upper() in ("ANY_TIME", "OVERNIGHT")) else 0.003
+    buffered = price * (1.0 + buf_pct if side == SignalSide.BUY else 1.0 - buf_pct)
     if market == Market.HK:
         # HKEX main-board tick ladder (simplified exact tiers for common price bands)
         if buffered < 0.25:
@@ -102,15 +110,20 @@ class OrderManager:
         state_db: StateDatabase,
         trade_ctx: AsyncTradeContext | None = None,
         limiter: AsyncSlidingWindowLimiter | None = None,
+        shadow_only: bool = False,
+        us_outside_rth: str = "RTH_ONLY",
     ) -> None:
         self.mode = mode
         self.risk_manager = risk_manager
         self.state_db = state_db
         self.trade_ctx = trade_ctx
         self.limiter = limiter or make_trade_api_limiter()
+        self.shadow_only = bool(shadow_only)
+        rth_norm = (us_outside_rth or "RTH_ONLY").upper().strip()
+        self.us_outside_rth = rth_norm if rth_norm in OUTSIDE_RTH_MAP else "RTH_ONLY"
 
     async def start_trade_push(self, on_order_event: Any | None = None) -> None:
-        if self.trade_ctx is None or self.mode == ExecutionMode.SIGNAL_ONLY:
+        if self.trade_ctx is None or self.mode == ExecutionMode.SIGNAL_ONLY or self.shadow_only:
             return
         if on_order_event is not None:
             self.trade_ctx.set_on_order_changed(on_order_event)
@@ -160,26 +173,83 @@ class OrderManager:
         """Convert a strategy Signal into a risk-checked, lot-rounded marketable LO OrderIntent and submit."""
         sym = sig.symbol.upper()
         market = sig.market
-        if self.mode == ExecutionMode.SIGNAL_ONLY or self.trade_ctx is None:
+        if self.mode == ExecutionMode.SIGNAL_ONLY:
             return {"accepted": False, "status": "SIGNAL_ONLY_SKIPPED", "reason": "SIGNAL_ONLY"}
 
         if market == Market.CN or sym.endswith((".SH", ".SZ")):
             return {"accepted": False, "status": "CN_BLOCKED", "reason": f"A 股 {sym} 禁止下单"}
 
-        if self.mode == ExecutionMode.PAPER:
-            await self.verify_paper_channel()
-
         ref_price = float(sig.price)
         if ref_price <= 0:
             return {"accepted": False, "status": "INVALID_PRICE", "reason": f"无效参考价 {ref_price}"}
 
-        limit_px = _round_limit_price(market, ref_price, sig.side)
+        eff_rth = self.us_outside_rth if market == Market.US else "RTH_ONLY"
+        limit_px = _round_limit_price(market, ref_price, sig.side, outside_rth=eff_rth)
         req_id = str(
             uuid.uuid5(
                 uuid.NAMESPACE_URL,
                 f"cairn:{self.mode.value}:{sig.strategy}:{sym}:{sig.side.value}:{sig.timestamp.strftime('%Y%m%d%H%M')}",
             )
         )
+
+        # Shadow-only isolation: record strategy P&L strictly in local SQLite without submitting broker orders
+        if self.mode == ExecutionMode.PAPER and self.shadow_only:
+            ccy = "HKD" if market == Market.HK else "USD"
+            local_pos = self.state_db.get_paper_position(sig.strategy, sym)
+            local_qty = int(local_pos["quantity"]) if local_pos else 0
+            if sig.side == SignalSide.BUY:
+                if local_qty > 0:
+                    return {
+                        "accepted": False,
+                        "status": "SHADOW_ALREADY_HOLDING",
+                        "reason": f"影子账本已持有 {sym} ({local_qty} 股)，跳过重复买入",
+                    }
+                budget = budget_hkd if market == Market.HK else budget_usd
+                if market == Market.HK:
+                    static = self.state_db.get_static(sym)
+                    lot_size = int(static.lot_size) if static and static.lot_size > 0 else 100
+                    qty = (int(budget // limit_px) // lot_size) * lot_size
+                    if qty <= 0:
+                        qty = lot_size
+                else:
+                    qty = max(1, int(budget // limit_px))
+            else:
+                if local_qty <= 0:
+                    return {
+                        "accepted": False,
+                        "status": "SHADOW_NO_QTY",
+                        "reason": f"影子账本无持仓，跳过卖出 {sym}",
+                    }
+                qty = local_qty
+            est_fee = _estimate_paper_fees(market, sym, sig.side, qty, ref_price)
+            ledger = self.state_db.record_paper_ledger_trade(
+                trade_id=req_id,
+                strategy=sig.strategy,
+                symbol=sym,
+                market=market.value,
+                currency=ccy,
+                side=sig.side.value,
+                quantity=qty,
+                fill_price=ref_price,
+                fees=est_fee,
+                broker_order_id=None,
+                broker_status="SHADOW_ONLY",
+                reason=sig.reason,
+                executed_at=sig.timestamp.isoformat(),
+            )
+            return {
+                "accepted": False,
+                "status": "SHADOW_ONLY",
+                "quantity": qty,
+                "reason": "仅记录到本地 SQLite 影子账本（未向长桥真实模拟盘下单）",
+                "local_ledger": ledger,
+            }
+
+        if self.trade_ctx is None:
+            return {"accepted": False, "status": "SIGNAL_ONLY_SKIPPED", "reason": "SIGNAL_ONLY"}
+
+        if self.mode == ExecutionMode.PAPER:
+            await self.verify_paper_channel()
 
         if sig.side == SignalSide.BUY:
             existing_qty = await self.get_total_position_qty(sym)
@@ -243,7 +313,7 @@ class OrderManager:
             quantity=qty,
             price=limit_px,
             order_type="LO",
-            outside_rth="RTH_ONLY",
+            outside_rth=eff_rth,
             is_fractional=False,
             client_request_id=req_id,
             strategy=sig.strategy,
@@ -283,7 +353,8 @@ class OrderManager:
 
     async def submit(self, intent: OrderIntent, ref_price: float | None = None) -> dict[str, Any]:
         req_id = intent.client_request_id or str(uuid.uuid4())
-        decision = self.risk_manager.check(intent, ref_price=ref_price)
+        now_utc = datetime.now(timezone.utc)
+        decision = self.risk_manager.check(intent, ref_price=ref_price, now_utc=now_utc)
         if not decision.approved:
             self.state_db.log_order(
                 client_request_id=req_id,
@@ -354,7 +425,7 @@ class OrderManager:
             remark=f"cairn:{intent.strategy}"[:64],
             client_request_id=req_id,
         )
-        self.risk_manager.record_order_submitted()
+        self.risk_manager.record_order_submitted(market=intent.market, now_utc=now_utc)
         order_id = str(getattr(resp, "order_id", ""))
         self.state_db.log_order(
             client_request_id=req_id,

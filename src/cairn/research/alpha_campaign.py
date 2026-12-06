@@ -3,19 +3,20 @@
 Validated strictly out-of-sample (2019–2026 full cycle & 2025–2026 OOS) with zero lookahead
 (day-t close signals executed on day-(t+1) open, realistic fees, stamp duty & margin interest):
 
-1. Sleeve `us_v1_tech` (US Cross-Sectional 4-Pillar Orthogonal Alpha, 3d rebalance):
-   - 0.30 * CS_Rank(sharpe_60d)       [Risk-adjusted medium-term momentum]
-   - 0.25 * CS_Rank(mom_120d)         [6-month intermediate momentum]
-   - 0.25 * CS_Rank(on_id_3d)         [3d overnight minus intraday institutional flow]
+1. Sleeve `us_v4_idio` (US Cross-Sectional 5-Pillar CAPM-Residual & Flow Alpha, 3d rebalance):
+   - 0.20 * CS_Rank(sharpe_60d)       [Risk-adjusted medium-term momentum]
+   - 0.20 * CS_Rank(idio_sharpe_60d)  [CAPM beta-neutral residual Sharpe (Blitz-Huij-Martens)]
+   - 0.20 * CS_Rank(mom_120d)         [6-month intermediate momentum]
+   - 0.20 * CS_Rank(on_id_3d)         [3d overnight minus intraday institutional flow]
    - 0.20 * CS_Rank(trend_pb_60_5)    [60d trend minus 5d pullback, ATR-normalized]
    - Smart Short Leg: bottom-ranked liquid shortable names strictly filtered by
      `ann_vol_20d <= 60%` and `close < ema50` (avoids violent short squeezes).
 
-2. Sleeve `hk_core` (HK Southbound-Flow & Trend 4-Pillar Alpha, 5d rebalance):
-   - 0.30 * CS_Rank(high120_prox)     [6-month high proximity]
-   - 0.25 * CS_Rank(ema_10_50_atr)    [Volatility-normalized trend strength]
-   - 0.25 * CS_Rank(id_ret_20d)       [20d intraday buying accumulation / Southbound flow]
-   - 0.20 * CS_Rank(ema_5_20_atr)     [Fast trend confirmation]
+2. Sleeve `hk_v3_idio` (HK CAPM-Residual Momentum & Southbound Flow Alpha, 5d rebalance):
+   - 0.30 * CS_Rank(idio_sharpe_20d)  [20d CAPM residual risk-adjusted momentum]
+   - 0.30 * CS_Rank(id_ret_20d)       [20d intraday buying accumulation / Southbound flow]
+   - 0.20 * CS_Rank(idio_mom_20d)     [20d CAPM beta-neutral residual momentum]
+   - 0.20 * CS_Rank(high120_prox)     [6-month high proximity]
    - Filtered by `close >= ema50` to respect HK trend regimes and amortize stamp duty.
 
 3. Sleeve `hk_semi2x_leadlag` (Cross-Market US->HK Stamp-Duty-Free 2x Semi ETP Sleeve):
@@ -91,10 +92,111 @@ class AlphaCampaignConfig:
     # Risk guardrails
     max_single_position_weight: float = 0.35
     max_total_gross_leverage: float = 3.20
+    max_catalyst_single_weight: float = 0.15
+    max_catalyst_total_gross: float = 0.40
     drawdown_brake_pct: float = 0.15       # halve new leverage if drawdown > 15% from peak
     drawdown_brake_scale: float = 0.55
     hard_kill_drawdown_pct: float = 0.30   # stop opening new positions if drawdown > 30%
     preserve_symbols: tuple[str, ...] = ()  # optional manual holdings untouched by rebalancer
+
+
+@dataclass(frozen=True)
+class CatalystOverlayItem:
+    """Auditable, time-bounded news/research/event-driven overlay entry."""
+
+    symbol: str
+    direction: str          # "LONG" | "SHORT" | "VETO_LONG" | "VETO_SHORT"
+    weight: float           # positive fraction of NAV for LONG/SHORT (0.0 for VETO_*)
+    theme: str
+    thesis: str
+    source: str = "longbridge+jin10+web"
+    created_at: str = ""
+    expires_at: str = ""    # ISO date YYYY-MM-DD; auto-expires to prevent stale narrative drift
+
+
+def load_active_catalysts(
+    path: Path | None,
+    *,
+    as_of_iso_date: str | None = None,
+) -> list[CatalystOverlayItem]:
+    """Load non-expired catalyst overlay entries from JSON."""
+    if path is None or not path.exists():
+        return []
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return []
+    items_raw = raw.get("catalysts", []) if isinstance(raw, dict) else []
+    today = (as_of_iso_date or datetime.now(timezone.utc).strftime("%Y-%m-%d"))[:10]
+    active: list[CatalystOverlayItem] = []
+    for r in items_raw:
+        if not isinstance(r, dict):
+            continue
+        sym = str(r.get("symbol") or "").upper().strip()
+        direction = str(r.get("direction") or "").upper().strip()
+        if not sym or direction not in {"LONG", "SHORT", "VETO_LONG", "VETO_SHORT"}:
+            continue
+        if sym.endswith((".SH", ".SZ")):
+            continue  # A-share hard block
+        exp = str(r.get("expires_at") or "").strip()[:10]
+        if exp and exp < today:
+            continue
+        active.append(
+            CatalystOverlayItem(
+                symbol=sym,
+                direction=direction,
+                weight=max(0.0, float(r.get("weight") or 0.0)),
+                theme=str(r.get("theme") or "event"),
+                thesis=str(r.get("thesis") or ""),
+                source=str(r.get("source") or "longbridge+jin10+web"),
+                created_at=str(r.get("created_at") or ""),
+                expires_at=exp,
+            )
+        )
+    return active
+
+
+def save_catalysts(path: Path, items: list[CatalystOverlayItem]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "updated_at_utc": datetime.now(timezone.utc).isoformat(),
+        "catalysts": [asdict(it) for it in items],
+    }
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(path)
+
+
+def upsert_catalyst(path: Path, item: CatalystOverlayItem) -> list[CatalystOverlayItem]:
+    existing = load_active_catalysts(path)
+    sym_u = item.symbol.upper().strip()
+    dir_u = item.direction.upper().strip()
+    if sym_u.endswith((".SH", ".SZ")):
+        raise ValueError(f"A 股标的 {sym_u} 硬锁定禁止加入模拟盘催化剂下单列表。")
+    updated = [x for x in existing if not (x.symbol == sym_u and x.direction == dir_u)]
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    updated.append(
+        CatalystOverlayItem(
+            symbol=sym_u,
+            direction=dir_u,
+            weight=max(0.0, float(item.weight)),
+            theme=item.theme,
+            thesis=item.thesis,
+            source=item.source,
+            created_at=item.created_at or now_iso,
+            expires_at=item.expires_at,
+        )
+    )
+    save_catalysts(path, updated)
+    return updated
+
+
+def remove_catalyst(path: Path, symbol: str) -> list[CatalystOverlayItem]:
+    existing = load_active_catalysts(path)
+    sym_u = symbol.upper().strip()
+    remaining = [x for x in existing if x.symbol != sym_u]
+    save_catalysts(path, remaining)
+    return remaining
 
 
 @dataclass(frozen=True)
@@ -184,6 +286,7 @@ def load_market_daily_panel(
             and str(r.get("symbol", "")).upper() not in exclude
         }
     )
+    tz_name = "America/New_York" if mkt == "US" else "Asia/Hong_Kong"
     cutoff8 = as_of_date.replace("-", "").strip()[:8] if as_of_date else None
     dfs: list[pl.DataFrame] = []
     for sym in syms:
@@ -194,7 +297,7 @@ def load_market_daily_panel(
             df.sort("timestamp")
             .with_columns(
                 pl.lit(sym).alias("symbol"),
-                pl.col("timestamp").dt.strftime("%Y%m%d").alias("trade_date"),
+                pl.col("timestamp").dt.convert_time_zone(tz_name).dt.strftime("%Y%m%d").alias("trade_date"),
                 pl.col("open").cast(pl.Float64),
                 pl.col("high").cast(pl.Float64),
                 pl.col("low").cast(pl.Float64),
@@ -214,8 +317,8 @@ def load_market_daily_panel(
     return pl.concat(dfs).sort(["symbol", "trade_date"])
 
 
-def build_alpha_features(panel: pl.DataFrame) -> pl.DataFrame:
-    """Compute strictly causal daily technical & microstructure factors for US & HK."""
+def build_alpha_features(panel: pl.DataFrame, *, bench_ret_df: pl.DataFrame | None = None) -> pl.DataFrame:
+    """Compute strictly causal daily technical, CAPM-residual & microstructure factors for US & HK."""
     if panel.is_empty():
         return panel
     eps = 1e-9
@@ -232,7 +335,25 @@ def build_alpha_features(panel: pl.DataFrame) -> pl.DataFrame:
             / (pl.col("close").shift(1).over("symbol") + eps)
         ).alias("tr_pct"),
     )
+    # Attach market benchmark daily return (or equal-weight cross-section fallback) for CAPM residual alpha
+    if bench_ret_df is not None and not bench_ret_df.is_empty():
+        p = p.join(bench_ret_df, on="trade_date", how="left").sort(["symbol", "trade_date"])
+        ew_mkt = p.group_by("trade_date").agg(pl.col("ret_1d").mean().alias("_ew_ret"))
+        p = p.join(ew_mkt, on="trade_date", how="left").with_columns(
+            pl.coalesce("bench_ret", "_ew_ret").alias("bench_ret")
+        ).drop("_ew_ret").sort(["symbol", "trade_date"])
+    else:
+        ew_mkt = p.group_by("trade_date").agg(pl.col("ret_1d").mean().alias("bench_ret"))
+        p = p.join(ew_mkt, on="trade_date", how="left").sort(["symbol", "trade_date"])
+
     p = p.with_columns(
+        pl.rolling_cov("ret_1d", "bench_ret", window_size=60, min_samples=20).over("symbol").alias("_cov_m"),
+        pl.col("bench_ret").rolling_var(60, min_samples=20).over("symbol").alias("_var_m"),
+    ).with_columns(
+        (pl.col("_cov_m") / (pl.col("_var_m") + 1e-8)).clip(-1.0, 4.0).fill_null(1.0).alias("beta_60d")
+    ).with_columns(
+        (pl.col("ret_1d") - pl.col("beta_60d") * pl.col("bench_ret")).alias("idio_ret_1d")
+    ).with_columns(
         (pl.col("on_log") - pl.col("id_log")).alias("on_id_1d"),
         pl.col("tr_pct").rolling_mean(14).over("symbol").alias("atr14_pct"),
         pl.col("ret_1d").rolling_std(20).over("symbol").alias("vol_20d"),
@@ -251,13 +372,22 @@ def build_alpha_features(panel: pl.DataFrame) -> pl.DataFrame:
         (pl.col("close").shift(20).over("symbol") / (pl.col("close").shift(240).over("symbol") + eps) - 1.0).alias("mom_240_20"),
     )
     p = p.with_columns(
-        # US V1 pillars
+        # US V4 pillars (incl. CAPM residual Sharpe60)
         (pl.col("ret_1d").rolling_mean(60).over("symbol") / (pl.col("vol_60d") + 1e-6)).alias("f_sharpe_60d"),
+        (
+            pl.col("idio_ret_1d").rolling_mean(60, min_samples=25).over("symbol")
+            / (pl.col("idio_ret_1d").rolling_std(60, min_samples=25).over("symbol") + 1e-6)
+        ).alias("f_idio_sharpe_60d"),
         pl.col("ret_120d").alias("f_mom_120d"),
         pl.col("on_id_1d").rolling_sum(3).over("symbol").alias("f_on_id_3d"),
         ((pl.col("mom_60_s5") - 2.0 * pl.col("ret_5d")) / (pl.col("atr14_pct") + 0.005)).alias("f_trend_pb_60_5"),
         (-pl.col("ret_3d")).alias("f_rev_3d"),
-        # HK Core pillars
+        # HK V3 pillars (CAPM residual 20d Sharpe/Mom + Southbound intraday + 6m high proximity)
+        (
+            pl.col("idio_ret_1d").rolling_mean(20, min_samples=10).over("symbol")
+            / (pl.col("idio_ret_1d").rolling_std(20, min_samples=10).over("symbol") + 1e-6)
+        ).alias("f_idio_sharpe_20d"),
+        pl.col("idio_ret_1d").rolling_sum(20, min_samples=10).over("symbol").alias("f_idio_mom_20d"),
         (pl.col("close") / (pl.col("high").rolling_max(120).over("symbol") + eps)).alias("f_high120_prox"),
         ((pl.col("ema10") - pl.col("ema50")) / (pl.col("close") * pl.col("atr14_pct") + eps)).alias("f_ema_10_50_atr"),
         pl.col("id_log").rolling_sum(20).over("symbol").alias("f_id_ret_20d"),
@@ -265,17 +395,34 @@ def build_alpha_features(panel: pl.DataFrame) -> pl.DataFrame:
     )
     return p.with_columns(
         (
-            0.30 * _cs_rank("f_sharpe_60d")
-            + 0.25 * _cs_rank("f_mom_120d")
-            + 0.25 * _cs_rank("f_on_id_3d")
+            0.20 * _cs_rank("f_sharpe_60d")
+            + 0.20 * _cs_rank("f_idio_sharpe_60d")
+            + 0.20 * _cs_rank("f_mom_120d")
+            + 0.20 * _cs_rank("f_on_id_3d")
             + 0.20 * _cs_rank("f_trend_pb_60_5")
         ).alias("score_us_v1"),
         (
-            0.30 * _cs_rank("f_high120_prox")
-            + 0.25 * _cs_rank("f_ema_10_50_atr")
-            + 0.25 * _cs_rank("f_id_ret_20d")
-            + 0.20 * _cs_rank("f_ema_5_20_atr")
+            0.30 * _cs_rank("f_idio_sharpe_20d")
+            + 0.20 * _cs_rank("f_idio_mom_20d")
+            + 0.30 * _cs_rank("f_id_ret_20d")
+            + 0.20 * _cs_rank("f_high120_prox")
         ).alias("score_hk_core"),
+    )
+
+
+def _load_benchmark_returns(store: MarketDataStore, symbol: str, tz_name: str) -> pl.DataFrame | None:
+    df = store.load_bars_df(symbol, Period.DAY, adjust=AdjustMode.FORWARD)
+    if df.height < 30:
+        return None
+    return (
+        df.sort("timestamp")
+        .with_columns(
+            pl.col("timestamp").dt.convert_time_zone(tz_name).dt.strftime("%Y%m%d").alias("trade_date"),
+            (pl.col("close") / pl.col("close").shift(1) - 1.0).alias("bench_ret"),
+        )
+        .select(["trade_date", "bench_ret"])
+        .unique(subset=["trade_date"], keep="last")
+        .sort("trade_date")
     )
 
 
@@ -291,7 +438,7 @@ def compute_us_alpha_targets(
     if panel.is_empty():
         return "", [], {"error": "no_us_daily_data"}
 
-    feat = build_alpha_features(panel)
+    feat = build_alpha_features(panel, bench_ret_df=_load_benchmark_returns(store, "SPY.US", "America/New_York"))
     # Require symbols to be fresh (within 2 trading days of panel max date)
     latest_date = str(feat["trade_date"].max())
     all_dates = sorted(feat["trade_date"].unique().to_list())
@@ -396,7 +543,7 @@ def compute_hk_alpha_targets(
     if panel.is_empty():
         return "", [], {"error": "no_hk_daily_data"}
 
-    feat = build_alpha_features(panel)
+    feat = build_alpha_features(panel, bench_ret_df=_load_benchmark_returns(store, "HSI.HK", "Asia/Hong_Kong"))
     latest_date = str(feat["trade_date"].max())
     all_dates = sorted(feat["trade_date"].unique().to_list())
     min_fresh_date = all_dates[-2] if len(all_dates) >= 2 else latest_date
@@ -537,8 +684,9 @@ def build_alpha_plan(
     *,
     current_drawdown_pct: float = 0.0,
     as_of_date: str | None = None,
+    catalysts_path: Path | None = None,
 ) -> AlphaPlan:
-    """Build unified US + HK target portfolio plan with drawdown-brake scaling."""
+    """Build unified US + HK target portfolio plan with drawdown-brake scaling and event/news catalyst overlay."""
     cfg = config or AlphaCampaignConfig()
     if current_drawdown_pct >= cfg.hard_kill_drawdown_pct:
         lev_scale = 0.0
@@ -554,7 +702,61 @@ def build_alpha_plan(
         store, cfg, leverage_scale=lev_scale, as_of_date=as_of_date
     )
 
-    all_legs = us_legs + hk_legs
+    # Apply News / Research Event Overlay (vetoes + bounded directional catalyst sleeve)
+    eff_cat_path = catalysts_path if catalysts_path is not None else (store.data_dir / "alpha_campaign_catalysts.json")
+    active_catalysts = load_active_catalysts(eff_cat_path, as_of_iso_date=as_of_date)
+    veto_long = {c.symbol for c in active_catalysts if c.direction == "VETO_LONG"}
+    veto_short = {c.symbol for c in active_catalysts if c.direction == "VETO_SHORT"}
+
+    quant_legs: list[TargetLeg] = []
+    vetoed_applied: list[str] = []
+    for leg in us_legs + hk_legs:
+        if leg.target_weight > 0 and leg.symbol in veto_long:
+            vetoed_applied.append(f"VETO_LONG:{leg.symbol}")
+            continue
+        if leg.target_weight < 0 and leg.symbol in veto_short:
+            vetoed_applied.append(f"VETO_SHORT:{leg.symbol}")
+            continue
+        quant_legs.append(leg)
+
+    cat_legs: list[TargetLeg] = []
+    if lev_scale > 0:
+        raw_cat_entries = [c for c in active_catalysts if c.direction in {"LONG", "SHORT"} and c.weight > 0]
+        raw_cat_gross = sum(min(cfg.max_catalyst_single_weight, c.weight) for c in raw_cat_entries)
+        cat_cap_scale = (
+            min(1.0, cfg.max_catalyst_total_gross / raw_cat_gross) if raw_cat_gross > 0 else 1.0
+        )
+        for c in raw_cat_entries:
+            if c.symbol in cfg.preserve_symbols:
+                continue
+            mkt = "HK" if c.symbol.endswith(".HK") else "US"
+            if mkt == "HK" and c.direction == "SHORT":
+                continue  # HK paper does not support shorting
+            eff_w = min(cfg.max_catalyst_single_weight, c.weight) * cat_cap_scale * lev_scale
+            signed_w = eff_w if c.direction == "LONG" else -eff_w
+            # Best-effort latest close from local store (live rebalancer uses live quote_ctx anyway)
+            close_px = 0.0
+            try:
+                bdf = store.load_bars_df(c.symbol, Period.DAY, adjust=AdjustMode.FORWARD)
+                if not bdf.is_empty():
+                    close_px = float(bdf.sort("timestamp")["close"][-1])
+            except Exception:
+                pass
+            cat_legs.append(
+                TargetLeg(
+                    symbol=c.symbol,
+                    market=mkt,
+                    sleeve="event_catalyst",
+                    side=c.direction,
+                    target_weight=round(signed_w, 5),
+                    score=1.0 if c.direction == "LONG" else -1.0,
+                    close=round(close_px, 4),
+                    ann_vol_pct=0.0,
+                    reason=f"[消息面/{c.theme}] {c.thesis} (至 {c.expires_at or '长期'})",
+                )
+            )
+
+    all_legs = quant_legs + cat_legs
     # Enforce hard portfolio-wide gross leverage cap
     gross = sum(abs(l.target_weight) for l in all_legs)
     if gross > cfg.max_total_gross_leverage and gross > 0:
@@ -586,6 +788,9 @@ def build_alpha_plan(
         diagnostics={
             **us_diag,
             **hk_diag,
+            "active_catalysts": len(active_catalysts),
+            "catalyst_legs": len(cat_legs),
+            "catalyst_vetoes": vetoed_applied,
             "total_long_gross": round(total_long, 4),
             "total_short_gross": round(total_short, 4),
             "total_gross_leverage": round(total_long + total_short, 4),
@@ -614,12 +819,13 @@ def run_rolling_factor_audit(
         panel = load_market_daily_panel(store, mkt, min_rows=180)
         if panel.is_empty():
             continue
-        feat = build_alpha_features(panel).with_columns(
+        bench_sym, tz_name = ("SPY.US", "America/New_York") if mkt == "US" else ("HSI.HK", "Asia/Hong_Kong")
+        feat = build_alpha_features(panel, bench_ret_df=_load_benchmark_returns(store, bench_sym, tz_name)).with_columns(
             (pl.col("open").shift(-(horizon + 1)).over("symbol") / pl.col("open").shift(-1).over("symbol") - 1.0).alias("fwd_ret")
         )
         candidates = [
-            "f_sharpe_60d", "f_mom_120d", "f_on_id_3d", "f_trend_pb_60_5", "f_rev_3d",
-            "f_high120_prox", "f_ema_10_50_atr", "f_id_ret_20d", "f_ema_5_20_atr",
+            "f_sharpe_60d", "f_idio_sharpe_60d", "f_mom_120d", "f_on_id_3d", "f_trend_pb_60_5",
+            "f_idio_sharpe_20d", "f_idio_mom_20d", "f_high120_prox", "f_id_ret_20d",
             "score_us_v1" if mkt == "US" else "score_hk_core",
         ]
         fw = FactorFirewall(

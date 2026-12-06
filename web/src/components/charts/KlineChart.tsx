@@ -150,6 +150,42 @@ function formatCompactVolume(vol: number): string {
   return vol.toLocaleString();
 }
 
+type SessionKind = "Intraday" | "Pre" | "Post" | "Overnight";
+
+function normalizeSessionKind(raw?: string): SessionKind {
+  const low = (raw ?? "").trim().toLowerCase();
+  if (low === "pre" || low === "pre_market" || low === "premarket") return "Pre";
+  if (low === "post" || low === "post_market" || low === "postmarket") return "Post";
+  if (low === "overnight" || low === "night") return "Overnight";
+  return "Intraday";
+}
+
+const SESSION_META: Record<
+  SessionKind,
+  { label: string; bg: string; badgeClass: string }
+> = {
+  Intraday: {
+    label: "常规",
+    bg: "transparent",
+    badgeClass: "bg-slate-800/80 text-slate-300 border-slate-700/70",
+  },
+  Pre: {
+    label: "盘前",
+    bg: "rgba(245, 158, 11, 0.085)",
+    badgeClass: "bg-amber-500/15 text-amber-300 border-amber-500/35",
+  },
+  Post: {
+    label: "盘后",
+    bg: "rgba(56, 189, 248, 0.085)",
+    badgeClass: "bg-sky-500/15 text-sky-300 border-sky-500/35",
+  },
+  Overnight: {
+    label: "夜盘",
+    bg: "rgba(139, 92, 246, 0.115)",
+    badgeClass: "bg-violet-500/15 text-violet-300 border-violet-500/35",
+  },
+};
+
 export function KlineChart({
   symbol,
   symbolName,
@@ -170,6 +206,7 @@ export function KlineChart({
   const savedRangeRef = useRef<LogicalRange | null>(null);
   const [showMarkers, setShowMarkers] = useState(true);
   const [showIndicators, setShowIndicators] = useState(true);
+  const [showSessionBands, setShowSessionBands] = useState(true);
   const [hiddenSeries, setHiddenSeries] = useState<Set<string>>(() => new Set());
   const [hoverState, setHoverState] = useState<HoverState | null>(null);
 
@@ -202,6 +239,24 @@ export function KlineChart({
     for (const b of bars) map.set(b.time, b);
     return map;
   }, [bars]);
+
+  // Precompute contiguous non-RTH (Pre / Post / Overnight) bar index runs for 23/5 visual shading
+  const sessionSegments = useMemo(() => {
+    const segs: { kind: Exclude<SessionKind, "Intraday">; startIdx: number; endIdx: number }[] = [];
+    for (let i = 0; i < bars.length; i++) {
+      const kind = normalizeSessionKind(bars[i].session);
+      if (kind === "Intraday") continue;
+      const prev = segs[segs.length - 1];
+      if (prev && prev.kind === kind && prev.endIdx === i - 1) {
+        prev.endIdx = i;
+      } else {
+        segs.push({ kind, startIdx: i, endIdx: i });
+      }
+    }
+    return segs;
+  }, [bars]);
+
+  const hasExtendedSessions = sessionSegments.length > 0;
 
   // O(1) lookup of any indicator's value at any bar timestamp (plus fallback latest value)
   const { indicatorValueMap, indicatorLatestMap } = useMemo(() => {
@@ -821,6 +876,41 @@ export function KlineChart({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [brushMode, draftBox, isDraggingBox, cancelDraftBox, confirmDraftBox]);
 
+  const sessionBands = useMemo(() => {
+    void rangeRenderTick;
+    if (!showSessionBands || !hasExtendedSessions || !chartRef.current || !containerRef.current || bars.length === 0) {
+      return [];
+    }
+    const ts = chartRef.current.timeScale();
+    const vis = ts.getVisibleLogicalRange();
+    if (!vis) return [];
+    // Leave right price axis clear (~64px)
+    const plotW = Math.max(0, (containerRef.current.clientWidth || 0) - 64);
+    if (plotW <= 0) return [];
+    const visBars = Math.max(1, vis.to - vis.from);
+    const halfStep = Math.max(1, (plotW / visBars) * 0.5);
+
+    const bands: { key: string; left: number; width: number; bg: string }[] = [];
+    for (const seg of sessionSegments) {
+      if (seg.endIdx < vis.from - 2 || seg.startIdx > vis.to + 2) continue;
+      const rawL = ts.logicalToCoordinate(seg.startIdx as Logical);
+      const rawR = ts.logicalToCoordinate(seg.endIdx as Logical);
+      const xL = rawL === null ? (seg.startIdx < vis.from ? 0 : plotW) : rawL - halfStep;
+      const xR = rawR === null ? (seg.endIdx > vis.to ? plotW : 0) : rawR + halfStep;
+      const left = Math.max(0, Math.min(plotW, Math.min(xL, xR)));
+      const right = Math.max(0, Math.min(plotW, Math.max(xL, xR)));
+      const width = right - left;
+      if (width < 1) continue;
+      bands.push({
+        key: `${seg.kind}-${seg.startIdx}`,
+        left,
+        width,
+        bg: SESSION_META[seg.kind].bg,
+      });
+    }
+    return bands;
+  }, [showSessionBands, hasExtendedSessions, sessionSegments, bars.length, rangeRenderTick]);
+
   const draftBoxInfo = useMemo(() => {
     void rangeRenderTick;
     if (!draftBox || !chartRef.current || !containerRef.current || bars.length === 0) return null;
@@ -967,6 +1057,15 @@ export function KlineChart({
           {activeBar && (
             <div className="flex items-center gap-x-2 font-mono-num text-[11px] shrink-0 pr-1">
               <span className="text-slate-400">{formatBarTime(activeBar.time, period)}</span>
+              {hasExtendedSessions && (
+                <span
+                  className={`px-1.5 py-0.5 rounded border text-[10px] leading-none font-sans ${
+                    SESSION_META[normalizeSessionKind(activeBar.session)].badgeClass
+                  }`}
+                >
+                  {SESSION_META[normalizeSessionKind(activeBar.session)].label}
+                </span>
+              )}
               <span className="text-slate-400">
                 O <strong className="text-slate-200 font-medium">{activeBar.open.toFixed(3)}</strong>
               </span>
@@ -991,6 +1090,20 @@ export function KlineChart({
         </div>
 
         <div className="flex items-center gap-1.5 shrink-0">
+          {hasExtendedSessions && (
+            <button
+              type="button"
+              onClick={() => setShowSessionBands((v) => !v)}
+              className={`inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium border transition cursor-pointer ${
+                showSessionBands
+                  ? "bg-violet-500/15 text-violet-300 border-violet-500/35"
+                  : "bg-slate-800/70 text-slate-400 border-slate-700/60 hover:text-slate-200"
+              }`}
+              title="显示/隐藏盘前(琥珀)、盘后(天蓝)、夜盘(紫)时段底纹"
+            >
+              时段底纹
+            </button>
+          )}
           {indicatorEntries.length > 0 && (
             <button
               type="button"
@@ -1263,6 +1376,23 @@ export function KlineChart({
         >
           <div ref={containerRef} className="w-full" />
 
+          {/* US 23/5 Extended-Hours Session Shading Bands (Pre / Post / Overnight) */}
+          {sessionBands.length > 0 && (
+            <div className="pointer-events-none absolute inset-x-0 top-0 bottom-7 z-10 overflow-hidden">
+              {sessionBands.map((band) => (
+                <div
+                  key={band.key}
+                  style={{
+                    left: band.left,
+                    width: band.width,
+                    backgroundColor: band.bg,
+                  }}
+                  className="absolute top-0 bottom-0"
+                />
+              ))}
+            </div>
+          )}
+
           {/* Interactive Box-Select Layer (active when user clicked "框选区间" or Shift+Drag) */}
           {onSelectDateRange && brushMode && (
             <div
@@ -1379,8 +1509,19 @@ export function KlineChart({
               }}
               className="pointer-events-none absolute z-20 rounded-xl border border-slate-700/80 bg-[#080f1e]/92 backdrop-blur-md px-3 py-2 shadow-xl shadow-black/60 text-[11px] font-mono-num space-y-1.5"
             >
-              <div className="flex items-center justify-between border-b border-slate-800/80 pb-1 text-[10px] text-slate-400">
-                <span>{formatBarTime(hoverState.bar.time, period)}</span>
+              <div className="flex items-center justify-between gap-1.5 border-b border-slate-800/80 pb-1 text-[10px] text-slate-400">
+                <span className="inline-flex items-center gap-1.5">
+                  <span>{formatBarTime(hoverState.bar.time, period)}</span>
+                  {(hasExtendedSessions || normalizeSessionKind(hoverState.bar.session) !== "Intraday") && (
+                    <span
+                      className={`px-1 py-0.5 rounded border text-[9px] leading-none font-sans ${
+                        SESSION_META[normalizeSessionKind(hoverState.bar.session)].badgeClass
+                      }`}
+                    >
+                      {SESSION_META[normalizeSessionKind(hoverState.bar.session)].label}
+                    </span>
+                  )}
+                </span>
                 <span className={`${marketTextClass(changePct)} font-semibold`}>
                   {changePct >= 0 ? "+" : ""}
                   {changePct.toFixed(2)}%

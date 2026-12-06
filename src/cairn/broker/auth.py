@@ -91,6 +91,70 @@ def from_lb_candlestick(symbol: str, period: Period, candle: Candlestick) -> Bar
     )
 
 
+def _to_utc_optional(ts: Any) -> datetime | None:
+    if isinstance(ts, datetime):
+        return ts.astimezone(timezone.utc)
+    return None
+
+
+def resolve_effective_quote(quote: Any) -> dict[str, Any]:
+    """Extract regular and extended-hours (Pre / Post / Overnight) pricing from a Longbridge SecurityQuote.
+
+    Returns the freshest active price across regular + extended sessions while preserving
+    the regular `last_done` / `prev_close` fields so callers can decide whether to use
+    regular-only or extended-hours reference pricing.
+    """
+    reg_px = float(getattr(quote, "last_done", 0.0) or 0.0)
+    prev_close = float(getattr(quote, "prev_close", 0.0) or 0.0)
+    reg_ts = _to_utc_optional(getattr(quote, "timestamp", None))
+
+    ext_candidates: list[tuple[datetime, str, float, float, str]] = []
+    for attr, label in (
+        ("pre_market_quote", "Pre"),
+        ("post_market_quote", "Post"),
+        ("overnight_quote", "Overnight"),
+    ):
+        sub = getattr(quote, attr, None)
+        if sub is None:
+            continue
+        sub_px = float(getattr(sub, "last_done", 0.0) or 0.0)
+        if sub_px <= 0.0:
+            continue
+        sub_ts = _to_utc_optional(getattr(sub, "timestamp", None))
+        sub_prev = float(getattr(sub, "prev_close", 0.0) or 0.0) or reg_px or prev_close
+        ts_key = sub_ts or datetime.min.replace(tzinfo=timezone.utc)
+        ext_candidates.append((ts_key, label, sub_px, sub_prev, str(getattr(sub, "timestamp", ""))))
+
+    effective_px = reg_px if reg_px > 0.0 else prev_close
+    active_session = "Intraday"
+    ext_price: float | None = None
+    ext_prev_close: float | None = None
+    ext_session: str | None = None
+    ext_ts_str: str | None = None
+
+    if ext_candidates:
+        ext_candidates.sort(key=lambda item: item[0])
+        latest_ts, label, sub_px, sub_prev, raw_ts = ext_candidates[-1]
+        ext_price = sub_px
+        ext_prev_close = sub_prev
+        ext_session = label
+        ext_ts_str = raw_ts
+        if reg_ts is None or latest_ts >= reg_ts:
+            effective_px = sub_px
+            active_session = label
+
+    return {
+        "effective_price": effective_px,
+        "active_session": active_session,
+        "regular_price": reg_px,
+        "prev_close": prev_close,
+        "extended_price": ext_price,
+        "extended_prev_close": ext_prev_close,
+        "extended_session": ext_session,
+        "extended_timestamp_str": ext_ts_str,
+    }
+
+
 async def register_oauth_client(
     client_name: str = "Cairn Quant",
     region: str = "global",
@@ -281,6 +345,7 @@ __all__ = [
     "persist_env_var",
     "persist_env_vars",
     "register_oauth_client",
+    "resolve_effective_quote",
     "to_lb_period",
     "to_lb_session",
     "validate_execution_auth_safety",

@@ -37,6 +37,7 @@ from cairn.core.models import (
     Period,
     TradeSessionFilter,
     normalize_volume,
+    resolve_trading_date_str,
 )
 from cairn.data.quota import StateDatabase
 
@@ -354,8 +355,12 @@ def apply_forward_adjust(
     if df.is_empty() or not actions:
         return df
 
-    tz = MARKET_TIMEZONES[market]
-    local_dates = [ts.astimezone(tz).strftime("%Y-%m-%d") for ts in df["timestamp"].to_list()]
+    timestamps = df["timestamp"].to_list()
+    sessions = df["session"].to_list() if "session" in df.columns else [None] * len(timestamps)
+    local_dates = [
+        resolve_trading_date_str(ts, market, sess)
+        for ts, sess in zip(timestamps, sessions)
+    ]
     closes = df["close"].to_list()
     n = len(local_dates)
 

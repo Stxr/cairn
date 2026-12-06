@@ -26,6 +26,7 @@ from cairn.core.models import (
     Position,
     Signal,
     SignalSide,
+    resolve_trading_date_str,
 )
 from cairn.strategy.base import BaseStrategy, StrategyContext
 
@@ -210,7 +211,7 @@ class PortfolioBacktestEngine:
         )
 
         for ts in timeline:
-            port_day = ts.astimezone(primary_tz).strftime("%Y-%m-%d")
+            port_day = resolve_trading_date_str(ts, primary_market)
             if current_portfolio_day is None:
                 current_portfolio_day = port_day
                 trading_day_count = 1
@@ -227,8 +228,7 @@ class PortfolioBacktestEngine:
                 if bar is None:
                     continue
                 present_bars[a.symbol] = bar
-                sym_tz = MARKET_TIMEZONES[bar.market]
-                sym_day = bar.timestamp.astimezone(sym_tz).strftime("%Y-%m-%d")
+                sym_day = bar.trading_date_str
                 if last_local_day[a.symbol] is None:
                     last_local_day[a.symbol] = sym_day
                 elif sym_day != last_local_day[a.symbol]:
@@ -288,7 +288,7 @@ class PortfolioBacktestEngine:
                     if pos.available_quantity <= 0:
                         rejected_orders += 1
                         continue
-                    exec_px = rl.apply_slippage(SignalSide.SELL, bar_obj.open)
+                    exec_px = rl.apply_slippage(SignalSide.SELL, bar_obj.open, session=bar_obj.session)
                     eff_w = _effective_weight(a)
                     if eff_w <= 1e-6:
                         qty = pos.available_quantity
@@ -335,7 +335,7 @@ class PortfolioBacktestEngine:
                     if _limit_blocked(sym, bar_obj, SignalSide.BUY):
                         rejected_orders += 1
                         continue
-                    exec_px = rl.apply_slippage(SignalSide.BUY, bar_obj.open)
+                    exec_px = rl.apply_slippage(SignalSide.BUY, bar_obj.open, session=bar_obj.session)
                     budget = min(cash, pos_diff * cash_scale)
                     raw_qty = int(budget // exec_px) if exec_px > 0 else 0
                     qty = rl.round_quantity(raw_qty, lot_size=a.lot_size)
@@ -463,6 +463,8 @@ class PortfolioBacktestEngine:
 
             # 3. Evaluate strategies on bar close (zero look-ahead)
             for sym, bar_obj in present_bars.items():
+                if not strategies_by_symbol[sym].accepts_bar_session(bar_obj):
+                    continue
                 emitted: list[Signal] = strategies_by_symbol[sym].on_bar(bar_obj, contexts[sym])
                 if not emitted:
                     continue

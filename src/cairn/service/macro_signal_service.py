@@ -422,36 +422,46 @@ class MacroSignalService:
         dispatched_map: dict[str, str] = state.setdefault("dispatched", {})
         dispatcher = self.runtime_manager.build_dispatcher() if notify else None
 
-        # Optional isolated PAPER order execution for non-CN D1 signals when CAIRN_EXECUTION_MODE=paper & token auth
+        # Optional isolated PAPER order execution for non-CN D1 signals.
+        # By default (`CAIRN_LEGACY_STRATEGIES_BROKER_EXEC=false`), record strictly to local SQLite
+        # shadow ledger so legacy monitor_strategies never interfere with live paper campaign positions.
         paper_order_mgr = None
-        if (
-            s.cairn_execution_mode.value == "paper"
-            and s.cairn_auth_mode.lower().strip() == "token"
-            and s.longbridge_app_key
-            and s.longbridge_app_secret
-            and s.longbridge_access_token
-        ):
-            try:
-                from longbridge.openapi import AsyncTradeContext
+        if s.cairn_execution_mode.value == "paper":
+            from cairn.core.models import ExecutionMode
+            from cairn.execution.oms import OrderManager
+            from cairn.execution.risk import RiskManager
 
-                from cairn.core.models import ExecutionMode
-                from cairn.execution.oms import OrderManager
-                from cairn.execution.risk import RiskManager
-
-                paper_cfg, _ = await self.runtime_manager.auth_service.build_http_sdk_config(
-                    execution_mode=ExecutionMode.PAPER,
-                    allow_interactive_oauth=False,
-                )
-                paper_tctx = AsyncTradeContext.create(paper_cfg, loop_=asyncio.get_running_loop())
+            if not s.cairn_legacy_strategies_broker_exec:
                 paper_order_mgr = OrderManager(
                     mode=ExecutionMode.PAPER,
                     risk_manager=RiskManager(),
                     state_db=self.state_db,
-                    trade_ctx=paper_tctx,
+                    trade_ctx=None,
+                    shadow_only=True,
                 )
-                await paper_order_mgr.verify_paper_channel()
-            except Exception:
-                paper_order_mgr = None
+            elif (
+                s.cairn_auth_mode.lower().strip() == "token"
+                and s.longbridge_app_key
+                and s.longbridge_app_secret
+                and s.longbridge_access_token
+            ):
+                try:
+                    from longbridge.openapi import AsyncTradeContext
+
+                    paper_cfg, _ = await self.runtime_manager.auth_service.build_http_sdk_config(
+                        execution_mode=ExecutionMode.PAPER,
+                        allow_interactive_oauth=False,
+                    )
+                    paper_tctx = AsyncTradeContext.create(paper_cfg, loop_=asyncio.get_running_loop())
+                    paper_order_mgr = OrderManager(
+                        mode=ExecutionMode.PAPER,
+                        risk_manager=RiskManager(),
+                        state_db=self.state_db,
+                        trade_ctx=paper_tctx,
+                    )
+                    await paper_order_mgr.verify_paper_channel()
+                except Exception:
+                    paper_order_mgr = None
 
         results_summary: list[dict[str, Any]] = []
         sent_count = 0

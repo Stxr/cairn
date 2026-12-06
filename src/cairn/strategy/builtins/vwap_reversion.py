@@ -38,15 +38,23 @@ class VwapReversionStrategy(BaseStrategy):
         min_rvol = float(self.params.get("min_rvol", 1.2))
         min_bars = int(self.params.get("min_bars", 10))
 
-        # Intraday resets VWAP per local trading day; daily/weekly uses rolling 20-bar VWAP
+        # Intraday resets VWAP per exchange trading day (rolling US 21:00–23:59 ET overnight
+        # cleanly into next trading date) AND re-anchors at RTH open when transitioning from
+        # extended hours into regular trading so institutional RTH VWAP stays unpolluted.
         if bar.period.is_intraday:
-            tz = MARKET_TIMEZONES[bar.market]
-            day_key = bar.timestamp.astimezone(tz).strftime("%Y-%m-%d")
+            day_key = bar.trading_date_str
             state_key = f"vwap:{self.name}:{bar.symbol}"
             st = ctx.state.get(state_key)
-            if st is None or st["day"] != day_key:
-                st = {"day": day_key, "bars": []}
+            entering_rth = (
+                st is not None
+                and st["day"] == day_key
+                and bar.is_rth
+                and st.get("last_session") != "Intraday"
+            )
+            if st is None or st["day"] != day_key or entering_rth:
+                st = {"day": day_key, "bars": [], "last_session": bar.session}
                 ctx.state[state_key] = st
+            st["last_session"] = bar.session
             st["bars"].append(bar)
             vwap_window: list[Bar] = st["bars"]
         else:

@@ -3651,6 +3651,11 @@ def campaign_rebalance_cmd(
     markets: str = typer.Option("US,HK", "--markets", "-m", help="执行调仓市场（US / HK / US,HK）"),
     execute: bool = typer.Option(False, "--execute", help="真实提交至长桥模拟盘（默认仅演练预览）"),
     semi_only: bool = typer.Option(False, "--semi-only", help="仅调整港股免印花税半导体 2x ETP 袖子（7709.HK/7747.HK），不动 HK Core 个股"),
+    outside_rth: str = typer.Option(
+        "RTH_ONLY",
+        "--outside-rth",
+        help="美股交易时段模式：RTH_ONLY（常规盘，默认）/ ANY_TIME（含盘前盘后）/ OVERNIGHT（23小时夜盘，强制限价单 LO）",
+    ),
     force_close: Optional[str] = typer.Option(None, "--force-close", help="强制平仓指定标的（逗号分隔）"),
     as_json: bool = typer.Option(False, "--json", help="以 JSON 格式输出"),
 ) -> None:
@@ -3688,6 +3693,7 @@ def campaign_rebalance_cmd(
             execute=execute,
             force_close_symbols=fc_set or None,
             only_symbols={"7709.HK", "7747.HK"} if semi_only else None,
+            outside_rth=outside_rth,
         )
 
     res = asyncio.run(_run())
@@ -3950,6 +3956,140 @@ def campaign_schedule_cmd(
         exists = (la_dir / f"{label}.plist").exists()
         tbl.add_row(label, "[green]YES[/green]" if exists else "[dim]NO[/dim]", log_file)
     console.print(tbl)
+
+
+@campaign_app.command("news")
+def campaign_news_cmd(
+    symbols: Optional[str] = typer.Option(
+        None, "--symbols", "-s", help="逗号分隔标的（默认自动拉取当前计划标的 + 主题观察池）"
+    ),
+    limit: int = typer.Option(3, "--limit", "-n", min=1, max=10, help="每个标的展示最新长桥资讯条数"),
+    flash_limit: int = typer.Option(10, "--flash", min=0, max=30, help="展示金十 7x24 最新宏观快讯条数"),
+) -> None:
+    """聚合长桥个股实时新闻、三地市场温度与金十 7x24 快讯，用于盘前/盘中消息面催化与避雷审计。"""
+    from cairn.research.alpha_campaign import AlphaCampaignConfig, build_alpha_plan
+    from cairn.service.news_service import NewsService
+
+    settings, state_db, store, auth_svc, _ = _load_runtime()
+    if symbols:
+        sym_list = [x.strip().upper() for x in symbols.split(",") if x.strip()]
+    else:
+        plan = build_alpha_plan(store, AlphaCampaignConfig())
+        sym_list = list(dict.fromkeys([l.symbol for l in plan.legs]))[:12]
+
+    async def _fetch() -> tuple[dict[str, Any], dict[str, list[dict[str, Any]]], list[dict[str, Any]]]:
+        ns = NewsService(auth_service=auth_svc)
+        temps: dict[str, Any] = {}
+        for m in (Market.US, Market.HK):
+            try:
+                temps[m.value] = await ns.get_market_temperature(m)
+            except Exception as exc:
+                temps[m.value] = {"error": str(exc)}
+        news_map: dict[str, list[dict[str, Any]]] = {}
+        for sym in sym_list:
+            try:
+                news_map[sym] = await ns.get_news(sym, limit=limit)
+            except Exception as exc:
+                news_map[sym] = [{"title": f"获取失败: {exc}", "published_at": ""}]
+        flashes: list[dict[str, Any]] = []
+        if flash_limit > 0 and settings.jin10_mcp_enabled and settings.jin10_mcp_token.strip():
+            try:
+                jsvc = Jin10Service(settings=settings, state_db=state_db)
+                res_f = await jsvc.list_flash(limit=flash_limit)
+                flashes = list(res_f.get("items") or [])
+            except Exception:
+                pass
+        return temps, news_map, flashes
+
+    temps, news_map, flashes = asyncio.run(_fetch())
+    for m, t in temps.items():
+        if "temperature" in t:
+            console.print(
+                f"[bold cyan]{m} 市场温度[/bold cyan]: {t['temperature']}/100 "
+                f"(估值={t.get('valuation')} · 情绪={t.get('sentiment')} · {t.get('description')})"
+            )
+    if flashes:
+        ft = Table(title=f"金十 7x24 最新快讯 ({len(flashes)})")
+        ft.add_column("时间", style="dim", width=19)
+        ft.add_column("快讯内容")
+        for f in flashes:
+            ft.add_row(str(f.get("time") or "")[:19], str(f.get("content") or f.get("title") or "")[:140])
+        console.print(ft)
+
+    nt = Table(title=f"长桥标的实时消息面 ({len(news_map)} 只)")
+    nt.add_column("标的", style="bold cyan", width=10)
+    nt.add_column("时间 (UTC)", style="dim", width=16)
+    nt.add_column("标题")
+    for sym, items in news_map.items():
+        if not items:
+            nt.add_row(sym, "-", "[dim]暂无最新资讯[/dim]")
+        for it in items[:limit]:
+            nt.add_row(sym, str(it.get("published_at") or "")[:16], str(it.get("title") or "")[:120])
+    console.print(nt)
+
+
+@campaign_app.command("catalyst-list")
+def campaign_catalyst_list_cmd() -> None:
+    """查看当前生效的消息面/事件驱动叠加配置（alpha_campaign_catalysts.json）。"""
+    from cairn.research.alpha_campaign import load_active_catalysts
+
+    settings, _, _, _, _ = _load_runtime()
+    path = settings.cairn_data_dir / "alpha_campaign_catalysts.json"
+    items = load_active_catalysts(path)
+    if not items:
+        console.print("[dim]当前没有生效的消息面催化或风控否决配置。[/dim]")
+        return
+    tbl = Table(title=f"当前生效消息面催化叠加 ({len(items)} 项)")
+    tbl.add_column("标的", style="bold cyan")
+    tbl.add_column("指令", justify="center")
+    tbl.add_column("权重", justify="right")
+    tbl.add_column("主题", style="magenta")
+    tbl.add_column("有效期至", justify="center")
+    tbl.add_column("逻辑依据")
+    for it in items:
+        tbl.add_row(it.symbol, it.direction, f"{it.weight * 100:.1f}%", it.theme, it.expires_at or "-", it.thesis)
+    console.print(tbl)
+
+
+@campaign_app.command("catalyst-add")
+def campaign_catalyst_add_cmd(
+    symbol: str = typer.Argument(..., help="标的，如 PANW.US / CRWD.US / NET.US"),
+    direction: str = typer.Option("LONG", "--dir", "-d", help="LONG | SHORT | VETO_LONG | VETO_SHORT"),
+    weight: float = typer.Option(0.10, "--weight", "-w", help="占净值权重（如 0.10 表示 10%，VETO 填 0）"),
+    theme: str = typer.Option(..., "--theme", "-t", help="催化主题标签，如 NSA_PQC_Cybersecurity"),
+    thesis: str = typer.Option(..., "--thesis", help="催化逻辑与研报/新闻依据"),
+    expires: str = typer.Option(..., "--expires", "-e", help="自动过期日期 YYYY-MM-DD（防旧叙事残留）"),
+) -> None:
+    """添加或更新一条带有效期的消息面催化/事件避雷叠加配置。"""
+    from cairn.research.alpha_campaign import CatalystOverlayItem, upsert_catalyst
+
+    settings, _, _, _, _ = _load_runtime()
+    path = settings.cairn_data_dir / "alpha_campaign_catalysts.json"
+    items = upsert_catalyst(
+        path,
+        CatalystOverlayItem(
+            symbol=symbol,
+            direction=direction,
+            weight=weight,
+            theme=theme,
+            thesis=thesis,
+            expires_at=expires,
+        ),
+    )
+    console.print(f"[green]✓ 已保存消息面催化 {symbol.upper()} ({direction.upper()} {weight*100:.1f}% · 至 {expires})，当前共 {len(items)} 项生效[/green]")
+
+
+@campaign_app.command("catalyst-remove")
+def campaign_catalyst_remove_cmd(
+    symbol: str = typer.Argument(..., help="要移除的标的，如 PANW.US"),
+) -> None:
+    """移除指定标的的消息面催化配置。"""
+    from cairn.research.alpha_campaign import remove_catalyst
+
+    settings, _, _, _, _ = _load_runtime()
+    path = settings.cairn_data_dir / "alpha_campaign_catalysts.json"
+    rem = remove_catalyst(path, symbol)
+    console.print(f"[yellow]已移除 {symbol.upper()} 的消息面催化配置，当前剩余 {len(rem)} 项生效[/yellow]")
 
 
 if __name__ == "__main__":

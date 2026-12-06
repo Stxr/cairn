@@ -13,7 +13,16 @@ from longbridge.openapi import AdjustType, AsyncQuoteContext, Config, PushCandle
 from rich.console import Console
 
 from cairn.broker.auth import from_lb_candlestick, to_lb_period, to_lb_session
-from cairn.core.models import Bar, ExecutionMode, Market, Period, Position, SignalSide, TradeSessionFilter
+from cairn.core.models import (
+    Bar,
+    ExecutionMode,
+    Market,
+    Period,
+    Position,
+    SignalSide,
+    TradeSessionFilter,
+    is_us_maintenance_window,
+)
 from cairn.data.cn_intraday_feed import CnIntradayFeed
 from cairn.data.storage import MarketDataStore
 from cairn.execution.oms import OrderManager
@@ -151,7 +160,13 @@ class QuoteHub:
         self._owns_cn_feed = cn_intraday_feed is None
         self._cn_feed = cn_intraday_feed or CnIntradayFeed()
 
-        self.ctx = StrategyContext(max_history=max(warmup_bars + 100, 400))
+        # Expand history ring buffer automatically when US `session=all` (23h = ~1,380 1m bars/day) is active
+        has_us_extended = any(
+            sym.endswith(".US") and sess == TradeSessionFilter.ALL
+            for sym, sess in self.symbol_sessions.items()
+        )
+        eff_max_history = max(warmup_bars + 100, 1500 if has_us_extended else 400)
+        self.ctx = StrategyContext(max_history=eff_max_history)
         self._quote_ctx: AsyncQuoteContext | None = None
         self._cn_delay_warned: set[str] = set()
         self._cn_lb_delayed: set[str] = set()
@@ -386,9 +401,11 @@ class QuoteHub:
             source=source,
         )
 
-        # Evaluate matching strategies
+        # Evaluate matching strategies (respecting strategy-level allowed_sessions filter)
         for strat, strat_period, syms in self.strategies:
             if strat_period != period or sym not in [s.upper() for s in syms]:
+                continue
+            if not strat.accepts_bar_session(bar):
                 continue
             self._hydrate_strategy_position(strat.name, sym, last_price=bar.close)
             signals = strat.on_bar(bar, self.ctx)
@@ -610,11 +627,80 @@ class QuoteHub:
             except Exception as exc:
                 self.console.print(f"[yellow]A 股兜底轮询循环异常（将自动重试）: {exc}[/yellow]")
 
+    async def _poll_us_extended_once(
+        self,
+        quote_ctx: AsyncQuoteContext,
+        us_subs: list[tuple[str, Period, TradeSessionFilter]],
+        *,
+        now_utc: datetime | None = None,
+        mono_now: float | None = None,
+        silence_seconds: float = 180.0,
+    ) -> int:
+        """Backfill silent US 23/5 (`session=all`) streams (e.g. right after the 20:00–21:00 ET break)."""
+        now = now_utc or datetime.now(timezone.utc)
+        if is_us_maintenance_window(now):
+            return 0
+        mono = time.monotonic() if mono_now is None else mono_now
+        emitted = 0
+        for idx, (sym, period, sess) in enumerate(us_subs):
+            if self._stop_event.is_set():
+                break
+            key = (sym, period)
+            threshold = max(silence_seconds, PERIOD_SECONDS.get(period, 60) * 2.5)
+            last_ws = self._last_ws_push_at.get(key)
+            if last_ws is not None and (mono - last_ws) < threshold:
+                continue
+            if idx > 0:
+                await asyncio.sleep(0.15)
+            try:
+                raw = await quote_ctx.candlesticks(
+                    sym,
+                    to_lb_period(period),
+                    CN_POLL_TAIL_COUNT,
+                    AdjustType.NoAdjust,
+                    to_lb_session(sess),
+                )
+            except Exception as exc:
+                self.console.print(f"[yellow]美股 23h 断流巡检补拉 {sym} 失败: {exc}[/yellow]")
+                continue
+            parsed = [from_lb_candlestick(sym, period, c) for c in raw]
+            closed = extract_closed_bars(parsed, period, now)
+            if not closed:
+                continue
+            last_ts = self._last_emitted_ts.get(key)
+            candidates = [closed[-1]] if last_ts is None else [b for b in closed if b.timestamp > last_ts]
+            for bar in candidates:
+                if await self._process_confirmed_bar(bar, period, source="poll:us23"):
+                    emitted += 1
+        return emitted
+
+    async def _us_extended_watchdog_loop(
+        self,
+        quote_ctx: AsyncQuoteContext,
+        us_subs: list[tuple[str, Period, TradeSessionFilter]],
+    ) -> None:
+        """Periodic health check for US 23/5 subscriptions across daily maintenance transitions."""
+        while not self._stop_event.is_set():
+            try:
+                await asyncio.wait_for(self._stop_event.wait(), timeout=60.0)
+                break
+            except asyncio.TimeoutError:
+                pass
+            if self._stop_event.is_set():
+                break
+            try:
+                await self._poll_us_extended_once(quote_ctx, us_subs)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self.console.print(f"[yellow]美股 23h 巡检循环异常（将自动重试）: {exc}[/yellow]")
+
     async def _sync_broker_positions_into_ctx(self, subs: list[tuple[str, Period, TradeSessionFilter]]) -> None:
         """Seed `self.ctx.positions` from broker positions on startup so restarts never drop open-trade tracking."""
         if (
             self.order_manager is None
             or self.order_manager.mode == ExecutionMode.SIGNAL_ONLY
+            or self.order_manager.shadow_only
             or self.order_manager.trade_ctx is None
         ):
             return
@@ -678,7 +764,15 @@ class QuoteHub:
             for sym, period, sess in subs
             if Market.from_symbol(sym) == Market.CN and period.is_intraday
         ]
+        us_extended_subs = [
+            (sym, period, sess)
+            for sym, period, sess in subs
+            if Market.from_symbol(sym) == Market.US
+            and period.is_intraday
+            and sess == TradeSessionFilter.ALL
+        ]
         poll_task: asyncio.Task[None] | None = None
+        us_watchdog_task: asyncio.Task[None] | None = None
         if self.cn_poll_fallback and cn_intraday_subs and not self._stop_event.is_set():
             poll_task = asyncio.create_task(
                 self._cn_fallback_poll_loop(quote_ctx, cn_intraday_subs),
@@ -687,6 +781,14 @@ class QuoteHub:
             self.console.print(
                 f"  [cyan]↻[/cyan] 已启用 A 股盘中智能兜底轮询（{len(cn_intraday_subs)} 路："
                 f"中华通走长桥，延时标的走东财/腾讯双源对齐落库）"
+            )
+        if us_extended_subs and not self._stop_event.is_set():
+            us_watchdog_task = asyncio.create_task(
+                self._us_extended_watchdog_loop(quote_ctx, us_extended_subs),
+                name="cairn-us-23h-watchdog",
+            )
+            self.console.print(
+                f"  [cyan]↻[/cyan] 已启用美股 23h 维护窗断流守护（{len(us_extended_subs)} 路，跳过美东 20:00–21:00 维护窗）"
             )
 
         self.console.print("[bold cyan]实时监控运行中（按 Ctrl+C 停止）...[/bold cyan]")
@@ -698,12 +800,13 @@ class QuoteHub:
         except asyncio.TimeoutError:
             pass
         finally:
-            if poll_task is not None and not poll_task.done():
-                poll_task.cancel()
-                try:
-                    await poll_task
-                except asyncio.CancelledError:
-                    pass
+            for bg_task in (poll_task, us_watchdog_task):
+                if bg_task is not None and not bg_task.done():
+                    bg_task.cancel()
+                    try:
+                        await bg_task
+                    except asyncio.CancelledError:
+                        pass
             if self._owns_cn_feed:
                 try:
                     await self._cn_feed.aclose()
