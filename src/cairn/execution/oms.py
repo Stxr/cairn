@@ -129,27 +129,60 @@ class OrderManager:
             self.trade_ctx.set_on_order_changed(on_order_event)
         await self.trade_ctx.subscribe([TopicType.Private])
 
-    async def get_available_position_qty(self, symbol: str) -> int:
-        """Query `available_quantity` (not `quantity`) before selling to prevent accidental shorts."""
+    async def get_position_qtys(self, symbol: str) -> tuple[int, int]:
+        """Return `(available_quantity, total_quantity)` from broker in a single RPC."""
         if self.trade_ctx is None:
-            return 0
+            return 0, 0
         resp = await self.trade_ctx.stock_positions([symbol.upper()])
         for ch in getattr(resp, "channels", []):
             for pos in getattr(ch, "positions", []):
                 if pos.symbol.upper() == symbol.upper():
-                    return int(Decimal(str(pos.available_quantity)))
-        return 0
+                    return (
+                        int(Decimal(str(pos.available_quantity))),
+                        int(Decimal(str(pos.quantity))),
+                    )
+        return 0, 0
+
+    async def get_available_position_qty(self, symbol: str) -> int:
+        """Query `available_quantity` (not `quantity`) before selling to prevent accidental shorts."""
+        avail, _ = await self.get_position_qtys(symbol)
+        return avail
 
     async def get_total_position_qty(self, symbol: str) -> int:
         """Query total `quantity` held to avoid duplicate BUY orders on an open position."""
-        if self.trade_ctx is None:
-            return 0
-        resp = await self.trade_ctx.stock_positions([symbol.upper()])
-        for ch in getattr(resp, "channels", []):
-            for pos in getattr(ch, "positions", []):
-                if pos.symbol.upper() == symbol.upper():
-                    return int(Decimal(str(pos.quantity)))
-        return 0
+        _, total = await self.get_position_qtys(symbol)
+        return total
+
+    def _reconcile_missing_broker_position(
+        self,
+        *,
+        sig: Signal,
+        ref_price: float,
+        req_id: str,
+    ) -> dict[str, Any] | None:
+        """Close out stale local shadow paper position when broker confirms 0 total shares."""
+        sym = sig.symbol.upper()
+        local_pos = self.state_db.get_paper_position(sig.strategy, sym)
+        local_qty = int(local_pos["quantity"]) if local_pos else 0
+        if local_qty <= 0:
+            return None
+        ccy = "HKD" if sig.market == Market.HK else ("CNY" if sig.market == Market.CN else "USD")
+        est_fee = _estimate_paper_fees(sig.market, sym, SignalSide.SELL, local_qty, ref_price)
+        return self.state_db.record_paper_ledger_trade(
+            trade_id=f"reconcile:{req_id}",
+            strategy=sig.strategy,
+            symbol=sym,
+            market=sig.market.value,
+            currency=ccy,
+            side=SignalSide.SELL.value,
+            quantity=local_qty,
+            fill_price=ref_price,
+            fees=est_fee,
+            broker_order_id=None,
+            broker_status="RECONCILED_ZERO_AT_BROKER",
+            reason=f"券商账户持仓已为 0，自动核销本地影子持仓（触发信号：{sig.reason}）",
+            executed_at=sig.timestamp.isoformat(),
+        )
 
     async def verify_paper_channel(self) -> None:
         """Defense-in-depth check ensuring PAPER mode never accidentally connects to a live channel."""
@@ -297,12 +330,32 @@ class OrderManager:
                     "reason": f"预算 {budget:.0f} 不足以买入 1 手/股 {sym} @ {limit_px}",
                 }
         else:
-            avail = await self.get_available_position_qty(sym)
+            avail, total = await self.get_position_qtys(sym)
             if avail <= 0:
+                if total <= 0 and self.mode == ExecutionMode.PAPER:
+                    reconciled = self._reconcile_missing_broker_position(
+                        sig=sig,
+                        ref_price=ref_price,
+                        req_id=req_id,
+                    )
+                    if reconciled is not None:
+                        return {
+                            "accepted": False,
+                            "status": "RECONCILED_NO_POSITION",
+                            "reason": f"券商模拟盘持仓已为 0，已自动核销本地影子持仓 {sym}",
+                            "broker_total_qty": 0,
+                            "local_ledger": reconciled,
+                        }
+                reason = (
+                    f"可用持仓为 0（总持仓 {total} 股被冻结/锁定），跳过卖出 {sym}"
+                    if total > 0
+                    else f"可用持仓为 0，跳过卖出 {sym}"
+                )
                 return {
                     "accepted": False,
                     "status": "NO_AVAILABLE_QTY",
-                    "reason": f"可用持仓为 0，跳过卖出 {sym}",
+                    "reason": reason,
+                    "broker_total_qty": total,
                 }
             qty = avail
 

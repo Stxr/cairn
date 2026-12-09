@@ -79,6 +79,28 @@ def _is_pid_alive(pid: int) -> bool:
         return False
 
 
+def _intraday_strategies_signature(
+    db_strategies: list[dict[str, Any]],
+) -> tuple[tuple[str, str, str, tuple[str, ...], str], ...]:
+    """Canonical fingerprint of enabled intraday strategies managed by QuoteHub."""
+    rows: list[tuple[str, str, str, tuple[str, ...], str]] = []
+    for item in db_strategies:
+        if not item.get("enabled"):
+            continue
+        period = str(item.get("period") or "").strip().lower()
+        if not period or period == Period.DAY.value:
+            continue
+        syms = tuple(
+            sorted({str(s).strip().upper() for s in (item.get("symbols") or []) if str(s).strip()})
+        )
+        if not syms:
+            continue
+        params_canon = json.dumps(item.get("params") or {}, sort_keys=True, ensure_ascii=False)
+        rows.append((str(item["name"]), str(item["type"]).strip().lower(), period, syms, params_canon))
+    rows.sort()
+    return tuple(rows)
+
+
 class RuntimeManager:
     """Manages QuoteHub single-WS monitor, Feishu WS bot, lock guard, and test notifications.
 
@@ -129,6 +151,7 @@ class RuntimeManager:
         self._monitor_mode: ExecutionMode = ExecutionMode.SIGNAL_ONLY
         self._monitor_source: str | None = None
         self._monitor_started_at: datetime | None = None
+        self._active_intraday_signature: tuple[tuple[str, str, str, tuple[str, ...], str], ...] = ()
         self._last_error: str | None = None
         self._events: deque[dict[str, Any]] = deque(maxlen=200)
 
@@ -292,8 +315,21 @@ class RuntimeManager:
             return True
         return False
 
+    def refresh_live_dispatcher(self) -> bool:
+        """Hot-refresh notifiers on active QuoteHub / Feishu Bot dispatchers in-place."""
+        fresh_notifiers = self.build_dispatcher().notifiers
+        updated = False
+        if self._hub is not None and self._hub_task is not None and not self._hub_task.done():
+            self._hub.dispatcher.notifiers = list(fresh_notifiers)
+            updated = True
+        if self._ws_bot is not None and getattr(self._ws_bot.router, "dispatcher", None) is not None:
+            self._ws_bot.router.dispatcher.notifiers = list(fresh_notifiers)
+            updated = True
+        return updated
+
     def set_channel_enabled(self, channel_key: str, enabled: bool) -> list[dict[str, Any]]:
         self.state_db.set_channel_enabled(channel_key, enabled)
+        self.refresh_live_dispatcher()
         return self.list_channels_status()
 
     def list_channels_status(self) -> list[dict[str, Any]]:
@@ -852,6 +888,160 @@ class RuntimeManager:
 
     # --- QuoteHub Single-WS Monitor Lifecycle ---
 
+    async def _start_monitor_unlocked(
+        self,
+        *,
+        mode: ExecutionMode = ExecutionMode.SIGNAL_ONLY,
+        start_feishu_ws: bool = True,
+        source: str = "web",
+        allow_interactive_oauth: bool = False,
+        duration_seconds: float | None = None,
+    ) -> dict[str, Any]:
+        if self._hub_task is not None and not self._hub_task.done():
+            return self.get_status()
+
+        self._acquire_lock(source=source, mode=mode)
+        try:
+            uni = load_universe(self.universe_path)
+            db_strategies = self.list_monitor_strategies()
+            symbol_sessions = {sym: sess for sym, _, sess, _ in uni.all_symbols()}
+            # QuoteHub streams intraday bars; D1 macro strategies are evaluated post-close by MacroSignalService
+            active_strategies = [
+                (
+                    create_strategy(item["type"], name=item["name"], params=item["params"]),
+                    Period(item["period"]),
+                    item["symbols"],
+                )
+                for item in db_strategies
+                if item["enabled"] and item["period"] != Period.DAY.value and item["symbols"]
+            ]
+            if not active_strategies:
+                raise ValueError("数据库中没有处于启用状态的盘中监控策略（1m/5m/15m/1h）。")
+            intraday_sig = _intraday_strategies_signature(db_strategies)
+
+            cfg, _ = await self.auth_service.build_ws_sdk_config(
+                execution_mode=mode,
+                allow_interactive_oauth=allow_interactive_oauth,
+            )
+
+            s = self.auth_service.settings
+            risk_cfg = RiskConfig(max_overnight_order_notional=s.cairn_us_overnight_max_notional)
+            if mode == ExecutionMode.PAPER and not s.cairn_legacy_strategies_broker_exec:
+                # Isolate legacy monitor_strategies to local SQLite shadow ledger only (zero broker orders)
+                order_mgr = OrderManager(
+                    mode=ExecutionMode.PAPER,
+                    risk_manager=RiskManager(risk_cfg),
+                    state_db=self.state_db,
+                    trade_ctx=None,
+                    shadow_only=True,
+                    us_outside_rth=s.cairn_us_outside_rth,
+                )
+            elif mode != ExecutionMode.SIGNAL_ONLY:
+                qctx_check = AsyncQuoteContext.create(cfg)
+                actual_member = str(await qctx_check.member_id())
+                if mode == ExecutionMode.LIVE and actual_member != s.cairn_confirm_member_id.strip():
+                    raise RuntimeError(
+                        f"安全拦截：当前登录 Member ID ({actual_member}) 与 CAIRN_CONFIRM_MEMBER_ID "
+                        f"({s.cairn_confirm_member_id}) 不一致，拒绝进入 LIVE 模式！"
+                    )
+                tctx = AsyncTradeContext.create(cfg, loop_=asyncio.get_running_loop())
+                order_mgr = OrderManager(
+                    mode=mode,
+                    risk_manager=RiskManager(risk_cfg),
+                    state_db=self.state_db,
+                    trade_ctx=tctx,
+                    us_outside_rth=s.cairn_us_outside_rth,
+                )
+                if mode == ExecutionMode.PAPER:
+                    await order_mgr.verify_paper_channel()
+                await order_mgr.start_trade_push()
+            else:
+                order_mgr = OrderManager(
+                    mode=ExecutionMode.SIGNAL_ONLY,
+                    risk_manager=RiskManager(risk_cfg),
+                    state_db=self.state_db,
+                    us_outside_rth=s.cairn_us_outside_rth,
+                )
+
+            dispatcher = self.build_dispatcher()
+            hub = QuoteHub(
+                sdk_config=cfg,
+                store=self.store,
+                dispatcher=dispatcher,
+                strategies=active_strategies,
+                symbol_sessions=symbol_sessions,
+                order_manager=order_mgr,
+                warmup_bars=uni.defaults.warmup_bars,
+                console=self.console,
+                on_event=self._record_event,
+                managed_by_db=True,
+            )
+            # Inject pluggable AI evaluator into live StrategyContext if active provider is configured
+            if self.ai_service.get_status()["configured"]:
+                hub.ctx.state["ai_evaluator"] = self.ai_service
+            self._hub = hub
+            self._monitor_mode = mode
+            self._monitor_source = source
+            self._monitor_started_at = datetime.now(timezone.utc)
+            self._active_intraday_signature = intraday_sig
+            self._last_error = None
+
+            if start_feishu_ws and s.cairn_feishu_ws_enabled and self.build_lark_app_notifier() is not None:
+                try:
+                    await self.start_feishu_bot(
+                        dispatcher=dispatcher,
+                        execution_mode=mode,
+                        allow_interactive_oauth=allow_interactive_oauth,
+                    )
+                except Exception as exc:
+                    self._emit_status_event("warning", f"飞书 WS 联动启动跳过: {exc}")
+
+            async def _run_hub() -> None:
+                self._emit_status_event(
+                    "system",
+                    f"QuoteHub 实时监控已启动（模式={mode.value}，来源={source}，订阅={len(hub._collect_subscriptions())} 路）",
+                )
+                try:
+                    await hub.run(duration_seconds=duration_seconds)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    self._last_error = str(exc)
+                    self._emit_status_event("error", f"QuoteHub 异常退出：{exc}")
+                finally:
+                    if self._hub is hub:
+                        self._release_lock()
+                    self._emit_status_event(
+                        "system",
+                        f"QuoteHub 实时监控已停止（累计接收 Confirmed Bar: {hub.bars_received}）",
+                    )
+
+            self._hub_task = asyncio.create_task(_run_hub(), name="cairn-quotehub-monitor")
+        except Exception:
+            self._release_lock()
+            raise
+
+        return self.get_status()
+
+    async def _stop_monitor_unlocked(self, *, stop_feishu_ws: bool = True) -> dict[str, Any]:
+        if self._hub is not None:
+            self._hub.stop()
+        if self._hub_task is not None and not self._hub_task.done():
+            try:
+                await asyncio.wait_for(self._hub_task, timeout=5.0)
+            except asyncio.TimeoutError:
+                self._hub_task.cancel()
+                try:
+                    await self._hub_task
+                except BaseException:
+                    pass
+        self._hub_task = None
+        self._active_intraday_signature = ()
+        self._release_lock()
+        if stop_feishu_ws:
+            await self.stop_feishu_bot()
+        return self.get_status()
+
     async def start_monitor(
         self,
         *,
@@ -863,127 +1053,13 @@ class RuntimeManager:
     ) -> dict[str, Any]:
         """Start the single-WS QuoteHub monitor in a managed background task."""
         async with self._lock:
-            if self._hub_task is not None and not self._hub_task.done():
-                return self.get_status()
-
-            self._acquire_lock(source=source, mode=mode)
-            try:
-                uni = load_universe(self.universe_path)
-                db_strategies = self.list_monitor_strategies()
-                symbol_sessions = {sym: sess for sym, _, sess, _ in uni.all_symbols()}
-                # QuoteHub streams intraday bars; D1 macro strategies are evaluated post-close by MacroSignalService
-                active_strategies = [
-                    (
-                        create_strategy(item["type"], name=item["name"], params=item["params"]),
-                        Period(item["period"]),
-                        item["symbols"],
-                    )
-                    for item in db_strategies
-                    if item["enabled"] and item["period"] != Period.DAY.value and item["symbols"]
-                ]
-                if not active_strategies:
-                    raise ValueError("数据库中没有处于启用状态的盘中监控策略（1m/5m/15m/1h）。")
-
-                cfg, _ = await self.auth_service.build_ws_sdk_config(
-                    execution_mode=mode,
-                    allow_interactive_oauth=allow_interactive_oauth,
-                )
-
-                s = self.auth_service.settings
-                risk_cfg = RiskConfig(max_overnight_order_notional=s.cairn_us_overnight_max_notional)
-                if mode == ExecutionMode.PAPER and not s.cairn_legacy_strategies_broker_exec:
-                    # Isolate legacy monitor_strategies to local SQLite shadow ledger only (zero broker orders)
-                    order_mgr = OrderManager(
-                        mode=ExecutionMode.PAPER,
-                        risk_manager=RiskManager(risk_cfg),
-                        state_db=self.state_db,
-                        trade_ctx=None,
-                        shadow_only=True,
-                        us_outside_rth=s.cairn_us_outside_rth,
-                    )
-                elif mode != ExecutionMode.SIGNAL_ONLY:
-                    qctx_check = AsyncQuoteContext.create(cfg)
-                    actual_member = str(await qctx_check.member_id())
-                    if mode == ExecutionMode.LIVE and actual_member != s.cairn_confirm_member_id.strip():
-                        raise RuntimeError(
-                            f"安全拦截：当前登录 Member ID ({actual_member}) 与 CAIRN_CONFIRM_MEMBER_ID "
-                            f"({s.cairn_confirm_member_id}) 不一致，拒绝进入 LIVE 模式！"
-                        )
-                    tctx = AsyncTradeContext.create(cfg, loop_=asyncio.get_running_loop())
-                    order_mgr = OrderManager(
-                        mode=mode,
-                        risk_manager=RiskManager(risk_cfg),
-                        state_db=self.state_db,
-                        trade_ctx=tctx,
-                        us_outside_rth=s.cairn_us_outside_rth,
-                    )
-                    if mode == ExecutionMode.PAPER:
-                        await order_mgr.verify_paper_channel()
-                    await order_mgr.start_trade_push()
-                else:
-                    order_mgr = OrderManager(
-                        mode=ExecutionMode.SIGNAL_ONLY,
-                        risk_manager=RiskManager(risk_cfg),
-                        state_db=self.state_db,
-                        us_outside_rth=s.cairn_us_outside_rth,
-                    )
-
-                dispatcher = self.build_dispatcher()
-                hub = QuoteHub(
-                    sdk_config=cfg,
-                    store=self.store,
-                    dispatcher=dispatcher,
-                    strategies=active_strategies,
-                    symbol_sessions=symbol_sessions,
-                    order_manager=order_mgr,
-                    warmup_bars=uni.defaults.warmup_bars,
-                    console=self.console,
-                    on_event=self._record_event,
-                )
-                # Inject pluggable AI evaluator into live StrategyContext if active provider is configured
-                if self.ai_service.get_status()["configured"]:
-                    hub.ctx.state["ai_evaluator"] = self.ai_service
-                self._hub = hub
-                self._monitor_mode = mode
-                self._monitor_source = source
-                self._monitor_started_at = datetime.now(timezone.utc)
-                self._last_error = None
-
-                if start_feishu_ws and s.cairn_feishu_ws_enabled and self.build_lark_app_notifier() is not None:
-                    try:
-                        await self.start_feishu_bot(
-                            dispatcher=dispatcher,
-                            execution_mode=mode,
-                            allow_interactive_oauth=allow_interactive_oauth,
-                        )
-                    except Exception as exc:
-                        self._emit_status_event("warning", f"飞书 WS 联动启动跳过: {exc}")
-
-                async def _run_hub() -> None:
-                    self._emit_status_event(
-                        "system",
-                        f"QuoteHub 实时监控已启动（模式={mode.value}，来源={source}，订阅={len(hub._collect_subscriptions())} 路）",
-                    )
-                    try:
-                        await hub.run(duration_seconds=duration_seconds)
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception as exc:
-                        self._last_error = str(exc)
-                        self._emit_status_event("error", f"QuoteHub 异常退出：{exc}")
-                    finally:
-                        self._release_lock()
-                        self._emit_status_event(
-                            "system",
-                            f"QuoteHub 实时监控已停止（累计接收 Confirmed Bar: {hub.bars_received}）",
-                        )
-
-                self._hub_task = asyncio.create_task(_run_hub(), name="cairn-quotehub-monitor")
-            except Exception:
-                self._release_lock()
-                raise
-
-        return self.get_status()
+            return await self._start_monitor_unlocked(
+                mode=mode,
+                start_feishu_ws=start_feishu_ws,
+                source=source,
+                allow_interactive_oauth=allow_interactive_oauth,
+                duration_seconds=duration_seconds,
+            )
 
     async def wait_monitor(self) -> None:
         """Await the active QuoteHub background task (used by CLI foreground `cairn monitor`)."""
@@ -996,22 +1072,56 @@ class RuntimeManager:
 
     async def stop_monitor(self, *, stop_feishu_ws: bool = True) -> dict[str, Any]:
         async with self._lock:
-            if self._hub is not None:
-                self._hub.stop()
-            if self._hub_task is not None and not self._hub_task.done():
-                try:
-                    await asyncio.wait_for(self._hub_task, timeout=5.0)
-                except asyncio.TimeoutError:
-                    self._hub_task.cancel()
-                    try:
-                        await self._hub_task
-                    except BaseException:
-                        pass
-            self._hub_task = None
-            self._release_lock()
-            if stop_feishu_ws:
-                await self.stop_feishu_bot()
-        return self.get_status()
+            return await self._stop_monitor_unlocked(stop_feishu_ws=stop_feishu_ws)
+
+    async def sync_monitor_if_running(self) -> dict[str, Any]:
+        """Hot-sync a running QuoteHub with latest SQLite `monitor_strategies`.
+
+        - If monitor is stopped: no-op (`action="none"`).
+        - If active intraday strategy signature is unchanged (e.g. D1-only or channel/buy_only edit):
+          no WS reconnect (`action="unchanged"`).
+        - If no enabled intraday strategies remain: auto-stop QuoteHub while keeping bots alive (`action="stopped"`).
+        - Otherwise: reload QuoteHub cleanly in-place with updated strategies/symbols/params (`action="reloaded"`).
+        """
+        async with self._lock:
+            if self._hub_task is None or self._hub_task.done():
+                return {"action": "none", "monitor_running": False}
+
+            db_strategies = self.list_monitor_strategies()
+            new_sig = _intraday_strategies_signature(db_strategies)
+            if new_sig == self._active_intraday_signature:
+                return {"action": "unchanged", "monitor_running": True}
+
+            if not new_sig:
+                await self._stop_monitor_unlocked(stop_feishu_ws=False)
+                self._emit_status_event(
+                    "system",
+                    "所有盘中监控策略已停用，QuoteHub 实时监控已自动停止（飞书/微信机器人保持运行）",
+                )
+                return {"action": "stopped", "monitor_running": False}
+
+            prev_mode = self._monitor_mode
+            prev_source = self._monitor_source or "web"
+            await self._stop_monitor_unlocked(stop_feishu_ws=False)
+            try:
+                await self._start_monitor_unlocked(
+                    mode=prev_mode,
+                    start_feishu_ws=False,
+                    source=prev_source,
+                    allow_interactive_oauth=False,
+                )
+                self._emit_status_event(
+                    "system",
+                    "盘中监控策略配置已变更，QuoteHub 实时监控已自动热重载",
+                )
+                return {"action": "reloaded", "monitor_running": True}
+            except Exception as exc:
+                self._last_error = f"策略热重载失败：{exc}"
+                self._emit_status_event(
+                    "warning",
+                    f"盘中监控策略变更后热重载失败（已安全停止旧监控）：{exc}",
+                )
+                return {"action": "reload_failed", "monitor_running": False, "error": str(exc)}
 
     async def _handle_weixin_text(self, _user_id: str, text: str) -> str | None:
         cmd = text.strip()

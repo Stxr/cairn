@@ -3363,7 +3363,8 @@ def create_app(
 
     @app.post("/api/monitor/stop")
     async def monitor_stop() -> dict[str, Any]:
-        return await runtime_mgr.stop_monitor(stop_feishu_ws=True)
+        """Stop QuoteHub single-WS monitor while keeping independent Feishu/Weixin command bots alive."""
+        return await runtime_mgr.stop_monitor(stop_feishu_ws=False)
 
     @app.post("/api/monitor/bot/start")
     async def monitor_bot_start() -> dict[str, Any]:
@@ -3407,6 +3408,7 @@ def create_app(
             receive_id=req.receive_id,
             domain=req.domain,
         )
+        runtime_mgr.refresh_live_dispatcher()
         return {"channels": runtime_mgr.list_channels_status()}
 
     # --- Dynamic Monitor Strategies (SQLite CRUD) ---
@@ -3428,7 +3430,13 @@ def create_app(
                 channels=req.channels,
                 buy_only=req.buy_only,
             )
-            return {"strategy": saved, "strategies": runtime_mgr.list_monitor_strategies()}
+            monitor_sync = await runtime_mgr.sync_monitor_if_running()
+            return {
+                "strategy": saved,
+                "strategies": runtime_mgr.list_monitor_strategies(),
+                "runtime": runtime_mgr.get_status(),
+                "monitor_sync": monitor_sync,
+            }
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -3437,7 +3445,14 @@ def create_app(
         deleted = runtime_mgr.delete_monitor_strategy(name)
         if not deleted:
             raise HTTPException(status_code=404, detail=f"未找到监控策略 '{name}'")
-        return {"deleted": True, "name": name, "strategies": runtime_mgr.list_monitor_strategies()}
+        monitor_sync = await runtime_mgr.sync_monitor_if_running()
+        return {
+            "deleted": True,
+            "name": name,
+            "strategies": runtime_mgr.list_monitor_strategies(),
+            "runtime": runtime_mgr.get_status(),
+            "monitor_sync": monitor_sync,
+        }
 
     # --- Native Tencent Weixin iLink Channel (Zero OpenClaw dependency) ---
 

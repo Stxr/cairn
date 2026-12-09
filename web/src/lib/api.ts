@@ -38,6 +38,7 @@ import type {
   MacroSignalRunResponse,
   MacroSignalStatus,
   MonitorSnapshot,
+  MonitorSyncStatus,
   NotificationChannelItem,
   NotifyTestResponse,
   OverviewResponse,
@@ -251,20 +252,25 @@ export const api = {
     channels: string[];
     buy_only: boolean;
   }) =>
-    requestJson<{ strategy: ConfiguredStrategy; strategies: ConfiguredStrategy[] }>(
-      "/api/monitor/strategies",
-      {
-        method: "POST",
-        body: JSON.stringify(body),
-      }
-    ),
+    requestJson<{
+      strategy: ConfiguredStrategy;
+      strategies: ConfiguredStrategy[];
+      runtime?: RuntimeStatus;
+      monitor_sync?: MonitorSyncStatus;
+    }>("/api/monitor/strategies", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
   deleteMonitorStrategy: (name: string) =>
-    requestJson<{ deleted: boolean; name: string; strategies: ConfiguredStrategy[] }>(
-      `/api/monitor/strategies/${encodeURIComponent(name)}`,
-      {
-        method: "DELETE",
-      }
-    ),
+    requestJson<{
+      deleted: boolean;
+      name: string;
+      strategies: ConfiguredStrategy[];
+      runtime?: RuntimeStatus;
+      monitor_sync?: MonitorSyncStatus;
+    }>(`/api/monitor/strategies/${encodeURIComponent(name)}`, {
+      method: "DELETE",
+    }),
   getWeixinStatus: () => requestJson<WeixinStatus>("/api/weixin/status"),
   startWeixinLogin: (force = false) =>
     requestJson<WeixinStatus>("/api/weixin/login/start", {

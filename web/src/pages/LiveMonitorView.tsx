@@ -44,6 +44,7 @@ import { getInitialTabParams, readEnumParam, useTabQuerySync } from "../lib/rout
 import type {
   ConfiguredStrategy,
   MonitorSnapshot,
+  MonitorSyncStatus,
   Period,
   SignalLogRecord,
   StrategyMeta,
@@ -228,6 +229,26 @@ export function LiveMonitorView({
     });
   };
 
+  const notifyStrategySync = (baseMsg: string, sync?: MonitorSyncStatus, variant: "success" | "info" = "success") => {
+    if (sync?.action === "reload_failed") {
+      toast.warning(`${baseMsg}，但实时监控热重载失败（已安全停止旧监控）`, {
+        description: sync.error,
+      });
+      return;
+    }
+    const desc =
+      sync?.action === "stopped"
+        ? "已无启用的盘中策略，QuoteHub 实时监控已自动停止"
+        : sync?.action === "reloaded"
+        ? "运行中的 QuoteHub 实时监控已自动热重载"
+        : undefined;
+    if (variant === "info") {
+      toast.info(baseMsg, desc ? { description: desc } : undefined);
+    } else {
+      toast.success(baseMsg, desc ? { description: desc } : undefined);
+    }
+  };
+
   const handleSaveStrategy = async () => {
     if (!editingStrategy) return;
     const syms = Array.from(
@@ -243,7 +264,7 @@ export function LiveMonitorView({
     }
     setStrategySaving(true);
     try {
-      await api.upsertMonitorStrategy({
+      const res = await api.upsertMonitorStrategy({
         name: editingStrategy.name.trim(),
         type: editingStrategy.type,
         enabled: editingStrategy.enabled,
@@ -253,7 +274,10 @@ export function LiveMonitorView({
         channels: editingStrategy.channels,
         buy_only: editingStrategy.buyOnly,
       });
-      toast.success(editingStrategy.isNew ? "已新增监控策略（已存入数据库）" : "监控策略已更新");
+      notifyStrategySync(
+        editingStrategy.isNew ? "已新增监控策略（已存入数据库）" : "监控策略已更新",
+        res.monitor_sync
+      );
       setParamsModalOpen(false);
       setEditingStrategy(null);
       await fetchOnce();
@@ -268,7 +292,7 @@ export function LiveMonitorView({
   const handleToggleStrategyEnabled = async (st: ConfiguredStrategy) => {
     setStrategySaving(true);
     try {
-      await api.upsertMonitorStrategy({
+      const res = await api.upsertMonitorStrategy({
         name: st.name,
         type: st.type,
         enabled: !st.enabled,
@@ -278,7 +302,7 @@ export function LiveMonitorView({
         channels: st.channels ?? [],
         buy_only: Boolean(st.buy_only),
       });
-      toast.success(`策略 ${st.name} 已${!st.enabled ? "启用" : "停用"}`);
+      notifyStrategySync(`策略 ${st.name} 已${!st.enabled ? "启用" : "停用"}`, res.monitor_sync);
       await fetchOnce();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "切换策略状态失败");
@@ -290,8 +314,8 @@ export function LiveMonitorView({
   const handleDeleteStrategy = async (name: string) => {
     setStrategySaving(true);
     try {
-      await api.deleteMonitorStrategy(name);
-      toast.info(`已删除监控策略 ${name}`);
+      const res = await api.deleteMonitorStrategy(name);
+      notifyStrategySync(`已删除监控策略 ${name}`, res.monitor_sync, "info");
       await fetchOnce();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "删除策略失败");

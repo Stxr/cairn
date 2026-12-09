@@ -26,6 +26,7 @@ from cairn.core.models import (
 from cairn.data.cn_intraday_feed import CnIntradayFeed
 from cairn.data.storage import MarketDataStore
 from cairn.execution.oms import OrderManager
+from cairn.notify.channel import NotificationKind, NotificationMessage
 from cairn.notify.dispatcher import SignalDispatcher
 from cairn.strategy.base import BaseStrategy, StrategyContext
 
@@ -144,6 +145,7 @@ class QuoteHub:
         cn_poll_ws_silence_seconds: float = 90.0,
         cn_poll_pacing_seconds: float = 0.15,
         cn_intraday_feed: CnIntradayFeed | None = None,
+        managed_by_db: bool = False,
     ) -> None:
         self.sdk_config = sdk_config
         self.store = store
@@ -159,6 +161,7 @@ class QuoteHub:
         self._cn_poll_pacing_seconds = cn_poll_pacing_seconds
         self._owns_cn_feed = cn_intraday_feed is None
         self._cn_feed = cn_intraday_feed or CnIntradayFeed()
+        self._managed_by_db = bool(managed_by_db)
 
         # Expand history ring buffer automatically when US `session=all` (23h = ~1,380 1m bars/day) is active
         has_us_extended = any(
@@ -344,6 +347,25 @@ class QuoteHub:
             self.console.print(f"[yellow]预热拉取 {sym} 最新 K 线失败（将沿用本地缓存）: {exc}[/yellow]")
         return len(tail_cached)
 
+    def _resolve_strategy_policy(self, strategy_name: str) -> tuple[bool, list[str] | None, bool]:
+        """Return `(enabled, target_channels, buy_only)` from SQLite when managed by DB.
+
+        Defense-in-depth gate so a strategy disabled or deleted in `monitor_strategies`
+        can never evaluate bars or push notifications even before a reload finishes.
+        """
+        if not self._managed_by_db or self.dispatcher.state_db is None:
+            return True, None, False
+        try:
+            row = self.dispatcher.state_db.get_monitor_strategy(strategy_name)
+        except Exception:
+            return True, None, False
+        if row is None or not row.get("enabled"):
+            return False, None, False
+        raw_channels = row.get("channels") or []
+        target_channels = [str(c).strip().lower() for c in raw_channels if str(c).strip()] or None
+        buy_only = bool(row.get("buy_only", False))
+        return True, target_channels, buy_only
+
     async def _process_confirmed_bar(
         self,
         bar: Bar,
@@ -351,6 +373,8 @@ class QuoteHub:
         *,
         source: str = "ws",
     ) -> bool:
+        if self._stop_event.is_set():
+            return False
         sym = bar.symbol.upper()
         key = (sym, period)
         if source == "ws":
@@ -401,25 +425,41 @@ class QuoteHub:
             source=source,
         )
 
-        # Evaluate matching strategies (respecting strategy-level allowed_sessions filter)
+        # Evaluate matching strategies (respecting DB enabled/channel/buy_only state & session filter)
         for strat, strat_period, syms in self.strategies:
+            if self._stop_event.is_set():
+                break
             if strat_period != period or sym not in [s.upper() for s in syms]:
+                continue
+            enabled, target_channels, buy_only = self._resolve_strategy_policy(strat.name)
+            if not enabled:
                 continue
             if not strat.accepts_bar_session(bar):
                 continue
             self._hydrate_strategy_position(strat.name, sym, last_price=bar.close)
             signals = strat.on_bar(bar, self.ctx)
             for sig in signals:
-                await self.dispatcher.dispatch(sig)
-                strat_label = sig.strategy_display_name or sig.strategy
-                self._emit_event(
-                    "signal",
-                    f"{sig.side.value} {sig.symbol} @ {sig.price:.3f} ({strat_label}): {sig.reason}",
-                    symbol=sig.symbol,
-                    side=sig.side.value,
-                    strategy=sig.strategy,
-                    strategy_display_name=strat_label,
-                )
+                should_notify = not (buy_only and sig.side != SignalSide.BUY)
+                if should_notify:
+                    if target_channels is not None:
+                        await self.dispatcher.dispatch_message(
+                            NotificationMessage.from_signal(
+                                sig,
+                                kind=NotificationKind.SIGNAL,
+                                target_channels=target_channels,
+                            )
+                        )
+                    else:
+                        await self.dispatcher.dispatch(sig)
+                    strat_label = sig.strategy_display_name or sig.strategy
+                    self._emit_event(
+                        "signal",
+                        f"{sig.side.value} {sig.symbol} @ {sig.price:.3f} ({strat_label}): {sig.reason}",
+                        symbol=sig.symbol,
+                        side=sig.side.value,
+                        strategy=sig.strategy,
+                        strategy_display_name=strat_label,
+                    )
                 if (
                     self.order_manager is not None
                     and self.order_manager.mode != ExecutionMode.SIGNAL_ONLY
@@ -445,28 +485,42 @@ class QuoteHub:
                             status=status_s,
                             order_id=oid,
                         )
-                        if order_res.get("accepted") and self.order_manager.mode != ExecutionMode.PAPER:
+                        if self.order_manager.mode != ExecutionMode.PAPER:
                             sym_u = sig.symbol.upper()
-                            pos_obj = self.ctx.positions.get(sym_u)
-                            if sig.side == SignalSide.BUY:
-                                prev_q = pos_obj.quantity if pos_obj else 0
-                                new_q = prev_q + int(oqty)
+                            if order_res.get("accepted"):
+                                pos_obj = self.ctx.positions.get(sym_u)
+                                if sig.side == SignalSide.BUY:
+                                    prev_q = pos_obj.quantity if pos_obj else 0
+                                    new_q = prev_q + int(oqty)
+                                    self.ctx.positions[sym_u] = Position(
+                                        symbol=sym_u,
+                                        market=sig.market,
+                                        quantity=new_q,
+                                        available_quantity=new_q,
+                                        avg_cost=float(sig.price),
+                                    )
+                                else:
+                                    prev_q = pos_obj.quantity if pos_obj else 0
+                                    rem_q = max(0, prev_q - int(oqty))
+                                    self.ctx.positions[sym_u] = Position(
+                                        symbol=sym_u,
+                                        market=sig.market,
+                                        quantity=rem_q,
+                                        available_quantity=rem_q,
+                                        avg_cost=pos_obj.avg_cost if pos_obj else 0.0,
+                                    )
+                            elif (
+                                sig.side == SignalSide.SELL
+                                and status_s == "NO_AVAILABLE_QTY"
+                                and order_res.get("broker_total_qty") == 0
+                            ):
                                 self.ctx.positions[sym_u] = Position(
                                     symbol=sym_u,
                                     market=sig.market,
-                                    quantity=new_q,
-                                    available_quantity=new_q,
-                                    avg_cost=float(sig.price),
-                                )
-                            else:
-                                prev_q = pos_obj.quantity if pos_obj else 0
-                                rem_q = max(0, prev_q - int(oqty))
-                                self.ctx.positions[sym_u] = Position(
-                                    symbol=sym_u,
-                                    market=sig.market,
-                                    quantity=rem_q,
-                                    available_quantity=rem_q,
-                                    avg_cost=pos_obj.avg_cost if pos_obj else 0.0,
+                                    quantity=0,
+                                    available_quantity=0,
+                                    avg_cost=0.0,
+                                    last_price=float(bar.close),
                                 )
                     except Exception as exc:
                         err_msg = f"自动委托失败 ({sig.symbol} {sig.side.value}): {exc}"
@@ -475,8 +529,8 @@ class QuoteHub:
         return True
 
     async def _handle_candlestick_push(self, symbol: str, event: PushCandlestick) -> None:
-        # Only react to Confirmed (closed) bars so signals don't flicker mid-minute
-        if not getattr(event, "is_confirmed", True):
+        # Ignore trailing WS callbacks after stop() or unconfirmed mid-minute ticks
+        if self._stop_event.is_set() or not getattr(event, "is_confirmed", True):
             return
 
         sym = symbol.upper()
@@ -695,6 +749,55 @@ class QuoteHub:
             except Exception as exc:
                 self.console.print(f"[yellow]美股 23h 巡检循环异常（将自动重试）: {exc}[/yellow]")
 
+    def _reconcile_zero_broker_paper_positions(self, broker_qty_by_sym: dict[str, int]) -> int:
+        """Close out stale local shadow paper positions whose broker quantity is already 0."""
+        if (
+            self.order_manager is None
+            or self.order_manager.mode != ExecutionMode.PAPER
+            or self.order_manager.shadow_only
+        ):
+            return 0
+        managed_strats = {strat.name for strat, _, _ in self.strategies}
+        if not managed_strats:
+            return 0
+        try:
+            open_rows = self.order_manager.state_db.list_paper_positions(only_open=True)
+        except Exception:
+            return 0
+        reconciled = 0
+        now_iso = datetime.now(timezone.utc).isoformat()
+        for r in open_rows:
+            strat_name = str(r.get("strategy", ""))
+            sym = str(r.get("symbol", "")).upper()
+            qty = int(r.get("quantity") or 0)
+            if strat_name not in managed_strats or qty <= 0 or sym not in broker_qty_by_sym:
+                continue
+            if broker_qty_by_sym[sym] > 0:
+                continue
+            fill_px = float(r.get("last_price") or r.get("avg_cost") or 0.0)
+            mkt = Market.from_symbol(sym)
+            ccy = str(r.get("currency") or ("HKD" if mkt == Market.HK else ("CNY" if mkt == Market.CN else "USD")))
+            self.order_manager.state_db.record_paper_ledger_trade(
+                trade_id=f"reconcile:startup:{strat_name}:{sym}:{now_iso}",
+                strategy=strat_name,
+                symbol=sym,
+                market=mkt.value,
+                currency=ccy,
+                side=SignalSide.SELL.value,
+                quantity=qty,
+                fill_price=fill_px,
+                fees=0.0,
+                broker_order_id=None,
+                broker_status="RECONCILED_ZERO_AT_BROKER",
+                reason="启动对账：券商模拟盘持仓已为 0，自动核销本地残留影子持仓",
+                executed_at=now_iso,
+            )
+            reconciled += 1
+            msg = f"启动对账核销残留影子持仓：{strat_name} {sym} x{qty}（券商模拟盘持仓为 0）"
+            self.console.print(f"  [yellow]↻[/yellow] {msg}")
+            self._emit_event("warning", msg, symbol=sym, strategy=strat_name)
+        return reconciled
+
     async def _sync_broker_positions_into_ctx(self, subs: list[tuple[str, Period, TradeSessionFilter]]) -> None:
         """Seed `self.ctx.positions` from broker positions on startup so restarts never drop open-trade tracking."""
         if (
@@ -712,6 +815,7 @@ class QuoteHub:
             )
         try:
             resp = await self.order_manager.trade_ctx.stock_positions(sorted(sub_syms))
+            broker_qty_by_sym: dict[str, int] = {sym: 0 for sym in sub_syms}
             for ch in getattr(resp, "channels", []):
                 for p in getattr(ch, "positions", []):
                     sym = str(p.symbol).upper()
@@ -719,6 +823,7 @@ class QuoteHub:
                         qty = int(float(p.quantity))
                         avail = int(float(p.available_quantity))
                         cost = float(getattr(p, "cost_price", 0.0) or 0.0)
+                        broker_qty_by_sym[sym] = qty
                         self.ctx.positions[sym] = Position(
                             symbol=sym,
                             market=Market.from_symbol(sym),
@@ -726,6 +831,8 @@ class QuoteHub:
                             available_quantity=avail,
                             avg_cost=cost,
                         )
+            if self.order_manager.mode == ExecutionMode.PAPER:
+                self._reconcile_zero_broker_paper_positions(broker_qty_by_sym)
         except Exception as exc:
             self.console.print(f"[yellow]同步账户持仓到策略上下文失败（继续运行）: {exc}[/yellow]")
 
@@ -817,6 +924,7 @@ class QuoteHub:
                     await quote_ctx.unsubscribe_candlesticks(sym, to_lb_period(period))
                 except Exception:
                     pass
+            self._quote_ctx = None
             self.console.print(
                 f"[bold]Cairn QuoteHub 已停止[/bold]（本次累计接收 Confirmed Bar: {self.bars_received}"
                 + (f"，其中 A 股兜底补拉: {self.polled_bars_received}" if self.polled_bars_received else "")

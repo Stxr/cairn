@@ -397,6 +397,12 @@ export interface NotificationChannelItem {
   detail: Record<string, unknown>;
 }
 
+export interface MonitorSyncStatus {
+  action: "none" | "unchanged" | "reloaded" | "stopped" | "reload_failed";
+  monitor_running: boolean;
+  error?: string;
+}
+
 export interface ConfiguredStrategy {
   name: string;
   type: string;

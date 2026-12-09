@@ -147,7 +147,7 @@ flowchart TB
 | **金十数据 MCP（宏观快讯/日历/行情）** | `Jin10Service` (`Jin10McpClient` + `provider_daily_quota`) | `cairn jin10 status\|config\|test\|flash\|news\|calendar\|quote\|codes` | 「资讯与 AI」页浏览 7×24 快讯/深度资讯/本周财经日历与 1m 宏观快照，「连接与体检」页热配置 Token 与监控各工具日配额；自动融合进 AI 研判与全球行情跨源兜底 | — |
 | **Google Drive 云端增量备份** | `BackupService` (`rclone` + `launchd` · 0 AI) | `cairn backup status/run/schedule` | 「缓存配额」页一键增量备份、查 30T 容量与配置 1~24h 定时 | `/backup` Card 2.0 按钮触发备份与开关定时 |
 
-### 4.2 五项关键工程设计
+### 4.2 六项关键工程设计
 
 1. **零终端 OAuth 授权状态机与 `.env` 热重载**
    - `AuthService.start_oauth_flow()` 合并「自动注册 OAuth Client ID 并原子写入 `~/.cairn/.env`」与「后台 `OAuthBuilder.build_async(on_url)` 回调监听」为单一流程：前端立即获取 `auth_url` 打开授权页并轮询 `/api/auth/status`，回调完成后自动热刷新内存 `CairnSettings` 并重置缓存的 `HistorySyncer`，全程无需重启进程。
@@ -165,6 +165,9 @@ flowchart TB
      - **中华通实时标的**：继续走长桥官方 `candlesticks()`（0 延迟、10 req/s 额度、不耗历史配额）；
      - **自动识别的长桥 15 分钟延时标的**：自动升级至 `CnIntradayFeed`（东方财富 `fqt=0` 主用 + 腾讯 `mkline` 备用），按 `timestamp = 源时间 - period`（bar open UTC）与 `volume = raw_volume × 100` 精确对齐后落盘并驱动策略，内置单源随机抖动限频与连续失败 3 次冷却 10 分钟的熔断器（全失败自动降级回长桥）；
      - **盘后封口**：每天 `15:00` 后 `daily_sync:cn,hk` 仍按长桥官方口径完整覆盖校准（补齐 `15:00` 尾盘竞价）。
+6. **运行态热同步与模拟影子账本对账（`RuntimeManager` + `QuoteHub` + `OrderManager`）**
+   - `monitor_strategies` 增删改/启停与 `channel_prefs` 切换均实时同步运行中的 `QuoteHub`：活跃盘中策略签名变更时自动热重载订阅，全部盘中策略停用时自动停止 `QuoteHub` 并释放唯一行情 WS（保持独立的飞书/微信机器人持续在线）；`QuoteHub` 每根定型 K 线均二次核验数据库启停状态、策略级 `channels` 与 `buy_only` 规则。
+   - 在非 `shadow_only` 模拟双写模式下，`QuoteHub` 启动对账与 `OrderManager` 卖出检查均同时核验券商 `available_quantity` 与总持仓 `quantity`：仅当券商总持仓确认为 `0`（如被外部调仓或手动平仓）时自动核销本地 `paper_positions` 残留影子持仓，避免幽灵持仓反复触发止损卖出告警；若总持仓 `> 0` 且仅可用为 `0`（如 T+1 或挂单冻结），则严格保留本地持仓不做误核销。
 
 ---
 
