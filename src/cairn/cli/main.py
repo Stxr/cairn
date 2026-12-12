@@ -2244,7 +2244,21 @@ def ops_precheck_cmd(
     if backup_st.get("last_status") == "error":
         anomalies.append(f"云端备份上次失败：{str(backup_st.get('last_error') or '')[:100]}")
 
-    transient_keywords = ("timeout", "timed out", "readtimeout", "connecttimeout", "429", "rate limit", "connection reset", "temporarily unavailable")
+    transient_keywords = (
+        "timeout",
+        "timed out",
+        "readtimeout",
+        "connecttimeout",
+        "429",
+        "rate limit",
+        "connection reset",
+        "temporarily unavailable",
+        "client error (connect)",
+        "connecterror",
+        "connection refused",
+        "connection aborted",
+        "server disconnected",
+    )
     for h in report.get("hotspots", []):
         cnt = int(h.get("count", 0))
         et = str(h.get("error_type") or "").lower()

@@ -380,6 +380,7 @@ class OpsService:
         max_retries: int = 15,
         base_delay: float = 2.0,
         max_delay: float = 30.0,
+        tail_recovery_attempts: int = 3,
         trigger_source: str = "cli",
         alert_on_failure: bool = True,
         symbols: list[str] | None = None,
@@ -439,20 +440,25 @@ class OpsService:
         fetched_bars_total = 0
         api_calls_total = 0
         retries_total = 0
+        tail_recovered = 0
+        static_info_tail_recovered = False
         aborted_reason = ""
         alert_sent = False
+        eff_tail_attempts = max(0, int(tail_recovery_attempts)) if max_retries > 0 else 0
+        tail_max_retries = min(max_retries, max(0, eff_tail_attempts - 1))
 
         now_utc = datetime.now(timezone.utc)
+        deferred_static_error: RetryExhaustedError | None = None
+
+        async def _sync_static() -> None:
+            lb = await self.data_sync_service.get_longbridge_syncer(
+                allow_interactive_oauth=(trigger_source == "cli")
+            )
+            await lb.sync_static_info([s for s, _, _ in target_list])
 
         # 1) Best-effort batch static_info sync (retried) when using Longbridge
         if target_list and source != DataSource.TUSHARE:
             try:
-                async def _sync_static() -> None:
-                    lb = await self.data_sync_service.get_longbridge_syncer(
-                        allow_interactive_oauth=(trigger_source == "cli")
-                    )
-                    await lb.sync_static_info([s for s, _, _ in target_list])
-
                 _, r_static = await retry_async(
                     _sync_static,
                     max_retries=min(max_retries, 5),
@@ -463,20 +469,20 @@ class OpsService:
                 retries_total += r_static
             except RetryExhaustedError as exc:
                 err_msg = str(exc.last_error)
-                self.ops_db.safe_record_api_error(
-                    source="ops_sync",
-                    endpoint="longbridge:static_info",
-                    error_type=type(exc.last_error).__name__,
-                    message=err_msg,
-                    context={
-                        "job_name": eff_job,
-                        "run_id": run_id,
-                        "attempts": exc.attempts,
-                        "retries_used": exc.retries_used,
-                        "non_retryable": exc.non_retryable,
-                    },
-                )
                 if isinstance(exc.last_error, AuthRequiredError):
+                    self.ops_db.safe_record_api_error(
+                        source="ops_sync",
+                        endpoint="longbridge:static_info",
+                        error_type=type(exc.last_error).__name__,
+                        message=err_msg,
+                        context={
+                            "job_name": eff_job,
+                            "run_id": run_id,
+                            "attempts": exc.attempts,
+                            "retries_used": exc.retries_used,
+                            "non_retryable": exc.non_retryable,
+                        },
+                    )
                     aborted_reason = err_msg
                     failed_items.append(
                         {
@@ -485,8 +491,76 @@ class OpsService:
                             "error": err_msg,
                         }
                     )
+                elif not exc.non_retryable and eff_tail_attempts > 0:
+                    deferred_static_error = exc
+                else:
+                    self.ops_db.safe_record_api_error(
+                        source="ops_sync",
+                        endpoint="longbridge:static_info",
+                        error_type=type(exc.last_error).__name__,
+                        message=err_msg,
+                        context={
+                            "job_name": eff_job,
+                            "run_id": run_id,
+                            "attempts": exc.attempts,
+                            "retries_used": exc.retries_used,
+                            "non_retryable": exc.non_retryable,
+                        },
+                    )
 
         # 2) Sync each symbol × period with up to `max_retries` retries
+        deferred_tasks: list[dict[str, Any]] = []
+        succeeded_after_failure = False
+
+        def _record_stage2_failure(
+            *,
+            idx: int,
+            sym: str,
+            period: Period,
+            err: Exception,
+            attempts: int,
+            retries_used: int,
+            non_retryable: bool,
+            item_ms: float,
+            tail_recovery_attempted: bool,
+        ) -> None:
+            err_msg = str(err)
+            self.ops_db.safe_record_api_error(
+                source="ops_sync",
+                endpoint=f"{sym}:{period.value}",
+                error_type=type(err).__name__,
+                message=err_msg,
+                duration_ms=item_ms,
+                context={
+                    "job_name": eff_job,
+                    "run_id": run_id,
+                    "symbol": sym,
+                    "period": period.value,
+                    "provider": source.value,
+                    "attempts": attempts,
+                    "retries_used": retries_used,
+                    "max_retries": max_retries,
+                    "non_retryable": non_retryable,
+                    "tail_recovery_attempted": tail_recovery_attempted,
+                    "trigger": trigger_source,
+                },
+            )
+            failed_items.append(
+                {
+                    "target": f"{sym} ({period.value})",
+                    "symbol": sym,
+                    "period": period.value,
+                    "attempts": attempts,
+                    "retries_used": retries_used,
+                    "error": err_msg,
+                }
+            )
+            self.console.print(
+                f"[bold red]✗ [{idx}/{len(target_list)}] {sym} ({period.value}) "
+                f"{'不可重试中止' if non_retryable else f'重试 {retries_used} 次后仍失败'}: "
+                f"{err_msg[:140]}[/bold red]"
+            )
+
         if not aborted_reason:
             for idx, (sym, _mkt, sym_sess) in enumerate(target_list, 1):
                 if aborted_reason:
@@ -539,6 +613,8 @@ class OpsService:
                             on_retry=_log_retry,
                         )
                         succeeded += 1
+                        if deferred_tasks:
+                            succeeded_after_failure = True
                         retries_total += r_used
                         if rep.cache_hit_only:
                             cache_hits += 1
@@ -552,45 +628,171 @@ class OpsService:
                             )
                     except RetryExhaustedError as exc:
                         item_ms = (time.monotonic() - t_item) * 1000.0
-                        retries_total += exc.retries_used
-                        err_msg = str(exc.last_error)
-                        self.ops_db.safe_record_api_error(
-                            source="ops_sync",
-                            endpoint=f"{sym}:{period.value}",
-                            error_type=type(exc.last_error).__name__,
-                            message=err_msg,
-                            duration_ms=item_ms,
-                            context={
-                                "job_name": eff_job,
-                                "run_id": run_id,
-                                "symbol": sym,
-                                "period": period.value,
-                                "provider": source.value,
-                                "attempts": exc.attempts,
-                                "retries_used": exc.retries_used,
-                                "max_retries": max_retries,
-                                "non_retryable": exc.non_retryable,
-                                "trigger": trigger_source,
-                            },
+                        is_abort = isinstance(
+                            exc.last_error,
+                            (QuotaBudgetExceededError, AuthRequiredError, TushareAuthError),
                         )
-                        failed_items.append(
-                            {
-                                "target": f"{sym} ({period.value})",
-                                "symbol": sym,
-                                "period": period.value,
-                                "attempts": exc.attempts,
-                                "retries_used": exc.retries_used,
-                                "error": err_msg,
-                            }
+                        if exc.non_retryable or is_abort or eff_tail_attempts <= 0:
+                            retries_total += exc.retries_used
+                            _record_stage2_failure(
+                                idx=idx,
+                                sym=sym,
+                                period=period,
+                                err=exc.last_error,
+                                attempts=exc.attempts,
+                                retries_used=exc.retries_used,
+                                non_retryable=exc.non_retryable,
+                                item_ms=item_ms,
+                                tail_recovery_attempted=False,
+                            )
+                            if is_abort:
+                                aborted_reason = str(exc.last_error)
+                                break
+                        else:
+                            deferred_tasks.append(
+                                {
+                                    "idx": idx,
+                                    "sym": sym,
+                                    "period": period,
+                                    "coro_fn": _do_sync,
+                                    "exc": exc,
+                                    "item_ms": item_ms,
+                                }
+                            )
+                            self.console.print(
+                                f"[yellow]⏳ [{idx}/{len(target_list)}] {sym} ({period.value}) "
+                                f"主轮重试 {exc.retries_used} 次后暂挂，待链路恢复后尾轮补拉: "
+                                f"{str(exc.last_error)[:120]}[/yellow]"
+                            )
+
+        # 2.5) End-of-run tail recovery pass when transient early outage cleared mid-run
+        if deferred_static_error is not None:
+            if not aborted_reason and succeeded > 0 and eff_tail_attempts > 0:
+                try:
+                    _, r_tail_static = await retry_async(
+                        _sync_static,
+                        max_retries=tail_max_retries,
+                        base_delay=base_delay,
+                        max_delay=max_delay,
+                        sleep_fn=self._sleep_fn,
+                    )
+                    retries_total += deferred_static_error.retries_used + 1 + r_tail_static
+                    static_info_tail_recovered = True
+                    self.console.print("[green]✓ 尾轮补拉恢复: longbridge:static_info[/green]")
+                except RetryExhaustedError as exc2:
+                    self.ops_db.safe_record_api_error(
+                        source="ops_sync",
+                        endpoint="longbridge:static_info",
+                        error_type=type(exc2.last_error).__name__,
+                        message=str(exc2.last_error),
+                        context={
+                            "job_name": eff_job,
+                            "run_id": run_id,
+                            "attempts": deferred_static_error.attempts + exc2.attempts,
+                            "retries_used": deferred_static_error.retries_used + exc2.attempts,
+                            "non_retryable": exc2.non_retryable,
+                            "tail_recovery_attempted": True,
+                        },
+                    )
+            else:
+                self.ops_db.safe_record_api_error(
+                    source="ops_sync",
+                    endpoint="longbridge:static_info",
+                    error_type=type(deferred_static_error.last_error).__name__,
+                    message=str(deferred_static_error.last_error),
+                    context={
+                        "job_name": eff_job,
+                        "run_id": run_id,
+                        "attempts": deferred_static_error.attempts,
+                        "retries_used": deferred_static_error.retries_used,
+                        "non_retryable": deferred_static_error.non_retryable,
+                        "tail_recovery_attempted": False,
+                    },
+                )
+
+        if deferred_tasks:
+            can_tail_recover = (
+                not aborted_reason
+                and succeeded_after_failure
+                and eff_tail_attempts > 0
+            )
+            if can_tail_recover:
+                self.console.print(
+                    f"[cyan]↻ 链路已恢复，开始尾轮补拉 {len(deferred_tasks)} 项暂挂任务...[/cyan]"
+                )
+                for task in deferred_tasks:
+                    orig_exc: RetryExhaustedError = task["exc"]
+                    if aborted_reason:
+                        retries_total += orig_exc.retries_used
+                        _record_stage2_failure(
+                            idx=task["idx"],
+                            sym=task["sym"],
+                            period=task["period"],
+                            err=orig_exc.last_error,
+                            attempts=orig_exc.attempts,
+                            retries_used=orig_exc.retries_used,
+                            non_retryable=orig_exc.non_retryable,
+                            item_ms=task["item_ms"],
+                            tail_recovery_attempted=False,
                         )
+                        continue
+
+                    t_tail = time.monotonic()
+                    try:
+                        rep, r_tail = await retry_async(
+                            task["coro_fn"],
+                            max_retries=tail_max_retries,
+                            base_delay=base_delay,
+                            max_delay=max_delay,
+                            sleep_fn=self._sleep_fn,
+                        )
+                        succeeded += 1
+                        tail_recovered += 1
+                        retries_total += orig_exc.retries_used + 1 + r_tail
+                        if rep.cache_hit_only:
+                            cache_hits += 1
+                        fetched_bars_total += int(rep.fetched_bars)
+                        api_calls_total += int(rep.api_calls)
                         self.console.print(
-                            f"[bold red]✗ [{idx}/{len(target_list)}] {sym} ({period.value}) "
-                            f"{'不可重试中止' if exc.non_retryable else f'重试 {exc.retries_used} 次后仍失败'}: "
-                            f"{err_msg[:140]}[/bold red]"
+                            f"[green]✓ 尾轮补拉恢复: {task['sym']} ({task['period'].value}) "
+                            f"[{rep.source}] + {rep.fetched_bars:,} bars[/green]"
                         )
-                        if isinstance(exc.last_error, (QuotaBudgetExceededError, AuthRequiredError, TushareAuthError)):
-                            aborted_reason = err_msg
-                            break
+                    except RetryExhaustedError as exc2:
+                        tail_ms = (time.monotonic() - t_tail) * 1000.0
+                        total_attempts = orig_exc.attempts + exc2.attempts
+                        total_retries = orig_exc.retries_used + exc2.attempts
+                        retries_total += total_retries
+                        _record_stage2_failure(
+                            idx=task["idx"],
+                            sym=task["sym"],
+                            period=task["period"],
+                            err=exc2.last_error,
+                            attempts=total_attempts,
+                            retries_used=total_retries,
+                            non_retryable=exc2.non_retryable,
+                            item_ms=task["item_ms"] + tail_ms,
+                            tail_recovery_attempted=True,
+                        )
+                        if isinstance(
+                            exc2.last_error,
+                            (QuotaBudgetExceededError, AuthRequiredError, TushareAuthError),
+                        ):
+                            aborted_reason = str(exc2.last_error)
+            else:
+                for task in deferred_tasks:
+                    orig_exc = task["exc"]
+                    retries_total += orig_exc.retries_used
+                    _record_stage2_failure(
+                        idx=task["idx"],
+                        sym=task["sym"],
+                        period=task["period"],
+                        err=orig_exc.last_error,
+                        attempts=orig_exc.attempts,
+                        retries_used=orig_exc.retries_used,
+                        non_retryable=orig_exc.non_retryable,
+                        item_ms=task["item_ms"],
+                        tail_recovery_attempted=False,
+                    )
 
         # 3) Best-effort refresh of day-only CN symbols (Tushare, 0 Longbridge quota)
         tushare_auth_failed = False
@@ -732,18 +934,19 @@ class OpsService:
             m_err_cnt = len(macro_refresh_result.get("errors") or {})
             macro_note = f" · 宏观更新 {upd_tbls} 表" + (f"（{m_err_cnt} 告警）" if m_err_cnt else "")
 
+        tail_note = f" · 尾轮恢复 {tail_recovered} 项" if tail_recovered > 0 else ""
         if not failed_items:
             status = "ok"
             summary = (
                 f"完成 {succeeded}/{total_tasks} 项（缓存命中 {cache_hits} · "
-                f"新增 {fetched_bars_total:,} bars · API {api_calls_total} · 重试恢复 {retries_total} 次{macro_note}）"
+                f"新增 {fetched_bars_total:,} bars · API {api_calls_total} · 重试恢复 {retries_total} 次{tail_note}{macro_note}）"
             )
         elif succeeded > 0:
             status = "partial_failed"
             skip_note = f"，因 Tushare 鉴权失败跳过其余 {tushare_skipped} 项" if tushare_skipped > 0 else ""
             summary = (
                 f"部分失败：成功 {succeeded}/{total_tasks}，失败 {len(failed_items)} 项{skip_note}"
-                f"（最多重试 {max_retries} 次，累计重试 {retries_total} 次{macro_note}）"
+                f"（最多重试 {max_retries} 次，累计重试 {retries_total} 次{tail_note}{macro_note}）"
             )
         else:
             status = "failed"
@@ -791,6 +994,8 @@ class OpsService:
                 "macro_errors": len((macro_refresh_result or {}).get("errors") or {}),
                 "tushare_auth_aborted": tushare_auth_failed,
                 "tushare_skipped_count": tushare_skipped,
+                "tail_recovered": tail_recovered,
+                "static_info_tail_recovered": static_info_tail_recovered,
             },
         )
 
@@ -807,6 +1012,8 @@ class OpsService:
             "fetched_bars": fetched_bars_total,
             "api_calls": api_calls_total,
             "retries_total": retries_total,
+            "tail_recovered": tail_recovered,
+            "static_info_tail_recovered": static_info_tail_recovered,
             "alert_sent": alert_sent,
             "duration_seconds": duration,
             "summary": summary,
@@ -1058,6 +1265,7 @@ class OpsService:
         max_retries: int = 15,
         base_delay: float = 2.0,
         max_delay: float = 30.0,
+        tail_recovery_attempts: int = 3,
         trigger_source: str = "cli",
         alert_on_failure: bool = True,
         dry_run: bool = False,
@@ -1148,9 +1356,58 @@ class OpsService:
         bars_added = 0
         api_calls = 0
         retries_total = 0
+        tail_recovered = 0
         failed_items: list[dict[str, Any]] = []
         aborted_reason = ""
         alert_sent = False
+        eff_tail_attempts = max(0, int(tail_recovery_attempts)) if max_retries > 0 else 0
+        tail_max_retries = min(max_retries, max(0, eff_tail_attempts - 1))
+        deferred_clusters: list[dict[str, Any]] = []
+        clusters_ok_after_failure = False
+
+        def _record_gap_failure(
+            *,
+            sym: str,
+            trade_date: str,
+            day_gaps: list[BarGap],
+            err: Exception,
+            attempts: int,
+            retries_used: int,
+            non_retryable: bool,
+            item_ms: float,
+            tail_recovery_attempted: bool,
+        ) -> None:
+            err_msg = str(err)
+            self.ops_db.safe_record_api_error(
+                source="ops_gap_repair",
+                endpoint=f"{sym}:{trade_date}",
+                error_type=type(err).__name__,
+                message=err_msg,
+                duration_ms=item_ms,
+                context={
+                    "job_name": job_name,
+                    "run_id": run_id,
+                    "symbol": sym,
+                    "trade_date": trade_date,
+                    "gap_count": len(day_gaps),
+                    "attempts": attempts,
+                    "retries_used": retries_used,
+                    "max_retries": max_retries,
+                    "non_retryable": non_retryable,
+                    "tail_recovery_attempted": tail_recovery_attempted,
+                    "trigger": trigger_source,
+                },
+            )
+            failed_items.append(
+                {
+                    "target": f"{sym} ({trade_date})",
+                    "symbol": sym,
+                    "trade_date": trade_date,
+                    "attempts": attempts,
+                    "retries_used": retries_used,
+                    "error": err_msg,
+                }
+            )
 
         for idx, ((sym, trade_date), day_gaps) in enumerate(sorted(grouped.items()), 1):
             if aborted_reason:
@@ -1176,6 +1433,8 @@ class OpsService:
                     sleep_fn=self._sleep_fn,
                 )
                 clusters_ok += 1
+                if deferred_clusters:
+                    clusters_ok_after_failure = True
                 retries_total += r_used
                 repaired_gaps += int(rres["repaired_gaps"])
                 verified_empty_gaps += int(rres["verified_empty_gaps"])
@@ -1188,40 +1447,116 @@ class OpsService:
                 )
             except RetryExhaustedError as exc:
                 item_ms = (time.monotonic() - t_item) * 1000.0
-                retries_total += exc.retries_used
-                err_msg = str(exc.last_error)
-                self.ops_db.safe_record_api_error(
-                    source="ops_gap_repair",
-                    endpoint=f"{sym}:{trade_date}",
-                    error_type=type(exc.last_error).__name__,
-                    message=err_msg,
-                    duration_ms=item_ms,
-                    context={
-                        "job_name": job_name,
-                        "run_id": run_id,
-                        "symbol": sym,
-                        "trade_date": trade_date,
-                        "gap_count": len(day_gaps),
-                        "attempts": exc.attempts,
-                        "retries_used": exc.retries_used,
-                        "max_retries": max_retries,
-                        "non_retryable": exc.non_retryable,
-                        "trigger": trigger_source,
-                    },
+                is_abort = isinstance(exc.last_error, (QuotaBudgetExceededError, AuthRequiredError))
+                if exc.non_retryable or is_abort or eff_tail_attempts <= 0:
+                    retries_total += exc.retries_used
+                    _record_gap_failure(
+                        sym=sym,
+                        trade_date=trade_date,
+                        day_gaps=day_gaps,
+                        err=exc.last_error,
+                        attempts=exc.attempts,
+                        retries_used=exc.retries_used,
+                        non_retryable=exc.non_retryable,
+                        item_ms=item_ms,
+                        tail_recovery_attempted=False,
+                    )
+                    if is_abort:
+                        aborted_reason = str(exc.last_error)
+                        break
+                else:
+                    deferred_clusters.append(
+                        {
+                            "sym": sym,
+                            "trade_date": trade_date,
+                            "day_gaps": day_gaps,
+                            "coro_fn": _do_repair,
+                            "exc": exc,
+                            "item_ms": item_ms,
+                        }
+                    )
+
+        if deferred_clusters:
+            can_tail_recover = (
+                not aborted_reason
+                and clusters_ok_after_failure
+                and eff_tail_attempts > 0
+            )
+            if can_tail_recover:
+                self.console.print(
+                    f"[cyan]↻ 链路已恢复，开始尾轮补洞 {len(deferred_clusters)} 组暂挂任务...[/cyan]"
                 )
-                failed_items.append(
-                    {
-                        "target": f"{sym} ({trade_date})",
-                        "symbol": sym,
-                        "trade_date": trade_date,
-                        "attempts": exc.attempts,
-                        "retries_used": exc.retries_used,
-                        "error": err_msg,
-                    }
-                )
-                if isinstance(exc.last_error, (QuotaBudgetExceededError, AuthRequiredError)):
-                    aborted_reason = err_msg
-                    break
+                for item in deferred_clusters:
+                    orig_exc: RetryExhaustedError = item["exc"]
+                    if aborted_reason:
+                        retries_total += orig_exc.retries_used
+                        _record_gap_failure(
+                            sym=item["sym"],
+                            trade_date=item["trade_date"],
+                            day_gaps=item["day_gaps"],
+                            err=orig_exc.last_error,
+                            attempts=orig_exc.attempts,
+                            retries_used=orig_exc.retries_used,
+                            non_retryable=orig_exc.non_retryable,
+                            item_ms=item["item_ms"],
+                            tail_recovery_attempted=False,
+                        )
+                        continue
+
+                    t_tail = time.monotonic()
+                    try:
+                        rres, r_tail = await retry_async(
+                            item["coro_fn"],
+                            max_retries=tail_max_retries,
+                            base_delay=base_delay,
+                            max_delay=max_delay,
+                            sleep_fn=self._sleep_fn,
+                        )
+                        clusters_ok += 1
+                        tail_recovered += 1
+                        retries_total += orig_exc.retries_used + 1 + r_tail
+                        repaired_gaps += int(rres["repaired_gaps"])
+                        verified_empty_gaps += int(rres["verified_empty_gaps"])
+                        bars_added += int(rres["bars_added"])
+                        api_calls += int(rres["api_calls"])
+                        self.console.print(
+                            f"[green]✓ 尾轮补洞恢复: {item['sym']} {item['trade_date']} "
+                            f"+{rres['bars_added']} bars · 修复 {rres['repaired_gaps']} 缺口 · "
+                            f"核实无成交 {rres['verified_empty_gaps']} 缺口[/green]"
+                        )
+                    except RetryExhaustedError as exc2:
+                        tail_ms = (time.monotonic() - t_tail) * 1000.0
+                        total_attempts = orig_exc.attempts + exc2.attempts
+                        total_retries = orig_exc.retries_used + exc2.attempts
+                        retries_total += total_retries
+                        _record_gap_failure(
+                            sym=item["sym"],
+                            trade_date=item["trade_date"],
+                            day_gaps=item["day_gaps"],
+                            err=exc2.last_error,
+                            attempts=total_attempts,
+                            retries_used=total_retries,
+                            non_retryable=exc2.non_retryable,
+                            item_ms=item["item_ms"] + tail_ms,
+                            tail_recovery_attempted=True,
+                        )
+                        if isinstance(exc2.last_error, (QuotaBudgetExceededError, AuthRequiredError)):
+                            aborted_reason = str(exc2.last_error)
+            else:
+                for item in deferred_clusters:
+                    orig_exc = item["exc"]
+                    retries_total += orig_exc.retries_used
+                    _record_gap_failure(
+                        sym=item["sym"],
+                        trade_date=item["trade_date"],
+                        day_gaps=item["day_gaps"],
+                        err=orig_exc.last_error,
+                        attempts=orig_exc.attempts,
+                        retries_used=orig_exc.retries_used,
+                        non_retryable=orig_exc.non_retryable,
+                        item_ms=item["item_ms"],
+                        tail_recovery_attempted=False,
+                    )
 
         duration = round(time.monotonic() - t0, 2)
         self.ops_db.prune_old_errors()
@@ -1276,6 +1611,7 @@ class OpsService:
                 "verified_empty_gaps": verified_empty_gaps,
                 "bars_added": bars_added,
                 "api_calls": api_calls,
+                "tail_recovered": tail_recovered,
             },
         )
 
@@ -1295,6 +1631,7 @@ class OpsService:
             "bars_added": bars_added,
             "api_calls": api_calls,
             "retries_total": retries_total,
+            "tail_recovered": tail_recovered,
             "failed_count": len(failed_items),
             "failed_items": failed_items,
             "alert_sent": alert_sent,

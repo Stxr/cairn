@@ -294,9 +294,9 @@ def test_ops_daily_sync_retries_15_logs_to_ops_sqlite_and_alerts_feishu(tmp_path
     assert res["total_items"] == 4
     assert res["succeeded_items"] == 3
     assert res["failed_count"] == 1
-    # 2 retries recovered on 600519.SH + 15 retries exhausted on 700.HK
-    assert res["retries_total"] == 17
-    assert fake_sync.calls[("700.HK", "1m")] == 16
+    # 2 retries recovered on 600519.SH + 15 main retries + 3 tail-pass attempts on 700.HK (total 19 attempts = 18 retries)
+    assert res["retries_total"] == 20
+    assert fake_sync.calls[("700.HK", "1m")] == 19
     assert fake_sync.calls[("600519.SH", "1m")] == 3
     assert res["alert_sent"] is True
 
@@ -310,8 +310,9 @@ def test_ops_daily_sync_retries_15_logs_to_ops_sqlite_and_alerts_feishu(tmp_path
     errors = ops_db.list_api_errors(source="ops_sync")
     assert len(errors) == 1
     assert errors[0]["endpoint"] == "700.HK:1m"
-    assert errors[0]["context"]["retries_used"] == 15
-    assert errors[0]["context"]["attempts"] == 16
+    assert errors[0]["context"]["retries_used"] == 18
+    assert errors[0]["context"]["attempts"] == 19
+    assert errors[0]["context"]["tail_recovery_attempted"] is True
 
     runs = ops_db.list_job_runs()
     assert len(runs) == 1
@@ -942,6 +943,272 @@ def test_ops_daily_sync_short_circuits_tushare_auth_error_without_retries_or_mac
     assert res_ts["failed_count"] == 1
     assert res_ts["retries_total"] == 0
     assert len(tushare_calls) == 1
+
+
+def test_ops_daily_sync_tail_recovery_heals_early_connect_outage_and_static_info(tmp_path: Path) -> None:
+    """Reproduces Run #99: early Connect outage exhausts static_info & 1st item, then clears mid-run."""
+    settings, state_db, store, ops_db, auth_svc = _make_ops_env(tmp_path)
+    fake_lark = _FakeLarkNotifier(should_succeed=True)
+
+    # Simulate an outage lasting through static_info (6 calls), 600519.SH 1m (6 calls with max_retries=5),
+    # and the first 2 attempts of 600519.SH day -> recovers on 600519.SH day attempt 3!
+    state = {"static_calls": 0, "network_up": False}
+
+    class _OutageThenRecoverSync(_FakeDataSyncService):
+        async def get_longbridge_syncer(self, *, allow_interactive_oauth: bool = False):
+            class _LB:
+                async def sync_static_info(self, symbols: list[str]):
+                    state["static_calls"] += 1
+                    if not state["network_up"]:
+                        raise RuntimeError(
+                            "OpenApiException: error sending request for url "
+                            "(https://openapi.longbridge.com/quote/static-info): client error (Connect)"
+                        )
+                    return []
+
+            return _LB()
+
+    def _cn_1m(attempt: int, _source: DataSource) -> SyncReport:
+        if not state["network_up"]:
+            raise RuntimeError(
+                "OpenApiException: error sending request for url "
+                "(https://openapi.longbridge.com/quote/history-candlesticks): client error (Connect)"
+            )
+        return SyncReport(
+            symbol="600519.SH",
+            period=Period.MIN_1,
+            session=TradeSessionFilter.INTRADAY,
+            fetched_bars=241,
+            total_cached_bars=241,
+            api_calls=1,
+            cache_hit_only=False,
+            new_quota_consumed=False,
+            source="longbridge",
+        )
+
+    def _cn_day(attempt: int, _source: DataSource) -> SyncReport:
+        if attempt < 3:
+            raise RuntimeError(
+                "OpenApiException: error sending request for url "
+                "(https://openapi.longbridge.com/quote/history-candlesticks): client error (Connect)"
+            )
+        state["network_up"] = True
+        return SyncReport(
+            symbol="600519.SH",
+            period=Period.DAY,
+            session=TradeSessionFilter.INTRADAY,
+            fetched_bars=15,
+            total_cached_bars=500,
+            api_calls=1,
+            cache_hit_only=False,
+            new_quota_consumed=False,
+            source="longbridge",
+        )
+
+    fake_sync = _OutageThenRecoverSync(
+        {
+            ("600519.SH", "1m"): _cn_1m,
+            ("600519.SH", "day"): _cn_day,
+        }
+    )
+    ops_svc = OpsService(
+        settings=settings,
+        auth_service=auth_svc,
+        state_db=state_db,
+        store=store,
+        ops_db=ops_db,
+        data_sync_service=fake_sync,  # type: ignore[arg-type]
+        lark_notifier=fake_lark,  # type: ignore[arg-type]
+        sleep_fn=_noop_sleep,
+    )
+
+    res = asyncio.run(
+        ops_svc.run_daily_sync(
+            markets={Market.CN, Market.HK},
+            periods=(Period.MIN_1, Period.DAY),
+            source=DataSource.LONGBRIDGE,
+            max_retries=5,
+            trigger_source="launchd",
+            alert_on_failure=True,
+        )
+    )
+
+    assert res["status"] == "ok"
+    assert res["ok"] is True
+    assert res["total_items"] == 4
+    assert res["succeeded_items"] == 4
+    assert res["failed_count"] == 0
+    assert res["tail_recovered"] == 1
+    assert res["static_info_tail_recovered"] is True
+    assert res["alert_sent"] is False
+    assert fake_lark.sent_cards == []
+    # static_info: 6 failed main attempts + 1 successful tail attempt = 7
+    assert state["static_calls"] == 7
+    # 600519.SH 1m: 6 failed main attempts + 1 successful tail attempt = 7
+    assert fake_sync.calls[("600519.SH", "1m")] == 7
+    # No residual error rows written to cairn_ops.sqlite since both healed in-run
+    assert ops_db.list_api_errors(source="ops_sync") == []
+    assert "尾轮恢复 1 项" in res["summary"]
+
+
+def test_ops_daily_sync_skips_tail_recovery_when_all_items_fail(tmp_path: Path) -> None:
+    """When connectivity never recovers (0 subsequent successes), skip tail pass to avoid wasted retries."""
+    settings, state_db, store, ops_db, auth_svc = _make_ops_env(tmp_path)
+    connect_err = RuntimeError("client error (Connect)")
+    fake_sync = _FakeDataSyncService(
+        {
+            ("600519.SH", "1m"): connect_err,
+            ("600519.SH", "day"): connect_err,
+            ("700.HK", "1m"): connect_err,
+            ("700.HK", "day"): connect_err,
+        }
+    )
+    ops_svc = OpsService(
+        settings=settings,
+        auth_service=auth_svc,
+        state_db=state_db,
+        store=store,
+        ops_db=ops_db,
+        data_sync_service=fake_sync,  # type: ignore[arg-type]
+        sleep_fn=_noop_sleep,
+    )
+
+    res = asyncio.run(
+        ops_svc.run_daily_sync(
+            markets={Market.CN, Market.HK},
+            periods=(Period.MIN_1, Period.DAY),
+            source=DataSource.LONGBRIDGE,
+            max_retries=2,
+            trigger_source="launchd",
+            alert_on_failure=False,
+        )
+    )
+
+    assert res["status"] == "failed"
+    assert res["succeeded_items"] == 0
+    assert res["failed_count"] == 4
+    assert res["tail_recovered"] == 0
+    # Each item tried exactly 1 + 2 = 3 times (NO extra tail pass!)
+    assert all(v == 3 for v in fake_sync.calls.values())
+    errs = ops_db.list_api_errors(source="ops_sync")
+    assert len(errs) == 4
+    assert all(e["context"]["tail_recovery_attempted"] is False for e in errs)
+
+
+def test_ops_gap_repair_tail_recovery_heals_early_outage_cluster(tmp_path: Path) -> None:
+    """If an early gap cluster exhausts retries during a transient outage and later clusters succeed, tail pass heals it."""
+    settings, state_db, store, ops_db, auth_svc = _make_ops_env(tmp_path)
+    day1 = (datetime.now(timezone.utc) - timedelta(days=3)).astimezone(MARKET_TIMEZONES[Market.CN]).date()
+    day2 = (datetime.now(timezone.utc) - timedelta(days=2)).astimezone(MARKET_TIMEZONES[Market.CN]).date()
+    store.save_bars(_make_cn_day_bars("600519.SH", day1.year, day1.month, day1.day, skip_hm={(10, 15)}), session=TradeSessionFilter.INTRADAY)
+    store.save_bars(_make_cn_day_bars("600519.SH", day2.year, day2.month, day2.day, skip_hm={(10, 16)}), session=TradeSessionFilter.INTRADAY)
+
+    state = {"network_up": False, "calls": {day1.isoformat(): 0, day2.isoformat(): 0}}
+
+    class _FlakyGapDataSync(DataSyncService):
+        async def repair_symbol_day_gaps(
+            self,
+            *,
+            symbol: str,
+            gaps,
+            allow_interactive_oauth: bool = False,
+        ) -> dict[str, Any]:
+            td = gaps[0].trade_date
+            state["calls"][td] = state["calls"].get(td, 0) + 1
+            if td == day1.isoformat() and not state["network_up"]:
+                raise RuntimeError("client error (Connect)")
+            if td == day2.isoformat():
+                state["network_up"] = True
+            return {
+                "symbol": symbol,
+                "trade_date": td,
+                "api_calls": 1,
+                "bars_added": 1,
+                "repaired_gaps": len(gaps),
+                "verified_empty_gaps": 0,
+            }
+
+    data_sync_svc = _FlakyGapDataSync(
+        auth_service=auth_svc,
+        state_db=state_db,
+        store=store,
+        ops_db=ops_db,
+        universe_path=settings.universe_file,
+    )
+    ops_svc = OpsService(
+        settings=settings,
+        auth_service=auth_svc,
+        state_db=state_db,
+        store=store,
+        ops_db=ops_db,
+        data_sync_service=data_sync_svc,
+        sleep_fn=_noop_sleep,
+    )
+
+    res = asyncio.run(
+        ops_svc.run_gap_repair(
+            symbols=["600519.SH"],
+            lookback_days=7,
+            max_retries=2,
+            trigger_source="launchd",
+            alert_on_failure=False,
+        )
+    )
+
+    assert res["status"] == "ok"
+    assert res["ok"] is True
+    assert res["clusters_total"] == 2
+    assert res["clusters_succeeded"] == 2
+    assert res["tail_recovered"] == 1
+    assert res["failed_count"] == 0
+    assert state["calls"][day1.isoformat()] == 4  # 3 failed main attempts + 1 successful tail attempt
+    assert state["calls"][day2.isoformat()] == 1
+    assert ops_db.list_api_errors(source="ops_gap_repair") == []
+
+
+def test_ops_precheck_treats_isolated_connect_error_as_transient(tmp_path: Path, monkeypatch) -> None:
+    from typer.testing import CliRunner
+
+    from cairn.cli.main import app as cli_app
+
+    monkeypatch.setenv("CAIRN_HOME", str(tmp_path))
+    ops_db = OpsLogDatabase(tmp_path / "data" / "cairn_ops.sqlite")
+
+    class _HealthyMgr:
+        def get_launchd_status(self):
+            return {"loaded": True, "pid": 1234}
+
+        def status(self, *, clean_stale: bool = False):
+            return type("St", (), {"running": True, "state": None})()
+
+    monkeypatch.setattr("cairn.cli.main._build_daemon_manager", lambda settings=None: (settings, _HealthyMgr()))
+    monkeypatch.setattr(
+        "cairn.cli.main.probe_local_cairn_web",
+        lambda host="127.0.0.1", port=8787: {"url": "http://127.0.0.1:8787"},
+    )
+
+    runner = CliRunner()
+    # 1) Single isolated client error (Connect) without a failed job -> exit 1 (skip)
+    ops_db.record_api_error(
+        source="ops_sync",
+        endpoint="longbridge:static_info",
+        error_type="OpenApiException",
+        message="OpenApiException: error sending request for url (https://openapi.longbridge.com/quote/static-info): client error (Connect)",
+    )
+    res_skip = runner.invoke(cli_app, ["ops", "precheck", "--hours", "24", "--min-repeat", "3"])
+    assert res_skip.exit_code == 1, res_skip.output
+
+    # 2) Repeated 3 times -> exit 0 (trigger)
+    for _ in range(2):
+        ops_db.record_api_error(
+            source="ops_sync",
+            endpoint="longbridge:static_info",
+            error_type="OpenApiException",
+            message="OpenApiException: error sending request for url (https://openapi.longbridge.com/quote/static-info): client error (Connect)",
+        )
+    res_trigger = runner.invoke(cli_app, ["ops", "precheck", "--hours", "24", "--min-repeat", "3"])
+    assert res_trigger.exit_code == 0, res_trigger.output
+    assert "ANOMALY_DETECTED" in res_trigger.output
 
 
 
