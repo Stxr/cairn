@@ -72,6 +72,7 @@ from cairn.web.schemas import (
     ChannelToggleRequest,
     ConnectionPrefsRequest,
     FeishuChannelConfigRequest,
+    FeishuTargetUpsertRequest,
     GlobalFavoritesUpdateRequest,
     GridSearchRequest,
     Jin10ConfigUpdateRequest,
@@ -859,6 +860,7 @@ def create_app(
             },
             "watchlist": watchlist,
             "channels": runtime_mgr.list_channels_status(),
+            "feishu_targets": runtime_mgr.list_feishu_targets(),
             "strategies": runtime_mgr.list_monitor_strategies(),
             "macro_signal": macro_signal_svc.get_status(),
             "summary": sig_summary,
@@ -3382,7 +3384,11 @@ def create_app(
     @app.post("/api/monitor/notify-test")
     async def monitor_notify_test(req: NotifyTestRequest) -> dict[str, Any]:
         try:
-            return await runtime_mgr.send_test_signal(symbol=req.symbol, channels=req.channels)
+            return await runtime_mgr.send_test_signal(
+                symbol=req.symbol,
+                channels=req.channels,
+                feishu_target=req.feishu_target,
+            )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -3409,7 +3415,55 @@ def create_app(
             domain=req.domain,
         )
         runtime_mgr.refresh_live_dispatcher()
-        return {"channels": runtime_mgr.list_channels_status()}
+        return {
+            "channels": runtime_mgr.list_channels_status(),
+            "targets": runtime_mgr.list_feishu_targets(),
+        }
+
+    @app.get("/api/channels/feishu/targets")
+    async def list_feishu_targets() -> dict[str, Any]:
+        return {"targets": runtime_mgr.list_feishu_targets()}
+
+    @app.post("/api/channels/feishu/targets")
+    async def upsert_feishu_target(req: FeishuTargetUpsertRequest) -> dict[str, Any]:
+        try:
+            targets = runtime_mgr.upsert_feishu_target(
+                receive_id=req.receive_id,
+                name=req.name,
+                receive_id_type=req.receive_id_type,
+                enabled=req.enabled,
+                strategies=req.strategies,
+                receive_all=req.receive_all,
+                receive_ops_alerts=req.receive_ops_alerts,
+            )
+            return {
+                "targets": targets,
+                "channels": runtime_mgr.list_channels_status(),
+            }
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.delete("/api/channels/feishu/targets/{receive_id}")
+    async def delete_feishu_target(receive_id: str) -> dict[str, Any]:
+        deleted, targets = runtime_mgr.delete_feishu_target(receive_id)
+        if not deleted:
+            raise HTTPException(status_code=404, detail=f"未找到飞书推送目标 '{receive_id}'")
+        return {
+            "deleted": True,
+            "receive_id": receive_id,
+            "targets": targets,
+            "channels": runtime_mgr.list_channels_status(),
+        }
+
+    @app.get("/api/channels/feishu/chats")
+    async def discover_feishu_chats() -> dict[str, Any]:
+        try:
+            chats = await runtime_mgr.discover_feishu_chats()
+            return {"chats": chats}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
 
     # --- Dynamic Monitor Strategies (SQLite CRUD) ---
 
@@ -3429,11 +3483,13 @@ def create_app(
                 params=req.params,
                 channels=req.channels,
                 buy_only=req.buy_only,
+                feishu_targets=req.feishu_targets,
             )
             monitor_sync = await runtime_mgr.sync_monitor_if_running()
             return {
                 "strategy": saved,
                 "strategies": runtime_mgr.list_monitor_strategies(),
+                "feishu_targets": runtime_mgr.list_feishu_targets(),
                 "runtime": runtime_mgr.get_status(),
                 "monitor_sync": monitor_sync,
             }

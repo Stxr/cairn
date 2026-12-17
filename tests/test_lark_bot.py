@@ -27,7 +27,14 @@ from cairn.notify.cards import (
     build_sync_card,
 )
 from cairn.notify.dispatcher import BaseNotifier, SignalDispatcher
-from cairn.notify.lark_bot import LarkAppNotifier, LarkCommandRouter, infer_receive_id_type
+from cairn.notify.lark_bot import (
+    FeishuTarget,
+    LarkAppNotifier,
+    LarkCommandRouter,
+    infer_receive_id_type,
+    merge_feishu_targets,
+    parse_receive_ids,
+)
 from cairn.notify.slash_commands import (
     CAIRN_SLASH_COMMANDS,
     LarkSlashCommandManager,
@@ -591,4 +598,421 @@ def test_cli_bot_subcommands_help() -> None:
     assert res.exit_code == 0
     assert "sync-commands" in res.output
     assert "list-commands" in res.output
+    assert "chats" in res.output
+    assert "targets" in res.output
+    assert "set-target" in res.output
+    assert "rm-target" in res.output
     assert "--duration" in res.output
+
+
+def test_parse_receive_ids_and_merge_feishu_targets() -> None:
+    assert parse_receive_ids("") == []
+    assert parse_receive_ids("ou_a, oc_b，oc_c; ou_a\noc_b ") == ["ou_a", "oc_b", "oc_c"]
+    assert parse_receive_ids(["ou_a", "oc_b, oc_c", "ou_a"]) == ["ou_a", "oc_b", "oc_c"]
+
+    merged = merge_feishu_targets(
+        "ou_owner",
+        [
+            {
+                "receive_id": "oc_grp1",
+                "name": "宏观黄金群",
+                "receive_id_type": "chat_id",
+                "enabled": True,
+                "strategies": ["macro_all_weather_custom", "gold_macro_gld_d1"],
+                "receive_all": False,
+                "receive_ops_alerts": False,
+            },
+            {
+                "receive_id": "oc_grp2",
+                "name": "黄金专群",
+                "receive_id_type": "auto",
+                "enabled": True,
+                "strategies": ["gold_macro_gld_d1"],
+                "receive_all": False,
+                "receive_ops_alerts": False,
+            },
+        ],
+    )
+    assert [t.receive_id for t in merged] == ["ou_owner", "oc_grp1", "oc_grp2"]
+    assert merged[0].is_default is True and merged[0].receive_all is True and merged[0].receive_ops_alerts is True
+    assert merged[1].is_default is False and merged[1].receive_all is False and merged[1].receive_ops_alerts is False
+    assert merged[1].strategies == ("macro_all_weather_custom", "gold_macro_gld_d1")
+    assert merged[2].strategies == ("gold_macro_gld_d1",)
+
+
+async def test_lark_app_notifier_multi_group_strategy_routing_and_unique_uuids() -> None:
+    from cairn.notify.channel import NotificationKind, NotificationMessage
+
+    class _CapturingMessageService:
+        def __init__(self, fail_ids: set[str] | None = None) -> None:
+            self.fail_ids = set(fail_ids or set())
+            self.sent: list[dict[str, str]] = []
+
+        async def acreate(self, req: object) -> object:
+            rid = str(getattr(getattr(req, "request_body", None), "receive_id", ""))
+            rid_type = str(getattr(req, "receive_id_type", ""))
+            uid = str(getattr(getattr(req, "request_body", None), "uuid", "") or "")
+            self.sent.append({"receive_id": rid, "receive_id_type": rid_type, "uuid": uid})
+            if rid in self.fail_ids:
+                return SimpleNamespace(success=lambda: False, code=230002, msg="Bot not in chat")
+            return SimpleNamespace(success=lambda: True, code=0, msg="ok")
+
+    targets = [
+        FeishuTarget(
+            receive_id="ou_owner",
+            name="默认私聊",
+            enabled=True,
+            receive_all=True,
+            receive_ops_alerts=True,
+            is_default=True,
+        ),
+        FeishuTarget(
+            receive_id="oc_group_macro",
+            name="宏观黄金群",
+            enabled=True,
+            strategies=("macro_all_weather_custom", "gold_macro_gld_d1"),
+            receive_all=False,
+            receive_ops_alerts=False,
+            is_default=False,
+        ),
+        FeishuTarget(
+            receive_id="oc_group_gold",
+            name="仅黄金群",
+            enabled=True,
+            strategies=("gold_macro_gld_d1",),
+            receive_all=False,
+            receive_ops_alerts=False,
+            is_default=False,
+        ),
+    ]
+
+    svc = _CapturingMessageService()
+    notifier = LarkAppNotifier(
+        app_id="cli_test",
+        app_secret="sec_test",
+        client=SimpleNamespace(im=SimpleNamespace(v1=SimpleNamespace(message=svc))),
+        targets=targets,
+        max_retries=0,
+    )
+
+    # 1. `macro_all_weather_custom` -> hits DM + oc_group_macro (NOT oc_group_gold), with distinct UUIDs & inferred types
+    sig_cyb = _sample_signal("159915.SZ")
+    msg_cyb = NotificationMessage.from_signal(
+        sig_cyb,
+        kind=NotificationKind.SIGNAL,
+        metadata={"strategy_instance": "macro_all_weather_custom", "strategy_type": "macro_all_weather"},
+    )
+    assert await notifier.send_message(msg_cyb) is True
+    assert [(x["receive_id"], x["receive_id_type"]) for x in svc.sent] == [
+        ("ou_owner", "open_id"),
+        ("oc_group_macro", "chat_id"),
+    ]
+    assert len({x["uuid"] for x in svc.sent}) == 2  # Distinct UUIDs prevent Feishu cross-group dedup!
+
+    # 2. `gold_macro_gld_d1` -> hits DM + oc_group_macro + oc_group_gold
+    svc.sent.clear()
+    sig_gold = _sample_signal("GLD.US")
+    msg_gold = NotificationMessage.from_signal(
+        sig_gold,
+        kind=NotificationKind.SIGNAL,
+        metadata={"strategy_instance": "gold_macro_gld_d1", "strategy_type": "gold_macro_all_weather"},
+    )
+    assert await notifier.send_message(msg_gold) is True
+    assert [x["receive_id"] for x in svc.sent] == ["ou_owner", "oc_group_macro", "oc_group_gold"]
+    assert len({x["uuid"] for x in svc.sent}) == 3
+
+    # 3. Unsubscribed short-term strategy -> hits DM ONLY
+    svc.sent.clear()
+    sig_st = _sample_signal("7709.HK")
+    msg_st = NotificationMessage.from_signal(
+        sig_st,
+        kind=NotificationKind.SIGNAL,
+        metadata={"strategy_instance": "st_hk2x_fast_trend_d1", "strategy_type": "fast_trend_guard"},
+    )
+    assert await notifier.send_message(msg_st) is True
+    assert [x["receive_id"] for x in svc.sent] == ["ou_owner"]
+
+    # 4. Generic TEST & Ops Alert -> hit DM ONLY (do not spam topic groups)
+    svc.sent.clear()
+    msg_test = NotificationMessage.from_signal(sig_cyb, kind=NotificationKind.TEST)
+    assert await notifier.send_message(msg_test) is True
+    assert [x["receive_id"] for x in svc.sent] == ["ou_owner"]
+
+    svc.sent.clear()
+    assert await notifier.send_card({"schema": "2.0"}, ops_alert=True) is True
+    assert [x["receive_id"] for x in svc.sent] == ["ou_owner"]
+
+    # 5. Targeted TEST -> hits ONLY the explicitly requested group
+    svc.sent.clear()
+    msg_target_test = NotificationMessage.from_signal(
+        sig_cyb,
+        kind=NotificationKind.TEST,
+        metadata={"feishu_target_ids": ["oc_group_gold"]},
+    )
+    assert await notifier.send_message(msg_target_test) is True
+    assert [(x["receive_id"], x["receive_id_type"]) for x in svc.sent] == [("oc_group_gold", "chat_id")]
+
+    # 6. Partial failure: DM succeeds while group fails -> both attempted, last_results & last_error preserved
+    fail_svc = _CapturingMessageService(fail_ids={"oc_group_macro"})
+    fail_notifier = LarkAppNotifier(
+        app_id="cli_test",
+        app_secret="sec_test",
+        client=SimpleNamespace(im=SimpleNamespace(v1=SimpleNamespace(message=fail_svc))),
+        targets=targets,
+        max_retries=0,
+    )
+    assert await fail_notifier.send_message(msg_cyb) is False
+    assert fail_notifier.last_results == {"ou_owner": True, "oc_group_macro": False}
+    assert "oc_group_macro" in fail_notifier.last_error
+    assert "230002" in fail_notifier.last_error
+
+    # 7. Zero matching targets in SignalDispatcher -> skipped cleanly without error
+    group_only_notifier = LarkAppNotifier(
+        app_id="cli_test",
+        app_secret="sec_test",
+        client=SimpleNamespace(im=SimpleNamespace(v1=SimpleNamespace(message=svc))),
+        targets=[targets[2]],  # only gold_macro_gld_d1
+        max_retries=0,
+    )
+    svc.sent.clear()
+    dispatcher = SignalDispatcher(notifiers=[group_only_notifier], cooldown_seconds=0)
+    outcomes = await dispatcher.dispatch_message(msg_st, force=True)
+    assert outcomes == {}
+    assert dispatcher.last_errors == {}
+    assert svc.sent == []
+
+
+async def test_lark_app_notifier_list_bot_chats_pagination() -> None:
+    class _FakeChatService:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def alist(self, req: object) -> object:
+            self.calls += 1
+            if self.calls == 1:
+                return SimpleNamespace(
+                    success=lambda: True,
+                    code=0,
+                    msg="ok",
+                    data=SimpleNamespace(
+                        items=[SimpleNamespace(chat_id="oc_grp_a", name="群A", chat_status="normal")],
+                        has_more=True,
+                        page_token="tok2",
+                    ),
+                )
+            return SimpleNamespace(
+                success=lambda: True,
+                code=0,
+                msg="ok",
+                data=SimpleNamespace(
+                    items=[SimpleNamespace(chat_id="oc_grp_b", name="群B", chat_status="normal")],
+                    has_more=False,
+                    page_token="",
+                ),
+            )
+
+    chat_svc = _FakeChatService()
+    notifier = LarkAppNotifier(
+        app_id="cli_test",
+        app_secret="sec_test",
+        receive_id="ou_owner",
+        client=SimpleNamespace(im=SimpleNamespace(v1=SimpleNamespace(chat=chat_svc))),
+    )
+    chats = await notifier.list_bot_chats()
+    assert chats == [
+        {"chat_id": "oc_grp_a", "name": "群A", "chat_status": "normal"},
+        {"chat_id": "oc_grp_b", "name": "群B", "chat_status": "normal"},
+    ]
+    assert chat_svc.calls == 2
+
+
+def test_feishu_targets_sqlite_and_web_api(tmp_path: Path) -> None:
+    from fastapi.testclient import TestClient
+    from cairn.core.config import CairnSettings
+    from cairn.web.app import create_app
+
+    cfg = CairnSettings(
+        CAIRN_HOME=tmp_path,
+        CAIRN_FEISHU_APP_ID="cli_test_app",
+        CAIRN_FEISHU_APP_SECRET="sec_should_never_leak",
+        CAIRN_FEISHU_RECEIVE_ID="ou_default_me",
+        CAIRN_FEISHU_WS_ENABLED=False,
+    )
+    uni_path = tmp_path / "universe.yaml"
+    uni_path.write_text("markets:\n  CN:\n    symbols:\n      - symbol: 159915.SZ\n", encoding="utf-8")
+    strat_path = tmp_path / "strategies.yaml"
+    strat_path.write_text("strategies: []\n", encoding="utf-8")
+
+    app = create_app(settings=cfg, universe_path=uni_path, strategies_path=strat_path)
+    client = TestClient(app)
+
+    # Initial GET returns implicit default target from .env
+    r0 = client.get("/api/channels/feishu/targets")
+    assert r0.status_code == 200
+    t0 = r0.json()["targets"]
+    assert len(t0) == 1
+    assert t0[0]["receive_id"] == "ou_default_me"
+    assert t0[0]["is_default"] is True
+    assert t0[0]["receive_all"] is True
+
+    # Add two scoped group targets
+    for cid, cname in [("oc_grp_1", "策略群一"), ("oc_grp_2", "策略群二")]:
+        r_add = client.post(
+            "/api/channels/feishu/targets",
+            json={
+                "receive_id": cid,
+                "name": cname,
+                "enabled": True,
+                "strategies": ["macro_all_weather_custom", "gold_macro_gld_d1"],
+                "receive_all": False,
+                "receive_ops_alerts": False,
+            },
+        )
+        assert r_add.status_code == 200
+        assert "sec_should_never_leak" not in r_add.text
+
+    r1 = client.get("/api/channels/feishu/targets")
+    assert [t["receive_id"] for t in r1.json()["targets"]] == ["ou_default_me", "oc_grp_1", "oc_grp_2"]
+
+    # Upserting a strategy with `feishu_targets=["oc_grp_1"]` syncs ONLY non-receive_all targets
+    r_st = client.post(
+        "/api/monitor/strategies",
+        json={
+            "name": "gold_macro_gld_d1",
+            "type": "gold_macro_all_weather",
+            "enabled": True,
+            "period": "day",
+            "symbols": ["GLD.US"],
+            "params": {},
+            "channels": ["feishu", "weixin"],
+            "buy_only": False,
+            "feishu_targets": ["oc_grp_1"],
+        },
+    )
+    assert r_st.status_code == 200
+    by_id = {t["receive_id"]: t for t in r_st.json()["feishu_targets"]}
+    assert "gold_macro_gld_d1" in by_id["oc_grp_1"]["strategies"]
+    assert "gold_macro_gld_d1" not in by_id["oc_grp_2"]["strategies"]
+    assert "macro_all_weather_custom" in by_id["oc_grp_2"]["strategies"]
+    assert by_id["ou_default_me"]["receive_all"] is True
+
+    # Delete oc_grp_2
+    r_del = client.delete("/api/channels/feishu/targets/oc_grp_2")
+    assert r_del.status_code == 200
+    assert [t["receive_id"] for t in r_del.json()["targets"]] == ["ou_default_me", "oc_grp_1"]
+
+
+async def test_ops_alert_and_macro_signal_respect_feishu_group_routing(tmp_path: Path) -> None:
+    from cairn.core.config import CairnSettings
+    from cairn.data.ops_log import OpsLogDatabase
+    from cairn.notify.channel import NotificationKind, NotificationMessage
+    from cairn.service.auth_service import AuthService
+    from cairn.service.ops_service import OpsService
+    from cairn.service.runtime_manager import RuntimeManager
+
+    cfg = CairnSettings(
+        CAIRN_HOME=tmp_path,
+        CAIRN_FEISHU_APP_ID="cli_test",
+        CAIRN_FEISHU_APP_SECRET="sec_test",
+        CAIRN_FEISHU_RECEIVE_ID="ou_owner_dm",
+        CAIRN_FEISHU_WS_ENABLED=False,
+        CAIRN_NOTIFY_CONSOLE=False,
+        CAIRN_NOTIFY_MACOS=False,
+        CAIRN_WEIXIN_ENABLED=False,
+    )
+    db = StateDatabase(cfg.cairn_data_dir / "cairn_state.sqlite")
+    store = MarketDataStore(cfg.cairn_data_dir, db)
+    uni_path = tmp_path / "universe.yaml"
+    uni_path.write_text("markets: {}\n", encoding="utf-8")
+    strat_path = tmp_path / "strategies.yaml"
+    strat_path.write_text("strategies: []\n", encoding="utf-8")
+
+    # Configure two groups that ONLY subscribe to macro_all_weather_custom & gold_macro_gld_d1
+    db.upsert_feishu_target(
+        receive_id="oc_group_a",
+        name="群A",
+        enabled=True,
+        strategies=["macro_all_weather_custom", "gold_macro_gld_d1"],
+        receive_all=False,
+        receive_ops_alerts=False,
+    )
+    db.upsert_feishu_target(
+        receive_id="oc_group_b",
+        name="群B",
+        enabled=True,
+        strategies=["macro_all_weather_custom", "gold_macro_gld_d1"],
+        receive_all=False,
+        receive_ops_alerts=False,
+    )
+
+    sent_ids: list[str] = []
+
+    class _RecMsgSvc:
+        async def acreate(self, req: object) -> object:
+            sent_ids.append(str(getattr(getattr(req, "request_body", None), "receive_id", "")))
+            return SimpleNamespace(success=lambda: True, code=0, msg="ok")
+
+    fake_client = SimpleNamespace(im=SimpleNamespace(v1=SimpleNamespace(message=_RecMsgSvc())))
+
+    # 1. RuntimeManager dispatcher routes subscribed vs unsubscribed strategy signals
+    auth_svc = AuthService(settings=cfg, state_db=db, store=store, env_path=cfg.env_file_path)
+    rt_mgr = RuntimeManager(
+        auth_service=auth_svc,
+        state_db=db,
+        store=store,
+        universe_path=uni_path,
+        strategies_path=strat_path,
+    )
+    dispatcher = rt_mgr.build_dispatcher()
+    lark_ch = next(n for n in dispatcher.notifiers if isinstance(n, LarkAppNotifier))
+    lark_ch._client = fake_client
+
+    # Subscribed strategy -> DM + Group A + Group B
+    await dispatcher.dispatch_message(
+        NotificationMessage.from_signal(
+            _sample_signal("159915.SZ"),
+            kind=NotificationKind.SIGNAL,
+            metadata={"strategy_instance": "macro_all_weather_custom", "strategy_type": "macro_all_weather"},
+        ),
+        force=True,
+    )
+    assert sent_ids == ["ou_owner_dm", "oc_group_a", "oc_group_b"]
+
+    # Unsubscribed strategy (e.g. etf_flow_regime or fast_trend_guard) -> DM ONLY
+    sent_ids.clear()
+    await dispatcher.dispatch_message(
+        NotificationMessage.from_signal(
+            _sample_signal("7709.HK"),
+            kind=NotificationKind.SIGNAL,
+            metadata={"strategy_instance": "st_hk2x_fast_trend_d1", "strategy_type": "fast_trend_guard"},
+        ),
+        force=True,
+    )
+    assert sent_ids == ["ou_owner_dm"]
+
+    # 2. OpsService ops alert -> DM ONLY (never spams topic groups)
+    sent_ids.clear()
+    ops_svc = OpsService(
+        settings=cfg,
+        auth_service=auth_svc,
+        state_db=db,
+        store=store,
+        ops_db=OpsLogDatabase(cfg.cairn_data_dir / "cairn_ops.sqlite"),
+        platform_name="linux",
+    )
+    real_builder = ops_svc._build_lark_notifier
+
+    def _patched_builder() -> LarkAppNotifier | None:
+        n = real_builder()
+        if n is not None:
+            n._client = fake_client
+        return n
+
+    ops_svc._build_lark_notifier = _patched_builder  # type: ignore[method-assign]
+    outcomes = await ops_svc.send_ops_alert(
+        title="测试运维告警",
+        job_name="daily-sync-apac",
+        summary="不应推送至业务策略群",
+    )
+    assert outcomes["feishu_app"] is True
+    assert sent_ids == ["ou_owner_dm"]

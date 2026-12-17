@@ -42,7 +42,15 @@ from cairn.notify.dispatcher import (
     MacOSNotifier,
     SignalDispatcher,
 )
-from cairn.notify.lark_bot import LarkAppNotifier, LarkCommandRouter, LarkWsBot
+from cairn.notify.lark_bot import (
+    FeishuTarget,
+    LarkAppNotifier,
+    LarkCommandRouter,
+    LarkWsBot,
+    infer_receive_id_type,
+    merge_feishu_targets,
+    parse_receive_ids,
+)
 from cairn.notify.weixin_bot import (
     WeixinBotManager,
     WeixinNotifier,
@@ -226,15 +234,94 @@ class RuntimeManager:
 
     # --- Shared Notifier & Dispatcher Builders ---
 
+    @staticmethod
+    def _mask_feishu_id(val: str) -> str:
+        s = val.strip()
+        return (s[:6] + "***" + s[-4:]) if len(s) > 10 else s
+
+    def _resolve_feishu_targets(self) -> list[FeishuTarget]:
+        s = self.auth_service.settings
+        return merge_feishu_targets(
+            s.cairn_feishu_receive_id,
+            self.state_db.list_feishu_targets(),
+            default_receive_id_type=s.cairn_feishu_receive_id_type,
+        )
+
+    def list_feishu_targets(self) -> list[dict[str, Any]]:
+        targets = self._resolve_feishu_targets()
+        return [
+            {
+                "receive_id": t.receive_id,
+                "receive_id_hint": self._mask_feishu_id(t.receive_id),
+                "name": t.name,
+                "receive_id_type": infer_receive_id_type(t.receive_id, t.receive_id_type),
+                "enabled": t.enabled,
+                "strategies": list(t.strategies),
+                "receive_all": t.receive_all,
+                "receive_ops_alerts": t.receive_ops_alerts,
+                "is_default": t.is_default,
+            }
+            for t in targets
+        ]
+
+    def upsert_feishu_target(
+        self,
+        *,
+        receive_id: str,
+        name: str = "",
+        receive_id_type: str = "auto",
+        enabled: bool = True,
+        strategies: list[str] | None = None,
+        receive_all: bool = False,
+        receive_ops_alerts: bool = False,
+    ) -> list[dict[str, Any]]:
+        self.state_db.upsert_feishu_target(
+            receive_id=receive_id,
+            name=name,
+            receive_id_type=receive_id_type,
+            enabled=enabled,
+            strategies=strategies,
+            receive_all=receive_all,
+            receive_ops_alerts=receive_ops_alerts,
+        )
+        self.refresh_live_dispatcher()
+        return self.list_feishu_targets()
+
+    def delete_feishu_target(self, receive_id: str) -> tuple[bool, list[dict[str, Any]]]:
+        deleted = self.state_db.delete_feishu_target(receive_id)
+        if deleted:
+            self.refresh_live_dispatcher()
+        return deleted, self.list_feishu_targets()
+
+    async def discover_feishu_chats(self) -> list[dict[str, Any]]:
+        lark_app = self.build_lark_app_notifier()
+        if lark_app is None:
+            raise ValueError(
+                "未配置飞书自建应用凭证（CAIRN_FEISHU_APP_ID / CAIRN_FEISHU_APP_SECRET）。"
+            )
+        chats = await lark_app.list_bot_chats()
+        configured_ids = {t.receive_id for t in self._resolve_feishu_targets()}
+        return [
+            {
+                "chat_id": c["chat_id"],
+                "name": c["name"],
+                "chat_status": c["chat_status"],
+                "already_configured": c["chat_id"] in configured_ids,
+            }
+            for c in chats
+        ]
+
     def build_lark_app_notifier(self) -> LarkAppNotifier | None:
         s = self.auth_service.settings
         if s.cairn_feishu_app_id.strip() and s.cairn_feishu_app_secret.strip():
+            targets = self._resolve_feishu_targets()
             return LarkAppNotifier(
                 app_id=s.cairn_feishu_app_id,
                 app_secret=s.cairn_feishu_app_secret,
                 receive_id=s.cairn_feishu_receive_id,
                 receive_id_type=s.cairn_feishu_receive_id_type,
                 domain=s.cairn_feishu_domain,
+                targets=targets,
             )
         return None
 
@@ -331,13 +418,31 @@ class RuntimeManager:
 
         s = self.auth_service.settings
         wx = self.weixin_bot.get_status()
-        feishu_app_ok = bool(s.cairn_feishu_app_id.strip() and s.cairn_feishu_app_secret.strip() and s.cairn_feishu_receive_id.strip())
+        feishu_targets = self.list_feishu_targets()
+        enabled_targets = [t for t in feishu_targets if t["enabled"]]
+        feishu_app_creds_ok = bool(s.cairn_feishu_app_id.strip() and s.cairn_feishu_app_secret.strip())
+        feishu_app_ok = bool(feishu_app_creds_ok and enabled_targets)
         feishu_webhook_ok = bool(s.cairn_feishu_webhook_url.strip())
         feishu_ready = feishu_app_ok or feishu_webhook_ok
         app_id_raw = s.cairn_feishu_app_id.strip()
-        app_id_hint = (app_id_raw[:6] + "***" + app_id_raw[-4:]) if len(app_id_raw) > 10 else app_id_raw
-        recv_raw = s.cairn_feishu_receive_id.strip()
-        recv_hint = (recv_raw[:6] + "***" + recv_raw[-4:]) if len(recv_raw) > 10 else recv_raw
+        app_id_hint = self._mask_feishu_id(app_id_raw)
+        recv_hints = [str(t["receive_id_hint"]) for t in enabled_targets]
+        recv_hint = ", ".join(recv_hints)
+        if feishu_app_ok:
+            if len(enabled_targets) == 1:
+                t0 = enabled_targets[0]
+                t0_label = t0["name"] or t0["receive_id_hint"]
+                feishu_summary = f"自建应用 {app_id_hint} · 接收目标 {t0_label}"
+            else:
+                labels = [str(t["name"] or t["receive_id_hint"]) for t in enabled_targets[:3]]
+                extra = f" 等{len(enabled_targets)}个" if len(enabled_targets) > 3 else ""
+                feishu_summary = f"自建应用 {app_id_hint} · {len(enabled_targets)} 个目标 ({'、'.join(labels)}{extra})"
+        elif feishu_webhook_ok:
+            feishu_summary = "自定义群 Webhook"
+        elif feishu_app_creds_ok:
+            feishu_summary = f"自建应用 {app_id_hint} · 未启用任何接收目标"
+        else:
+            feishu_summary = "未配置飞书应用凭证"
 
         return [
             {
@@ -346,15 +451,14 @@ class RuntimeManager:
                 "enabled": self.is_channel_enabled("feishu"),
                 "ready": feishu_ready,
                 "render_format": "飞书 Card 2.0 交互卡片",
-                "summary": (
-                    f"自建应用 {app_id_hint} · 接收人 {recv_hint}"
-                    if feishu_app_ok
-                    else ("自定义群 Webhook" if feishu_webhook_ok else "未配置飞书应用凭证")
-                ),
+                "summary": feishu_summary,
                 "detail": {
-                    "app_configured": bool(s.cairn_feishu_app_id.strip() and s.cairn_feishu_app_secret.strip()),
+                    "app_configured": feishu_app_creds_ok,
                     "app_id_hint": app_id_hint,
                     "receive_id_hint": recv_hint,
+                    "receive_id_hints": recv_hints,
+                    "receive_count": len(enabled_targets),
+                    "targets": feishu_targets,
                     "domain": s.cairn_feishu_domain,
                     "ws_running": self._ws_bot is not None,
                     "webhook_configured": feishu_webhook_ok,
@@ -444,6 +548,7 @@ class RuntimeManager:
         params: dict[str, Any] | None = None,
         channels: list[str] | None = None,
         buy_only: bool = False,
+        feishu_targets: list[str] | None = None,
     ) -> dict[str, Any]:
         self.ensure_monitor_strategies_seeded()
         st_type = strategy_type.strip().lower()
@@ -464,7 +569,7 @@ class RuntimeManager:
             raise ValueError("请至少添加一个监听标的（如 159915.SZ / 700.HK / AAPL.US）")
         valid_channels = {"feishu", "weixin", "macos", "console"}
         clean_ch = [c.strip().lower() for c in (channels or []) if c.strip().lower() in valid_channels]
-        return self.state_db.upsert_monitor_strategy(
+        saved = self.state_db.upsert_monitor_strategy(
             name=name.strip(),
             strategy_type=st_type,
             enabled=enabled,
@@ -474,6 +579,10 @@ class RuntimeManager:
             channels=clean_ch,
             buy_only=buy_only,
         )
+        if feishu_targets is not None:
+            self.state_db.sync_strategy_feishu_targets(saved["name"], feishu_targets)
+            self.refresh_live_dispatcher()
+        return saved
 
     def delete_monitor_strategy(self, name: str) -> bool:
         self.ensure_monitor_strategies_seeded()
@@ -488,7 +597,7 @@ class RuntimeManager:
             notifiers.append(MacOSNotifier())
         if self.is_channel_enabled("feishu"):
             lark_app = self.build_lark_app_notifier()
-            if lark_app is not None and s.cairn_feishu_receive_id.strip():
+            if lark_app is not None and any(t.enabled for t in lark_app.targets):
                 notifiers.append(lark_app)
             if s.cairn_feishu_webhook_url.strip():
                 notifiers.append(
@@ -553,9 +662,20 @@ class RuntimeManager:
         symbol: str = "600519.SH",
         *,
         channels: list[str] | None = None,
+        feishu_target: str | None = None,
     ) -> dict[str, Any]:
         sym = symbol.upper().strip() or "600519.SH"
         dispatcher = self.build_dispatcher()
+        explicit_feishu_ids = parse_receive_ids(feishu_target) if feishu_target else []
+        eff_channels = channels
+        if explicit_feishu_ids and eff_channels is None:
+            eff_channels = ["feishu"]
+        # Ensure LarkAppNotifier is available even if user hasn't enabled any target yet when explicitly testing a target
+        if explicit_feishu_ids and not any(isinstance(n, LarkAppNotifier) for n in dispatcher.notifiers):
+            lark_app = self.build_lark_app_notifier()
+            if lark_app is not None:
+                dispatcher.notifiers.append(lark_app)
+
         sig = Signal(
             signal_id=f"test:{sym}:{int(datetime.now(timezone.utc).timestamp())}",
             strategy="cairn_self_test",
@@ -569,18 +689,26 @@ class RuntimeManager:
             reason="Cairn 多通道通知联调测试（非真实交易信号，仅验证各已启用渠道是否正常送达）",
             indicators={"ema_9": 1473.1, "ema_21": 1470.5, "vol_ratio": 1.45},
         )
+        msg_meta: dict[str, Any] = {}
+        if explicit_feishu_ids:
+            msg_meta["feishu_target_ids"] = explicit_feishu_ids
         msg = NotificationMessage.from_signal(
             sig,
             kind=NotificationKind.TEST,
             symbol_name=self._resolve_symbol_display_name(sym),
-            target_channels=channels,
+            target_channels=eff_channels,
+            metadata=msg_meta,
         )
         outcomes = await dispatcher.dispatch_message(msg, force=True)
         feishu_error: str | None = None
+        feishu_targets: dict[str, bool] | None = None
         weixin_error: str | None = None
         for n in dispatcher.notifiers:
-            if isinstance(n, LarkAppNotifier) and n.last_error:
-                feishu_error = n.last_error
+            if isinstance(n, LarkAppNotifier):
+                if n.last_error:
+                    feishu_error = n.last_error
+                if n.last_results:
+                    feishu_targets = dict(n.last_results)
             if isinstance(n, WeixinNotifier) and n.last_error:
                 weixin_error = n.last_error
         self._emit_status_event("system", f"已发送通道联调测试 ({sym})，回执: {outcomes}")
@@ -590,6 +718,7 @@ class RuntimeManager:
             "symbol": sym,
             "outcomes": outcomes,
             "feishu_error": feishu_error,
+            "feishu_targets": feishu_targets,
             "weixin_error": weixin_error,
         }
 
@@ -794,13 +923,17 @@ class RuntimeManager:
                     else f"✗ 云端增量备份失败：{res.get('error', '未知错误')}"
                 )
                 self._emit_status_event("system" if ok else "error", f"[Google Drive] {notice}")
-                if lark_app.receive_id and main_loop.is_running():
+                fresh_lark = self.build_lark_app_notifier() or lark_app
+                if any(t.enabled and t.receive_ops_alerts for t in fresh_lark.targets) and main_loop.is_running():
                     card = build_backup_card(
                         self.backup_service.get_status(include_remote=False),
                         notice=notice,
                     )
                     try:
-                        asyncio.run_coroutine_threadsafe(lark_app.send_card(card), main_loop)
+                        asyncio.run_coroutine_threadsafe(
+                            fresh_lark.send_card(card, ops_alert=True),
+                            main_loop,
+                        )
                     except Exception:
                         pass
 

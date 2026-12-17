@@ -109,6 +109,7 @@ export interface NotifyTestResponse {
   symbol: string;
   outcomes: Record<string, boolean>;
   feishu_error: string | null;
+  feishu_targets?: Record<string, boolean> | null;
   weixin_error?: string | null;
 }
 
@@ -395,6 +396,25 @@ export interface NotificationChannelItem {
   render_format: string;
   summary: string;
   detail: Record<string, unknown>;
+}
+
+export interface FeishuTargetItem {
+  receive_id: string;
+  receive_id_hint: string;
+  name: string;
+  receive_id_type: "auto" | "chat_id" | "open_id" | "union_id" | "user_id" | string;
+  enabled: boolean;
+  strategies: string[];
+  receive_all: boolean;
+  receive_ops_alerts: boolean;
+  is_default: boolean;
+}
+
+export interface FeishuBotChatItem {
+  chat_id: string;
+  name: string;
+  chat_status: string;
+  already_configured: boolean;
 }
 
 export interface MonitorSyncStatus {
@@ -923,6 +943,7 @@ export interface MonitorSnapshot {
   };
   watchlist: WatchlistItem[];
   channels?: NotificationChannelItem[];
+  feishu_targets?: FeishuTargetItem[];
   strategies: ConfiguredStrategy[];
   macro_signal?: MacroSignalStatus;
   summary: {

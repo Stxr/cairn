@@ -57,7 +57,7 @@
 3. 在飞书里搜索你的应用机器人，私聊发送 `/ping`，机器人会立即回复：
    - 你的 `open_id`（`ou_xxx`）
    - 当前会话 `chat_id`（`oc_xxx`）
-4. 将你的 `open_id`（私聊收信号）或群 `chat_id`（群里收信号，需先把机器人拉进群）填入 `.env`：
+4. 将你的 `open_id`（私聊收信号）或群 `chat_id`（群里收信号，需先把机器人拉进群）填入 `.env`（支持逗号分隔多个默认目标）：
    ```env
    CAIRN_FEISHU_RECEIVE_ID=ou_xxxxxxxxxxxxxxxx
    CAIRN_FEISHU_ALLOWED_OPEN_IDS=ou_xxxxxxxxxxxxxxxx
@@ -66,7 +66,26 @@
 5. 运行联调测试，验证飞书交互卡片 + 终端 + macOS 通知：
    ```bash
    uv run cairn notify-test --symbol 600519.SH
+   uv run cairn notify-test --symbol 600519.SH --feishu-target oc_xxxxxxxxxxxxxxxx  # 仅测单个目标群
    ```
+
+---
+
+## 2.5 多群 / 定向策略推送路由
+
+除 `.env` 中的默认接收目标（默认接收全部已启用策略与系统运维告警）外，Cairn 支持在 SQLite `feishu_targets` 表中为多个飞书群或私聊分别配置不同的策略订阅规则：
+
+- **群间隔离、互不干扰**：例如默认私聊接收全部监控策略与运维告警；群 A 仅订阅宏观全天候与黄金策略；群 B 仅订阅港美短线策略；内部运维告警默认仅发私聊、不打扰业务群。
+- **独立幂等去重**：向多目标扇出同一条信号时，系统自动为每个 `(signal_id, receive_id)` 生成独立幂等 `uuid`，既防单目标重试重复、又避免飞书跨群误去重。
+- **Web 端可视化管理**：在「系统连接 → 飞书多群 / 定向策略推送路由」可一键拉取机器人已加入的群聊（`im.v1.chat.list`）、为每个群勾选订阅策略并独立触发单群测试；也可在「实时监控」编辑单条策略时直接勾选关联群组，保存即热生效。
+- **CLI 命令管理**：
+  ```bash
+  cairn bot chats                                                                # 拉取机器人已加入的群聊与 chat_id
+  cairn bot targets                                                              # 查看全部飞书推送目标与策略订阅
+  cairn bot set-target oc_xxxxxxxxxxxxxxxx --name "宏观策略群" \
+    --strategies macro_all_weather_custom,gold_macro_gld_d1                      # 为指定群绑定策略列表
+  cairn bot rm-target oc_xxxxxxxxxxxxxxxx                                        # 移除自定义飞书目标
+  ```
 
 ---
 

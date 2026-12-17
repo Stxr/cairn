@@ -19,12 +19,14 @@ import re
 import threading
 from collections import deque
 from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass
 from typing import Any
 
 import lark_oapi as lark
 from lark_oapi.api.im.v1 import (
     CreateMessageRequest,
     CreateMessageRequestBody,
+    ListChatRequest,
     ReplyMessageRequest,
     ReplyMessageRequestBody,
 )
@@ -59,7 +61,7 @@ from cairn.notify.cards import (
     build_sync_card,
     build_watchlist_card,
 )
-from cairn.notify.channel import NotificationChannel, NotificationMessage
+from cairn.notify.channel import NotificationChannel, NotificationKind, NotificationMessage
 from cairn.notify.dispatcher import BaseNotifier, SignalDispatcher
 from cairn.notify.slash_commands import (
     CAIRN_SLASH_COMMANDS,
@@ -69,10 +71,37 @@ from cairn.notify.slash_commands import (
 )
 
 MENTION_RE = re.compile(r"@_user_\d+\s*")
+_RECEIVE_ID_SPLIT_RE = re.compile(r"[,，;\n\s]+")
 
 
 def resolve_lark_domain(domain_name: str) -> str:
     return lark.LARK_DOMAIN if domain_name.strip().lower() == "lark" else lark.FEISHU_DOMAIN
+
+
+def parse_receive_ids(raw: str | Sequence[str] | None) -> list[str]:
+    """Parse one or more Feishu receive_ids, preserving order and deduplicating."""
+    if raw is None:
+        return []
+    tokens: list[str] = []
+    if isinstance(raw, str):
+        s = raw.strip()
+        if s:
+            tokens = _RECEIVE_ID_SPLIT_RE.split(s)
+    else:
+        for item in raw:
+            if not item:
+                continue
+            s = str(item).strip()
+            if s:
+                tokens.extend(_RECEIVE_ID_SPLIT_RE.split(s))
+    seen: set[str] = set()
+    out: list[str] = []
+    for tok in tokens:
+        t = tok.strip()
+        if t and t not in seen:
+            seen.add(t)
+            out.append(t)
+    return out
 
 
 def infer_receive_id_type(receive_id: str, configured: str = "auto") -> str:
@@ -89,6 +118,100 @@ def infer_receive_id_type(receive_id: str, configured: str = "auto") -> str:
     return "user_id"
 
 
+@dataclass(frozen=True)
+class FeishuTarget:
+    """One outbound Feishu recipient (DM `open_id` or group `chat_id`) with routing rules."""
+
+    receive_id: str
+    name: str = ""
+    receive_id_type: str = "auto"
+    enabled: bool = True
+    strategies: tuple[str, ...] = ()
+    receive_all: bool = True
+    receive_ops_alerts: bool = False
+    is_default: bool = False
+
+    def matches_strategy(self, strategy_keys: set[str]) -> bool:
+        if not self.enabled:
+            return False
+        if self.receive_all:
+            return True
+        if not strategy_keys:
+            return False
+        subscribed = {s.strip().lower() for s in self.strategies if s.strip()}
+        return bool(subscribed & strategy_keys)
+
+
+def merge_feishu_targets(
+    default_receive_id: str,
+    configured_targets: Sequence[dict[str, Any]] | None = None,
+    *,
+    default_receive_id_type: str = "auto",
+) -> list[FeishuTarget]:
+    """Merge `.env` default `CAIRN_FEISHU_RECEIVE_ID` targets with SQLite `feishu_targets` rows."""
+    default_ids = parse_receive_ids(default_receive_id)
+    db_rows = list(configured_targets or [])
+    db_by_id: dict[str, dict[str, Any]] = {}
+    for row in db_rows:
+        rid = str(row.get("receive_id") or "").strip()
+        if rid and rid not in db_by_id:
+            db_by_id[rid] = row
+
+    merged: list[FeishuTarget] = []
+    seen: set[str] = set()
+
+    for rid in default_ids:
+        seen.add(rid)
+        row = db_by_id.get(rid)
+        if row is not None:
+            merged.append(
+                FeishuTarget(
+                    receive_id=rid,
+                    name=str(row.get("name") or "").strip(),
+                    receive_id_type=str(row.get("receive_id_type") or default_receive_id_type).strip().lower() or "auto",
+                    enabled=bool(row.get("enabled", True)),
+                    strategies=tuple(str(s).strip() for s in (row.get("strategies") or []) if str(s).strip()),
+                    receive_all=bool(row.get("receive_all", True)),
+                    receive_ops_alerts=bool(row.get("receive_ops_alerts", True)),
+                    is_default=True,
+                )
+            )
+        else:
+            default_label = "默认群聊" if rid.startswith("oc_") else ("默认私聊" if rid.startswith("ou_") else "默认目标")
+            merged.append(
+                FeishuTarget(
+                    receive_id=rid,
+                    name=default_label,
+                    receive_id_type=default_receive_id_type.strip().lower() or "auto",
+                    enabled=True,
+                    strategies=(),
+                    receive_all=True,
+                    receive_ops_alerts=True,
+                    is_default=True,
+                )
+            )
+
+    for row in db_rows:
+        rid = str(row.get("receive_id") or "").strip()
+        if not rid or rid in seen:
+            continue
+        seen.add(rid)
+        merged.append(
+            FeishuTarget(
+                receive_id=rid,
+                name=str(row.get("name") or "").strip(),
+                receive_id_type=str(row.get("receive_id_type") or "auto").strip().lower() or "auto",
+                enabled=bool(row.get("enabled", True)),
+                strategies=tuple(str(s).strip() for s in (row.get("strategies") or []) if str(s).strip()),
+                receive_all=bool(row.get("receive_all", False)),
+                receive_ops_alerts=bool(row.get("receive_ops_alerts", False)),
+                is_default=False,
+            )
+        )
+
+    return merged
+
+
 _TRANSIENT_LARK_CODES: frozenset[int] = frozenset(
     {
         2200,      # internal server error
@@ -103,7 +226,11 @@ _TRANSIENT_LARK_CODES: frozenset[int] = frozenset(
 
 
 class LarkAppNotifier(NotificationChannel):
-    """Outbound Feishu channel using official `lark-oapi` Self-Built App OpenAPI."""
+    """Outbound Feishu channel using official `lark-oapi` Self-Built App OpenAPI.
+
+    Supports single-target `.env` configuration as well as multi-group per-strategy
+    routing via `targets: Sequence[FeishuTarget]`.
+    """
 
     name = "feishu_app"
     channel_key = "feishu"
@@ -112,21 +239,47 @@ class LarkAppNotifier(NotificationChannel):
         self,
         app_id: str,
         app_secret: str,
-        receive_id: str,
+        receive_id: str | Sequence[str] = "",
         receive_id_type: str = "auto",
         domain: str = "feishu",
         client: Any | None = None,
         max_retries: int = 2,
         retry_backoff: float = 1.0,
+        targets: Sequence[FeishuTarget] | None = None,
     ) -> None:
         self.app_id = app_id.strip()
         self.app_secret = app_secret.strip()
-        self.receive_id = receive_id.strip()
-        self.receive_id_type = infer_receive_id_type(self.receive_id, receive_id_type)
+        self._configured_receive_id_type = receive_id_type.strip().lower() or "auto"
+        if targets is not None:
+            self.targets: list[FeishuTarget] = list(targets)
+        else:
+            parsed_ids = parse_receive_ids(receive_id)
+            self.targets = [
+                FeishuTarget(
+                    receive_id=rid,
+                    receive_id_type=self._configured_receive_id_type,
+                    enabled=True,
+                    strategies=(),
+                    receive_all=True,
+                    receive_ops_alerts=True,
+                    is_default=True,
+                )
+                for rid in parsed_ids
+            ]
+        self.receive_ids: list[str] = [t.receive_id for t in self.targets if t.enabled]
+        self.receive_id: str = ",".join(self.receive_ids)
+        first_target = self.targets[0] if self.targets else None
+        self.receive_id_type = (
+            infer_receive_id_type(first_target.receive_id, first_target.receive_id_type)
+            if first_target is not None
+            else infer_receive_id_type("", self._configured_receive_id_type)
+        )
         self.domain_url = resolve_lark_domain(domain)
         self.max_retries = max(0, int(max_retries))
         self.retry_backoff = max(0.0, float(retry_backoff))
         self.last_error: str = ""
+        self.last_errors: dict[str, str] = {}
+        self.last_results: dict[str, bool] = {}
         self._client = client or (
             lark.Client.builder()
             .app_id(self.app_id)
@@ -136,42 +289,183 @@ class LarkAppNotifier(NotificationChannel):
             .build()
         )
 
-    def render(self, message: NotificationMessage) -> tuple[dict[str, Any], str | None]:
+    def resolve_targets(self, message: NotificationMessage) -> list[FeishuTarget]:
+        """Resolve which FeishuTarget recipients should receive `message`."""
+        explicit_raw = message.metadata.get("feishu_target_ids")
+        if explicit_raw:
+            explicit_ids = parse_receive_ids(explicit_raw)
+            by_id = {t.receive_id: t for t in self.targets}
+            return [
+                by_id.get(
+                    rid,
+                    FeishuTarget(
+                        receive_id=rid,
+                        receive_id_type="auto",
+                        enabled=True,
+                        receive_all=True,
+                    ),
+                )
+                for rid in explicit_ids
+            ]
+
+        enabled = [t for t in self.targets if t.enabled]
+        if not enabled:
+            return []
+
+        if message.kind == NotificationKind.TEST:
+            defaults = [t for t in enabled if t.is_default]
+            return defaults or enabled
+
+        if message.kind == NotificationKind.ALERT:
+            return [t for t in enabled if t.receive_ops_alerts]
+
+        inst = str(message.metadata.get("strategy_instance") or "").strip()
+        stype = str(message.metadata.get("strategy_type") or "").strip()
+        sig_strat = str(message.signal.strategy).strip() if message.signal is not None else ""
+        msg_keys = {k.lower() for k in (inst, stype, sig_strat) if k}
+        return [t for t in enabled if t.matches_strategy(msg_keys)]
+
+    def accepts_message(self, message: NotificationMessage) -> bool:
+        if not (self.app_id and self.app_secret) or not self.targets:
+            return True
+        return bool(self.resolve_targets(message))
+
+    def render(self, message: NotificationMessage) -> tuple[dict[str, Any], str | None, list[FeishuTarget]]:
         card = build_notification_card(message)
         idem_uuid = (
             hashlib.md5(message.signal.signal_id.encode("utf-8")).hexdigest()
             if message.signal is not None
             else None
         )
-        return card, idem_uuid
+        matched_targets = self.resolve_targets(message)
+        return card, idem_uuid, matched_targets
+
+    @staticmethod
+    def _target_idem_uuid(
+        idem_uuid: str | None,
+        target_id: str,
+        total_targets: int,
+    ) -> str | None:
+        if not idem_uuid:
+            return None
+        if total_targets <= 1:
+            return idem_uuid
+        return hashlib.md5(f"{idem_uuid}:{target_id}".encode("utf-8")).hexdigest()
 
     async def deliver(self, rendered: Any) -> bool:
-        if not (self.app_id and self.app_secret and self.receive_id):
+        if not (self.app_id and self.app_secret):
             self.last_error = "Missing app_id, app_secret, or receive_id"
+            self.last_errors = {}
+            self.last_results = {}
             return False
-        card, idem_uuid = rendered if isinstance(rendered, tuple) else (rendered, None)
+
+        targets: list[FeishuTarget]
+        if isinstance(rendered, tuple) and len(rendered) == 3:
+            card, idem_uuid, targets = rendered
+        elif isinstance(rendered, tuple) and len(rendered) == 2:
+            card, idem_uuid = rendered
+            targets = [t for t in self.targets if t.enabled]
+        else:
+            card, idem_uuid = rendered, None
+            targets = [t for t in self.targets if t.enabled]
+
+        if not targets:
+            if not self.targets:
+                self.last_error = "Missing app_id, app_secret, or receive_id"
+                self.last_errors = {}
+                self.last_results = {}
+                return False
+            # Targets exist, but routing rules matched zero targets for this message.
+            self.last_error = ""
+            self.last_errors = {}
+            self.last_results = {}
+            return True
+
         card_json = json.dumps(card, ensure_ascii=False)
-        return await self.send_raw(
-            receive_id=self.receive_id,
+        return await self._send_to_targets(
+            targets=targets,
             msg_type="interactive",
             content=card_json,
-            receive_id_type=self.receive_id_type,
             idem_uuid=idem_uuid,
         )
 
-    async def send_card(self, card: dict[str, Any], receive_id: str | None = None) -> bool:
-        target = (receive_id or self.receive_id).strip()
-        if not target:
+    async def send_card(
+        self,
+        card: dict[str, Any],
+        receive_id: str | Sequence[str] | None = None,
+        *,
+        ops_alert: bool = False,
+    ) -> bool:
+        if receive_id is not None:
+            explicit_ids = parse_receive_ids(receive_id)
+            targets = [
+                FeishuTarget(receive_id=rid, receive_id_type="auto", enabled=True)
+                for rid in explicit_ids
+            ]
+        elif ops_alert:
+            targets = [t for t in self.targets if t.enabled and t.receive_ops_alerts]
+        else:
+            targets = [t for t in self.targets if t.enabled]
+
+        if not targets:
             self.last_error = "Missing receive_id"
+            self.last_errors = {}
+            self.last_results = {}
             return False
-        return await self.send_raw(
-            receive_id=target,
+        return await self._send_to_targets(
+            targets=targets,
             msg_type="interactive",
             content=json.dumps(card, ensure_ascii=False),
-            receive_id_type=self.receive_id_type if receive_id is None else "auto",
+            idem_uuid=None,
         )
 
-    async def send_raw(
+    async def _send_to_targets(
+        self,
+        *,
+        targets: Sequence[FeishuTarget],
+        msg_type: str,
+        content: str,
+        idem_uuid: str | None = None,
+    ) -> bool:
+        target_list = list(targets)
+        if not target_list:
+            self.last_error = "Missing receive_id"
+            self.last_errors = {}
+            self.last_results = {}
+            return False
+
+        total = len(target_list)
+        outcomes = await asyncio.gather(
+            *(
+                self._send_one(
+                    receive_id=t.receive_id,
+                    msg_type=msg_type,
+                    content=content,
+                    receive_id_type=t.receive_id_type,
+                    idem_uuid=self._target_idem_uuid(idem_uuid, t.receive_id, total),
+                )
+                for t in target_list
+            )
+        )
+        self.last_results = {}
+        self.last_errors = {}
+        for t, (ok, err) in zip(target_list, outcomes, strict=True):
+            self.last_results[t.receive_id] = ok
+            if not ok:
+                self.last_errors[t.receive_id] = err or "send failed"
+
+        if self.last_errors:
+            if total == 1:
+                self.last_error = next(iter(self.last_errors.values()))
+            else:
+                self.last_error = "; ".join(
+                    f"{rid}: {err}" for rid, err in self.last_errors.items()
+                )
+            return False
+        self.last_error = ""
+        return True
+
+    async def _send_one(
         self,
         *,
         receive_id: str,
@@ -179,7 +473,7 @@ class LarkAppNotifier(NotificationChannel):
         content: str,
         receive_id_type: str = "auto",
         idem_uuid: str | None = None,
-    ) -> bool:
+    ) -> tuple[bool, str]:
         rid_type = infer_receive_id_type(receive_id, receive_id_type)
         body_builder = (
             CreateMessageRequestBody.builder()
@@ -197,30 +491,89 @@ class LarkAppNotifier(NotificationChannel):
             .build()
         )
         attempts = self.max_retries + 1
+        last_err = ""
         for attempt in range(attempts):
             try:
                 resp = await self._client.im.v1.message.acreate(req)
             except Exception as exc:
-                self.last_error = f"{type(exc).__name__}: {exc}"
+                last_err = f"{type(exc).__name__}: {exc}"
                 if attempt + 1 < attempts:
                     if self.retry_backoff > 0:
                         await asyncio.sleep(self.retry_backoff * (2**attempt))
                     continue
-                return False
+                return False, last_err
 
             if resp.success():
-                self.last_error = ""
-                return True
+                return True, ""
 
-            self.last_error = f"code={resp.code}, msg={resp.msg}"
+            last_err = f"code={resp.code}, msg={resp.msg}"
             raw_status = int(getattr(getattr(resp, "raw", None), "status_code", 0) or 0)
             is_transient = (resp.code in _TRANSIENT_LARK_CODES) or (raw_status >= 500)
             if is_transient and attempt + 1 < attempts:
                 if self.retry_backoff > 0:
                     await asyncio.sleep(self.retry_backoff * (2**attempt))
                 continue
-            return False
-        return False
+            return False, last_err
+        return False, last_err
+
+    async def send_raw(
+        self,
+        *,
+        receive_id: str,
+        msg_type: str,
+        content: str,
+        receive_id_type: str = "auto",
+        idem_uuid: str | None = None,
+    ) -> bool:
+        ok, err = await self._send_one(
+            receive_id=receive_id,
+            msg_type=msg_type,
+            content=content,
+            receive_id_type=receive_id_type,
+            idem_uuid=idem_uuid,
+        )
+        self.last_error = err
+        self.last_results = {receive_id: ok}
+        self.last_errors = {} if ok else {receive_id: err}
+        return ok
+
+    async def list_bot_chats(self, *, page_size: int = 50, max_pages: int = 5) -> list[dict[str, str]]:
+        """Discover Feishu group chats the Self-Built App bot currently belongs to."""
+        if not (self.app_id and self.app_secret):
+            raise ValueError("未配置飞书自建应用凭证（CAIRN_FEISHU_APP_ID / CAIRN_FEISHU_APP_SECRET）。")
+        chats: list[dict[str, str]] = []
+        seen: set[str] = set()
+        page_token = ""
+        for _ in range(max(1, max_pages)):
+            builder = ListChatRequest.builder().page_size(min(max(page_size, 1), 100))
+            if page_token:
+                builder = builder.page_token(page_token)
+            resp = await self._client.im.v1.chat.alist(builder.build())
+            if not resp.success():
+                err = f"code={resp.code}, msg={resp.msg}"
+                self.last_error = err
+                raise RuntimeError(f"拉取飞书群列表失败（{err}）")
+            data = getattr(resp, "data", None)
+            items = getattr(data, "items", None) or []
+            for item in items:
+                cid = str(getattr(item, "chat_id", "") or "").strip()
+                if not cid or cid in seen:
+                    continue
+                seen.add(cid)
+                chats.append(
+                    {
+                        "chat_id": cid,
+                        "name": str(getattr(item, "name", "") or "").strip(),
+                        "chat_status": str(getattr(item, "chat_status", "") or "").strip(),
+                    }
+                )
+            has_more = bool(getattr(data, "has_more", False))
+            next_tok = str(getattr(data, "page_token", "") or "").strip()
+            if not has_more or not next_tok:
+                break
+            page_token = next_tok
+        self.last_error = ""
+        return chats
 
     def reply_card_sync(self, message_id: str, card: dict[str, Any]) -> bool:
         """Reply with a Feishu Card 2.0 interactive card from the WS handler thread."""
@@ -513,6 +866,10 @@ class LarkCommandRouter:
                 res = await self.notify_tester(sym)
                 outcomes = res.get("outcomes") or {}
                 lines = [f"- `{k}`: {'✓ 成功' if v else '✗ 失败/跳过'}" for k, v in outcomes.items()]
+                feishu_targets = res.get("feishu_targets") or {}
+                if len(feishu_targets) > 1:
+                    for rid, ok_t in feishu_targets.items():
+                        lines.append(f"  - 飞书目标 `{rid}`: {'✓' if ok_t else '✗'}")
                 if res.get("feishu_error"):
                     lines.append(f"- 飞书错误：`{res['feishu_error']}`")
                 return build_notice_card(
@@ -1016,6 +1373,7 @@ class LarkWsBot:
 
 __all__ = [
     "CAIRN_SLASH_COMMANDS",
+    "FeishuTarget",
     "LarkAppNotifier",
     "LarkCommandRouter",
     "LarkSlashCommandManager",
@@ -1025,4 +1383,6 @@ __all__ = [
     "SlashCommandSyncReport",
     "build_signal_card",
     "infer_receive_id_type",
+    "merge_feishu_targets",
+    "parse_receive_ids",
 ]

@@ -425,7 +425,9 @@ class AuthService:
         if app_secret is not None and app_secret.strip():
             updates["CAIRN_FEISHU_APP_SECRET"] = app_secret.strip()
         if receive_id is not None:
-            updates["CAIRN_FEISHU_RECEIVE_ID"] = receive_id.strip()
+            from cairn.notify.lark_bot import parse_receive_ids
+
+            updates["CAIRN_FEISHU_RECEIVE_ID"] = ",".join(parse_receive_ids(receive_id))
         if domain is not None and domain.strip().lower() in ("feishu", "lark"):
             updates["CAIRN_FEISHU_DOMAIN"] = domain.strip().lower()
         if updates:

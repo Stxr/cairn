@@ -172,6 +172,7 @@ class MonitorStartRequest(BaseModel):
 class NotifyTestRequest(BaseModel):
     symbol: str = Field(default="600519.SH", min_length=3)
     channels: list[str] | None = Field(default=None, description="可选限定测试渠道列表，如 ['feishu', 'weixin']")
+    feishu_target: str | None = Field(default=None, description="可选限定单个飞书接收目标（chat_id / open_id），仅向该目标发测试卡")
 
 
 class AiAnalyzeRequest(BaseModel):
@@ -242,8 +243,18 @@ class ChannelToggleRequest(BaseModel):
 class FeishuChannelConfigRequest(BaseModel):
     app_id: str | None = Field(default=None, description="飞书自建应用 App ID")
     app_secret: str | None = Field(default=None, description="飞书自建应用 App Secret（留空保持不变）")
-    receive_id: str | None = Field(default=None, description="默认推送目标 open_id 或 chat_id")
+    receive_id: str | None = Field(default=None, description="默认推送目标 open_id 或 chat_id（支持逗号分隔多目标）")
     domain: str | None = Field(default=None, description="feishu | lark")
+
+
+class FeishuTargetUpsertRequest(BaseModel):
+    receive_id: str = Field(..., min_length=1, description="飞书接收目标 chat_id (oc_xxx) 或 open_id (ou_xxx)")
+    name: str = Field(default="", max_length=120, description="目标显示名称（如群名/私聊备注）")
+    receive_id_type: str = Field(default="auto", description="auto | chat_id | open_id | union_id | user_id")
+    enabled: bool = Field(default=True, description="是否启用向该目标推送")
+    strategies: list[str] = Field(default_factory=list, description="订阅的监控策略实例名称列表（receive_all=false 时生效）")
+    receive_all: bool = Field(default=False, description="是否接收全部策略信号")
+    receive_ops_alerts: bool = Field(default=False, description="是否接收系统运维告警与备份通知")
 
 
 class MonitorStrategyUpsertRequest(BaseModel):
@@ -255,6 +266,10 @@ class MonitorStrategyUpsertRequest(BaseModel):
     params: dict[str, Any] = Field(default_factory=dict)
     channels: list[str] = Field(default_factory=list, description="推送渠道白名单（留空跟随全局已启用渠道）")
     buy_only: bool = Field(default=False, description="仅推送买入/加仓信号")
+    feishu_targets: list[str] | None = Field(
+        default=None,
+        description="可选同步定向飞书群组/目标订阅列表（仅更新非 receive_all 的定向目标）",
+    )
 
 
 class WatchlistAddRequest(BaseModel):

@@ -184,6 +184,17 @@ class StateDatabase:
                     updated_at TEXT NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS feishu_targets (
+                    receive_id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL DEFAULT '',
+                    receive_id_type TEXT NOT NULL DEFAULT 'auto',
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    strategies_json TEXT NOT NULL DEFAULT '[]',
+                    receive_all INTEGER NOT NULL DEFAULT 0,
+                    receive_ops_alerts INTEGER NOT NULL DEFAULT 0,
+                    updated_at TEXT NOT NULL
+                );
+
                 CREATE TABLE IF NOT EXISTS provider_daily_quota (
                     provider TEXT NOT NULL,
                     tool_name TEXT NOT NULL,
@@ -1304,6 +1315,159 @@ class StateDatabase:
                 (key, 1 if enabled else 0, now_iso),
             )
         return self.get_channel_prefs()
+
+    # --- Feishu Multi-Group / Per-Target Strategy Routing (SQLite) ---
+
+    @staticmethod
+    def _row_to_feishu_target(row: sqlite3.Row) -> dict[str, Any]:
+        try:
+            strategies = json.loads(row["strategies_json"] or "[]")
+        except json.JSONDecodeError:
+            strategies = []
+        norm_strats = list(
+            dict.fromkeys(str(s).strip() for s in strategies if str(s).strip())
+        )
+        return {
+            "receive_id": str(row["receive_id"]).strip(),
+            "name": str(row["name"] or "").strip(),
+            "receive_id_type": str(row["receive_id_type"] or "auto").strip().lower() or "auto",
+            "enabled": bool(row["enabled"]),
+            "strategies": norm_strats,
+            "receive_all": bool(row["receive_all"]),
+            "receive_ops_alerts": bool(row["receive_ops_alerts"]),
+            "updated_at": row["updated_at"],
+        }
+
+    def list_feishu_targets(self) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT receive_id, name, receive_id_type, enabled,
+                       strategies_json, receive_all, receive_ops_alerts, updated_at
+                FROM feishu_targets
+                ORDER BY receive_all DESC, name ASC, receive_id ASC
+                """
+            ).fetchall()
+        return [self._row_to_feishu_target(r) for r in rows]
+
+    def get_feishu_target(self, receive_id: str) -> dict[str, Any] | None:
+        clean = receive_id.strip()
+        if not clean:
+            return None
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT receive_id, name, receive_id_type, enabled,
+                       strategies_json, receive_all, receive_ops_alerts, updated_at
+                FROM feishu_targets
+                WHERE receive_id = ?
+                """,
+                (clean,),
+            ).fetchone()
+        return self._row_to_feishu_target(row) if row is not None else None
+
+    def upsert_feishu_target(
+        self,
+        *,
+        receive_id: str,
+        name: str = "",
+        receive_id_type: str = "auto",
+        enabled: bool = True,
+        strategies: list[str] | None = None,
+        receive_all: bool = False,
+        receive_ops_alerts: bool = False,
+    ) -> dict[str, Any]:
+        clean_id = receive_id.strip()
+        if not clean_id or any(ch.isspace() or ch in ",，;" for ch in clean_id):
+            raise ValueError("飞书目标 ID 不能为空且不能包含空格或逗号（例如 oc_xxx / ou_xxx）")
+        rid_type = receive_id_type.strip().lower() or "auto"
+        if rid_type not in ("auto", "chat_id", "open_id", "union_id", "user_id"):
+            raise ValueError(f"不支持的 receive_id_type '{receive_id_type}'")
+        norm_strats = list(
+            dict.fromkeys(str(s).strip() for s in (strategies or []) if str(s).strip())
+        )
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO feishu_targets
+                    (receive_id, name, receive_id_type, enabled, strategies_json,
+                     receive_all, receive_ops_alerts, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(receive_id) DO UPDATE SET
+                    name = excluded.name,
+                    receive_id_type = excluded.receive_id_type,
+                    enabled = excluded.enabled,
+                    strategies_json = excluded.strategies_json,
+                    receive_all = excluded.receive_all,
+                    receive_ops_alerts = excluded.receive_ops_alerts,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    clean_id,
+                    name.strip(),
+                    rid_type,
+                    1 if enabled else 0,
+                    json.dumps(norm_strats, ensure_ascii=False),
+                    1 if receive_all else 0,
+                    1 if receive_ops_alerts else 0,
+                    now_iso,
+                ),
+            )
+        return self.get_feishu_target(clean_id) or {}
+
+    def delete_feishu_target(self, receive_id: str) -> bool:
+        clean = receive_id.strip()
+        if not clean:
+            return False
+        with self._connect() as conn:
+            cur = conn.execute("DELETE FROM feishu_targets WHERE receive_id = ?", (clean,))
+            return int(cur.rowcount or 0) > 0
+
+    def sync_strategy_feishu_targets(
+        self,
+        strategy_name: str,
+        subscribed_target_ids: list[str],
+    ) -> list[dict[str, Any]]:
+        """Sync one strategy's membership across all non-`receive_all` Feishu targets."""
+        sname = strategy_name.strip()
+        if not sname:
+            return self.list_feishu_targets()
+        want = {rid.strip() for rid in subscribed_target_ids if rid and rid.strip()}
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT receive_id, strategies_json, receive_all
+                FROM feishu_targets
+                WHERE receive_all = 0
+                """
+            ).fetchall()
+            for r in rows:
+                rid = str(r["receive_id"]).strip()
+                try:
+                    cur = [str(x).strip() for x in json.loads(r["strategies_json"] or "[]") if str(x).strip()]
+                except json.JSONDecodeError:
+                    cur = []
+                if rid in want:
+                    if sname not in cur:
+                        cur.append(sname)
+                    else:
+                        continue
+                else:
+                    if sname in cur:
+                        cur = [x for x in cur if x != sname]
+                    else:
+                        continue
+                conn.execute(
+                    """
+                    UPDATE feishu_targets
+                    SET strategies_json = ?, updated_at = ?
+                    WHERE receive_id = ?
+                    """,
+                    (json.dumps(cur, ensure_ascii=False), now_iso, rid),
+                )
+        return self.list_feishu_targets()
 
     # --- Local Shadow Paper Trading Ledger (Dual-Write alongside Longbridge Paper Account) ---
 

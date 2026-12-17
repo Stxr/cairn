@@ -17,6 +17,8 @@ import type {
   ConfiguredStrategy,
   Csi300EtfRatioResponse,
   DoctorReport,
+  FeishuBotChatItem,
+  FeishuTargetItem,
   GlobalKlinePeriod,
   GlobalMarketKlineResponse,
   GlobalMarketMacroResponse,
@@ -216,10 +218,14 @@ export const api = {
     requestJson<RuntimeStatus>("/api/monitor/bot/stop", {
       method: "POST",
     }),
-  sendTestNotification: (symbol = "600519.SH", channels?: string[]) =>
+  sendTestNotification: (symbol = "600519.SH", channels?: string[], feishuTarget?: string) =>
     requestJson<NotifyTestResponse>("/api/monitor/notify-test", {
       method: "POST",
-      body: JSON.stringify({ symbol, channels }),
+      body: JSON.stringify({
+        symbol,
+        channels,
+        feishu_target: feishuTarget,
+      }),
     }),
   getChannels: () => requestJson<{ channels: NotificationChannelItem[] }>("/api/channels"),
   toggleChannel: (channelKey: string, enabled: boolean) =>
@@ -236,10 +242,42 @@ export const api = {
     receive_id?: string;
     domain?: string;
   }) =>
-    requestJson<{ channels: NotificationChannelItem[] }>("/api/channels/feishu/config", {
-      method: "POST",
-      body: JSON.stringify(body),
+    requestJson<{ channels: NotificationChannelItem[]; targets?: FeishuTargetItem[] }>(
+      "/api/channels/feishu/config",
+      {
+        method: "POST",
+        body: JSON.stringify(body),
+      }
+    ),
+  listFeishuTargets: () =>
+    requestJson<{ targets: FeishuTargetItem[] }>("/api/channels/feishu/targets"),
+  upsertFeishuTarget: (body: {
+    receive_id: string;
+    name?: string;
+    receive_id_type?: string;
+    enabled?: boolean;
+    strategies?: string[];
+    receive_all?: boolean;
+    receive_ops_alerts?: boolean;
+  }) =>
+    requestJson<{ targets: FeishuTargetItem[]; channels: NotificationChannelItem[] }>(
+      "/api/channels/feishu/targets",
+      {
+        method: "POST",
+        body: JSON.stringify(body),
+      }
+    ),
+  deleteFeishuTarget: (receiveId: string) =>
+    requestJson<{
+      deleted: boolean;
+      receive_id: string;
+      targets: FeishuTargetItem[];
+      channels: NotificationChannelItem[];
+    }>(`/api/channels/feishu/targets/${encodeURIComponent(receiveId)}`, {
+      method: "DELETE",
     }),
+  discoverFeishuChats: () =>
+    requestJson<{ chats: FeishuBotChatItem[] }>("/api/channels/feishu/chats"),
   listMonitorStrategies: () =>
     requestJson<{ strategies: ConfiguredStrategy[] }>("/api/monitor/strategies"),
   upsertMonitorStrategy: (body: {
@@ -251,10 +289,12 @@ export const api = {
     params: Record<string, number>;
     channels: string[];
     buy_only: boolean;
+    feishu_targets?: string[];
   }) =>
     requestJson<{
       strategy: ConfiguredStrategy;
       strategies: ConfiguredStrategy[];
+      feishu_targets?: FeishuTargetItem[];
       runtime?: RuntimeStatus;
       monitor_sync?: MonitorSyncStatus;
     }>("/api/monitor/strategies", {

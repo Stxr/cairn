@@ -192,12 +192,13 @@ pnpm --dir web dev
 | `POST /api/backtest/grid` | 1D/2D 参数网格寻优与热力图数据（支持 `auto_sync=true`） |
 | `GET /api/watchlist` / `POST /api/watchlist` / `POST /api/watchlist/batch` / `POST /api/watchlist/batch-remove` / `DELETE /api/watchlist/{symbol}` | 查询、单个或批量添加/移除三地观察池（原子写入 `universe.yaml`，共享 `WatchlistService`） |
 | `GET /api/channels` / `POST /api/channels/{channel_key}/toggle` / `POST /api/channels/feishu/config` | 统一查询通知渠道状态（飞书/微信/macOS 及其 Render 格式）、勾选启停渠道、在线保存飞书自建应用凭证 |
-| `GET /api/monitor/strategies` / `POST /api/monitor/strategies` / `DELETE /api/monitor/strategies/{name}` | SQLite 监控策略动态 CRUD（支持盘中与 D1 策略、按策略配置目标渠道与仅推买入） |
-| `GET /api/monitor/snapshot` / `GET /api/monitor/stream` | 实时监控看板快照与 SSE 推送流（含运行态、渠道状态、SQLite 策略、D1 宏观状态与实时日志流） |
+| `GET /api/channels/feishu/targets` / `POST /api/channels/feishu/targets` / `DELETE /api/channels/feishu/targets/{receive_id}` / `GET /api/channels/feishu/chats` | 飞书多群/多目标定向策略路由 CRUD（按群订阅不同监控策略与运维告警开关）及拉取机器人已加入群聊列表 |
+| `GET /api/monitor/strategies` / `POST /api/monitor/strategies` / `DELETE /api/monitor/strategies/{name}` | SQLite 监控策略动态 CRUD（支持盘中与 D1 策略、按策略配置目标渠道、关联定向飞书群组与仅推买入） |
+| `GET /api/monitor/snapshot` / `GET /api/monitor/stream` | 实时监控看板快照与 SSE 推送流（含运行态、渠道状态、飞书定向目标、SQLite 策略、D1 宏观状态与实时日志流） |
 | `GET /api/paper/summary` | 实时模拟交易只读汇总（按策略成绩单、影子持仓实时盯市盈亏、成交流水及可选 `include_broker=true` 长桥模拟盘只读对账） |
 | `POST /api/monitor/start` / `POST /api/monitor/stop` | 启停 `QuoteHub` 单长连接监控（Web 强制锁定 `SIGNAL_ONLY`） |
 | `POST /api/monitor/bot/start` / `POST /api/monitor/bot/stop` | 独立启停飞书 WebSocket 长连接机器人 |
-| `POST /api/monitor/notify-test` | 发送带 `NotificationKind.TEST` 标识的通道联调测试（不写入 `signals_log`，支持指定 `channels`） |
+| `POST /api/monitor/notify-test` | 发送带 `NotificationKind.TEST` 标识的通道联调测试（不写入 `signals_log`，支持指定 `channels` 或单个 `feishu_target`） |
 | `GET /api/backup/status` / `POST /api/backup/run` / `POST /api/backup/schedule` | 查询 Google Drive 备份与 30T 容量状态、后台触发 SQLite WAL 热快照 + Parquet 增量备份、启停 macOS `launchd` 纯脚本定时同步（0 AI） |
 
 > **安全边界**：Web 服务默认监听 `0.0.0.0:8787` 以便局域网多设备访问（如需仅限本机，请传 `--host 127.0.0.1`）。所有 Web API **绝不返回**任何 Token、App Secret、Member ID 或 Webhook 密钥，也不暴露直接下单接口（实时监控在 Web 端强制锁定 `SIGNAL_ONLY`）。

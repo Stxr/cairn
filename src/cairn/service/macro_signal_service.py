@@ -267,21 +267,33 @@ class MacroSignalService:
         db_strats = self._active_db_macro_strategies()
         market_filter = {m.strip().upper() for m in (markets or []) if m.strip()} or None
 
-        # Build evaluation jobs: (strategy_type, sym, params, buy_only, target_channels)
-        jobs: list[tuple[str, str, dict[str, Any], bool, list[str] | None]] = []
+        # Build evaluation jobs: (strategy_instance_name, strategy_type, sym, params, buy_only, target_channels)
+        jobs: list[tuple[str, str, str, dict[str, Any], bool, list[str] | None]] = []
         if symbols:
             eff_stype = (strategy_type or "macro_all_weather").lower().strip()
             eff_buy_only_default = bool(s.cairn_macro_buy_only) if buy_only is None else bool(buy_only)
+            # Match DB strategy instance name if an active DB row monitors this (type, symbol)
+            db_name_by_pair: dict[tuple[str, str], str] = {}
+            for st_row in db_strats:
+                r_type = str(st_row.get("type") or "").lower().strip()
+                r_name = str(st_row.get("name") or "").strip()
+                if r_type and r_name:
+                    for r_sym in st_row.get("symbols") or []:
+                        db_name_by_pair.setdefault((r_type, str(r_sym).strip().upper()), r_name)
             for raw in symbols:
                 clean = raw.strip().upper()
                 if clean:
                     if market_filter and Market.from_symbol(clean).value not in market_filter:
                         continue
-                    jobs.append((eff_stype, clean, {}, eff_buy_only_default, None))
+                    inst_name = db_name_by_pair.get((eff_stype, clean), eff_stype)
+                    jobs.append((inst_name, eff_stype, clean, {}, eff_buy_only_default, None))
         elif db_strats:
             seen_keys: set[tuple[str, str]] = set()
             for st_row in db_strats:
+                row_name = str(st_row.get("name") or "").strip()
                 row_stype = str(st_row.get("type") or "macro_all_weather").lower().strip()
+                if not row_name:
+                    row_name = row_stype
                 if strategy_type and row_stype != strategy_type.lower().strip():
                     continue
                 row_buy_only = bool(st_row.get("buy_only")) if buy_only is None else bool(buy_only)
@@ -297,17 +309,17 @@ class MacroSignalService:
                     if dedup_pair in seen_keys:
                         continue
                     seen_keys.add(dedup_pair)
-                    jobs.append((row_stype, clean, row_params, row_buy_only, row_channels))
+                    jobs.append((row_name, row_stype, clean, row_params, row_buy_only, row_channels))
         else:
             eff_buy_only_default = bool(s.cairn_macro_buy_only) if buy_only is None else bool(buy_only)
             for sym in parse_watch_symbols(s.cairn_macro_watch_symbols):
                 if market_filter and Market.from_symbol(sym).value not in market_filter:
                     continue
-                jobs.append(("macro_all_weather", sym, {}, eff_buy_only_default, None))
+                jobs.append(("macro_all_weather", "macro_all_weather", sym, {}, eff_buy_only_default, None))
 
-        eff_symbols = list(dict.fromkeys(j[1] for j in jobs))
-        active_stypes = {j[0] for j in jobs}
-        eff_buy_only = all(j[3] for j in jobs) if jobs else bool(s.cairn_macro_buy_only)
+        eff_symbols = list(dict.fromkeys(j[2] for j in jobs))
+        active_stypes = {j[1] for j in jobs}
+        eff_buy_only = all(j[4] for j in jobs) if jobs else bool(s.cairn_macro_buy_only)
 
         macro_refresh: dict[str, Any] = {"skipped": not refresh_macro}
         if refresh_macro and active_stypes:
@@ -468,7 +480,7 @@ class MacroSignalService:
         sent_count = 0
         ops_db: OpsLogDatabase | None = None
 
-        for row_stype, sym, row_params, row_buy_only, row_channels in jobs:
+        for row_name, row_stype, sym, row_params, row_buy_only, row_channels in jobs:
             eval_res = await asyncio.to_thread(
                 evaluate_macro_strategy_symbol,
                 strategy_type=row_stype,
@@ -478,6 +490,7 @@ class MacroSignalService:
                 macro_store=self.macro_store,
                 params=row_params,
             )
+            eval_res["strategy_name"] = row_name
             sig: Signal | None = eval_res.pop("signal", None)
             dispatched_outcomes: dict[str, bool] = {}
             notify_errors: dict[str, str] = {}
@@ -533,6 +546,10 @@ class MacroSignalService:
                                 kind=msg_kind,
                                 symbol_name=sym_name,
                                 target_channels=row_channels,
+                                metadata={
+                                    "strategy_instance": row_name,
+                                    "strategy_type": row_stype,
+                                },
                             )
                             dispatched_outcomes = await dispatcher.dispatch_message(msg, force=True)
                             notify_errors = dict(getattr(dispatcher, "last_errors", {}) or {})

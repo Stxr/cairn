@@ -694,11 +694,19 @@ def backtest_cmd(
 @app.command("notify-test")
 def notify_test(
     symbol: str = typer.Option("600519.SH", help="测试信号标的"),
+    feishu_target: Optional[str] = typer.Option(
+        None,
+        "--feishu-target",
+        "-t",
+        help="可选限定单个飞书接收目标（如 oc_xxx / ou_xxx），仅向该目标发测试卡",
+    ),
 ) -> None:
     """发送一条测试信号，验证终端日志 + macOS 系统通知 + 飞书自建应用机器人卡片。"""
     _, _, _, _, rt_mgr = _load_runtime()
-    res = asyncio.run(rt_mgr.send_test_signal(symbol=symbol))
+    res = asyncio.run(rt_mgr.send_test_signal(symbol=symbol, feishu_target=feishu_target))
     console.print(f"[bold]推送回执：[/bold]{res['outcomes']}")
+    if res.get("feishu_targets"):
+        console.print(f"[bold]飞书目标明细：[/bold]{res['feishu_targets']}")
     if res.get("feishu_error"):
         console.print(f"[bold red]飞书自建应用发送失败详情：[/bold red]{res['feishu_error']}")
 
@@ -822,6 +830,103 @@ def bot_sync_commands_cmd(
     tbl.add_row("已是最新", str(len(rep.unchanged)), ", ".join(f"/{c}" for c in rep.unchanged) or "-")
     tbl.add_row("清理删除", str(len(rep.deleted)), ", ".join(f"/{c}" for c in rep.deleted) or "-")
     console.print(tbl)
+
+
+@bot_app.command("chats")
+def bot_chats_cmd() -> None:
+    """拉取飞书机器人已加入的群聊列表（用于获取 chat_id 配置定向推送）。"""
+    _, _, _, _, rt_mgr = _load_runtime()
+    try:
+        chats = asyncio.run(rt_mgr.discover_feishu_chats())
+    except Exception as exc:
+        console.print(f"[bold red]✗ 拉取飞书群聊失败：{exc}[/bold red]")
+        raise typer.Exit(code=1) from exc
+
+    tbl = Table(title=f"飞书机器人已加入群聊 · 共 {len(chats)} 个")
+    tbl.add_column("chat_id", style="bold cyan")
+    tbl.add_column("群名称")
+    tbl.add_column("状态")
+    tbl.add_column("推送配置")
+    for c in chats:
+        tbl.add_row(
+            c["chat_id"],
+            c["name"] or "-",
+            c["chat_status"] or "-",
+            "[green]已配置[/green]" if c["already_configured"] else "[dim]未添加[/dim]",
+        )
+    console.print(tbl)
+
+
+@bot_app.command("targets")
+def bot_targets_cmd() -> None:
+    """查看全部飞书推送目标（默认私聊与多群定向策略订阅规则）。"""
+    _, _, _, _, rt_mgr = _load_runtime()
+    targets = rt_mgr.list_feishu_targets()
+    tbl = Table(title=f"飞书多目标定向推送清单 · 共 {len(targets)} 个")
+    tbl.add_column("目标 ID", style="bold cyan")
+    tbl.add_column("名称")
+    tbl.add_column("类型")
+    tbl.add_column("状态")
+    tbl.add_column("推送策略范围")
+    tbl.add_column("运维告警")
+    for t in targets:
+        scope = "[green]全部策略[/green]" if t["receive_all"] else (", ".join(t["strategies"]) or "[dim]未订阅任何策略[/dim]")
+        label = f"{t['name'] or '-'} [dim](默认)[/dim]" if t["is_default"] else (t["name"] or "-")
+        tbl.add_row(
+            t["receive_id"],
+            label,
+            t["receive_id_type"],
+            "[green]启用[/green]" if t["enabled"] else "[yellow]停用[/yellow]",
+            scope,
+            "✓" if t["receive_ops_alerts"] else "-",
+        )
+    console.print(tbl)
+
+
+@bot_app.command("set-target")
+def bot_set_target_cmd(
+    receive_id: str = typer.Argument(..., help="飞书目标 chat_id (oc_xxx) 或 open_id (ou_xxx)"),
+    name: str = typer.Option("", "--name", "-n", help="显示名称（如群名）"),
+    strategies: str = typer.Option(
+        "",
+        "--strategies",
+        "-s",
+        help="逗号分隔的监控策略实例名（如 macro_all_weather_custom,gold_macro_gld_d1）",
+    ),
+    receive_all: bool = typer.Option(False, "--all/--no-all", help="是否接收全部策略信号"),
+    ops_alerts: bool = typer.Option(False, "--ops-alerts/--no-ops-alerts", help="是否接收运维告警与备份通知"),
+    enabled: bool = typer.Option(True, "--enabled/--disabled", help="是否启用向该目标推送"),
+) -> None:
+    """新增或更新飞书群/私聊的定向推送规则（立即生效）。"""
+    _, _, _, _, rt_mgr = _load_runtime()
+    strat_list = [x.strip() for x in strategies.replace("，", ",").split(",") if x.strip()]
+    try:
+        rt_mgr.upsert_feishu_target(
+            receive_id=receive_id,
+            name=name,
+            enabled=enabled,
+            strategies=strat_list,
+            receive_all=receive_all,
+            receive_ops_alerts=ops_alerts,
+        )
+    except ValueError as exc:
+        console.print(f"[bold red]✗ 保存飞书推送目标失败：{exc}[/bold red]")
+        raise typer.Exit(code=1) from exc
+    scope_txt = "全部策略" if receive_all else (", ".join(strat_list) or "无")
+    console.print(f"[bold green]✓ 已保存飞书推送目标[/bold green] `{receive_id}` ({name or '-'}) · 策略: {scope_txt}")
+
+
+@bot_app.command("rm-target")
+def bot_rm_target_cmd(
+    receive_id: str = typer.Argument(..., help="要移除的飞书目标 chat_id / open_id"),
+) -> None:
+    """移除一个自定义飞书推送目标。"""
+    _, _, _, _, rt_mgr = _load_runtime()
+    deleted, _ = rt_mgr.delete_feishu_target(receive_id)
+    if not deleted:
+        console.print(f"[yellow]未找到飞书推送目标 `{receive_id}`。[/yellow]")
+        raise typer.Exit(code=1)
+    console.print(f"[bold green]✓ 已移除飞书推送目标[/bold green] `{receive_id}`")
 
     if rep.errors:
         for cmd_name, err in rep.errors.items():

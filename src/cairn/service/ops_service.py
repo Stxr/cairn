@@ -41,7 +41,7 @@ from cairn.data.storage import MarketDataStore
 from cairn.data.tushare import TushareAuthError
 from cairn.notify.cards import build_ops_alert_card
 from cairn.notify.dispatcher import compute_feishu_sign
-from cairn.notify.lark_bot import LarkAppNotifier
+from cairn.notify.lark_bot import LarkAppNotifier, merge_feishu_targets
 from cairn.service.auth_service import AuthService
 from cairn.service.data_sync_service import (
     DataSource,
@@ -219,17 +219,21 @@ class OpsService:
         if self._explicit_lark_notifier is not None:
             return self._explicit_lark_notifier
         s = self.settings
-        if (
-            s.cairn_feishu_app_id.strip()
-            and s.cairn_feishu_app_secret.strip()
-            and s.cairn_feishu_receive_id.strip()
-        ):
+        if not (s.cairn_feishu_app_id.strip() and s.cairn_feishu_app_secret.strip()):
+            return None
+        targets = merge_feishu_targets(
+            s.cairn_feishu_receive_id,
+            self.state_db.list_feishu_targets(),
+            default_receive_id_type=s.cairn_feishu_receive_id_type,
+        )
+        if any(t.enabled and t.receive_ops_alerts for t in targets):
             return LarkAppNotifier(
                 app_id=s.cairn_feishu_app_id,
                 app_secret=s.cairn_feishu_app_secret,
                 receive_id=s.cairn_feishu_receive_id,
                 receive_id_type=s.cairn_feishu_receive_id_type,
                 domain=s.cairn_feishu_domain,
+                targets=targets,
             )
         return None
 
@@ -265,11 +269,14 @@ class OpsService:
         )
         outcomes: dict[str, bool] = {}
 
-        # 1. Feishu Self-Built App OpenAPI (preferred)
+        # 1. Feishu Self-Built App OpenAPI (preferred; routed only to ops_alert-enabled targets)
         lark_notifier = self._build_lark_notifier()
         if lark_notifier is not None:
             try:
-                ok = await lark_notifier.send_card(card)
+                if self._explicit_lark_notifier is not None:
+                    ok = await lark_notifier.send_card(card)
+                else:
+                    ok = await lark_notifier.send_card(card, ops_alert=True)
                 outcomes["feishu_app"] = bool(ok)
                 if not ok:
                     self.ops_db.safe_record_api_error(

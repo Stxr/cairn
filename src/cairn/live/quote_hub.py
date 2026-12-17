@@ -347,24 +347,25 @@ class QuoteHub:
             self.console.print(f"[yellow]预热拉取 {sym} 最新 K 线失败（将沿用本地缓存）: {exc}[/yellow]")
         return len(tail_cached)
 
-    def _resolve_strategy_policy(self, strategy_name: str) -> tuple[bool, list[str] | None, bool]:
-        """Return `(enabled, target_channels, buy_only)` from SQLite when managed by DB.
+    def _resolve_strategy_policy(self, strategy_name: str) -> tuple[bool, list[str] | None, bool, str]:
+        """Return `(enabled, target_channels, buy_only, strategy_type)` from SQLite when managed by DB.
 
         Defense-in-depth gate so a strategy disabled or deleted in `monitor_strategies`
         can never evaluate bars or push notifications even before a reload finishes.
         """
         if not self._managed_by_db or self.dispatcher.state_db is None:
-            return True, None, False
+            return True, None, False, ""
         try:
             row = self.dispatcher.state_db.get_monitor_strategy(strategy_name)
         except Exception:
-            return True, None, False
+            return True, None, False, ""
         if row is None or not row.get("enabled"):
-            return False, None, False
+            return False, None, False, ""
         raw_channels = row.get("channels") or []
         target_channels = [str(c).strip().lower() for c in raw_channels if str(c).strip()] or None
         buy_only = bool(row.get("buy_only", False))
-        return True, target_channels, buy_only
+        strat_type = str(row.get("type") or "").strip().lower()
+        return True, target_channels, buy_only, strat_type
 
     async def _process_confirmed_bar(
         self,
@@ -431,7 +432,7 @@ class QuoteHub:
                 break
             if strat_period != period or sym not in [s.upper() for s in syms]:
                 continue
-            enabled, target_channels, buy_only = self._resolve_strategy_policy(strat.name)
+            enabled, target_channels, buy_only, strat_type = self._resolve_strategy_policy(strat.name)
             if not enabled:
                 continue
             if not strat.accepts_bar_session(bar):
@@ -441,16 +442,17 @@ class QuoteHub:
             for sig in signals:
                 should_notify = not (buy_only and sig.side != SignalSide.BUY)
                 if should_notify:
-                    if target_channels is not None:
-                        await self.dispatcher.dispatch_message(
-                            NotificationMessage.from_signal(
-                                sig,
-                                kind=NotificationKind.SIGNAL,
-                                target_channels=target_channels,
-                            )
+                    msg_meta: dict[str, Any] = {"strategy_instance": strat.name}
+                    if strat_type:
+                        msg_meta["strategy_type"] = strat_type
+                    await self.dispatcher.dispatch_message(
+                        NotificationMessage.from_signal(
+                            sig,
+                            kind=NotificationKind.SIGNAL,
+                            target_channels=target_channels,
+                            metadata=msg_meta,
                         )
-                    else:
-                        await self.dispatcher.dispatch(sig)
+                    )
                     strat_label = sig.strategy_display_name or sig.strategy
                     self._emit_event(
                         "signal",

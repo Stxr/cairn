@@ -369,9 +369,12 @@ class SignalDispatcher:
         selected = [
             ch
             for ch in self.notifiers
-            if target_set is None
-            or ch.channel_key.lower() in target_set
-            or ch.name.lower() in target_set
+            if (
+                target_set is None
+                or ch.channel_key.lower() in target_set
+                or ch.name.lower() in target_set
+            )
+            and ch.accepts_message(message)
         ]
         results: dict[str, bool] = {}
         if not selected:

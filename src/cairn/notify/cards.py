@@ -365,7 +365,7 @@ def build_ping_card(open_id: str, chat_id: str) -> dict[str, Any]:
         ),
         {
             "tag": "markdown",
-            "content": "<font color='grey'>将上述 open_id 或 chat_id 填入 `~/.cairn/.env` 的 `CAIRN_FEISHU_RECEIVE_ID`，即可接收实时交易信号卡片。发送 `/help` 查看全部指令。</font>",
+            "content": "<font color='grey'>将上述 open_id 或 chat_id 填入 `~/.cairn/.env` 的 `CAIRN_FEISHU_RECEIVE_ID`（支持逗号分隔多目标），或在 Web「系统连接 → 飞书多群定向推送」中为不同群单独订阅策略。发送 `/help` 查看全部指令。</font>",
             "text_size": "notation",
         },
     ]

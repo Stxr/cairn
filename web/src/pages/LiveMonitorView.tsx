@@ -144,6 +144,7 @@ export function LiveMonitorView({
     period: Period;
     symbols: string[];
     channels: string[];
+    feishuTargets: string[];
     buyOnly: boolean;
     enabled: boolean;
     params: Record<string, number>;
@@ -204,6 +205,7 @@ export function LiveMonitorView({
       period: defaultType.includes("macro") || defaultType === "etf_flow_regime" ? "day" : "1m",
       symbols: ["159915.SZ"],
       channels: [],
+      feishuTargets: [],
       buyOnly: false,
       enabled: true,
       params: defaultParams,
@@ -216,6 +218,9 @@ export function LiveMonitorView({
       ...buildStrategyParamDefaults(meta?.params ?? []),
       ...(st.params ?? {}),
     };
+    const subscribedFeishuTargets = (snapshot?.feishu_targets ?? [])
+      .filter((t) => !t.receive_all && t.strategies.includes(st.name))
+      .map((t) => t.receive_id);
     setEditingStrategy({
       isNew: false,
       name: st.name,
@@ -223,6 +228,7 @@ export function LiveMonitorView({
       period: st.period,
       symbols: [...st.symbols],
       channels: st.channels ?? [],
+      feishuTargets: subscribedFeishuTargets,
       buyOnly: Boolean(st.buy_only),
       enabled: st.enabled,
       params: mergedParams,
@@ -273,6 +279,7 @@ export function LiveMonitorView({
         params: editingStrategy.params,
         channels: editingStrategy.channels,
         buy_only: editingStrategy.buyOnly,
+        feishu_targets: editingStrategy.feishuTargets,
       });
       notifyStrategySync(
         editingStrategy.isNew ? "已新增监控策略（已存入数据库）" : "监控策略已更新",
@@ -1620,6 +1627,47 @@ export function LiveMonitorView({
                 </button>
               </div>
             </div>
+            {(() => {
+              const scopedFeishuTargets = (snapshot?.feishu_targets ?? []).filter((t) => !t.receive_all);
+              const feishuIncluded =
+                editingStrategy.channels.length === 0 || editingStrategy.channels.includes("feishu");
+              if (scopedFeishuTargets.length === 0 || !feishuIncluded) return null;
+              return (
+                <div className="flex flex-wrap items-center gap-2 pt-1.5 border-t border-slate-800/70 text-[11px]">
+                  <span className="text-slate-400">同时推送到定向飞书群组:</span>
+                  {scopedFeishuTargets.map((ft) => {
+                    const checked = editingStrategy.feishuTargets.includes(ft.receive_id);
+                    return (
+                      <label
+                        key={ft.receive_id}
+                        title={`${ft.name || ft.receive_id} (${ft.receive_id})${ft.enabled ? "" : " · 当前已停用"}`}
+                        className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 cursor-pointer select-none transition ${
+                          checked
+                            ? "border-sky-500/55 bg-sky-500/15 text-sky-200"
+                            : "border-slate-800 bg-slate-950/70 text-slate-400 hover:border-slate-700"
+                        } ${ft.enabled ? "" : "opacity-55"}`}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={(e) => {
+                            const next = e.target.checked
+                              ? [...editingStrategy.feishuTargets, ft.receive_id]
+                              : editingStrategy.feishuTargets.filter((x) => x !== ft.receive_id);
+                            setEditingStrategy({ ...editingStrategy, feishuTargets: next });
+                          }}
+                          className="h-3 w-3 rounded accent-sky-400 cursor-pointer"
+                        />
+                        <span>{ft.name || ft.receive_id_hint}</span>
+                      </label>
+                    );
+                  })}
+                  <span className="text-[10px] text-slate-500">
+                    （默认私聊已接收全部策略；可在「系统连接」增删群组）
+                  </span>
+                </div>
+              );
+            })()}
           </div>
         )}
 
@@ -1783,6 +1831,25 @@ export function LiveMonitorView({
                             <span className="text-[11px] text-cyan-300/90">
                               {chList.length > 0 ? chList.map((c) => CHANNEL_LABELS[c] ?? c).join("·") : "跟随全局"}
                             </span>
+                            {(() => {
+                              const feishuOn = chList.length === 0 || chList.includes("feishu");
+                              if (!feishuOn) return null;
+                              const matchedGroups = (snapshot?.feishu_targets ?? []).filter(
+                                (t) =>
+                                  t.enabled &&
+                                  !t.is_default &&
+                                  (t.receive_all || t.strategies.includes(st.name))
+                              );
+                              if (matchedGroups.length === 0) return null;
+                              return (
+                                <span
+                                  title={`额外推送飞书群：${matchedGroups.map((g) => g.name || g.receive_id_hint).join("、")}`}
+                                  className="px-1.5 py-0.2 rounded bg-sky-500/15 border border-sky-500/35 text-[10px] text-sky-300"
+                                >
+                                  +{matchedGroups.length}群
+                                </span>
+                              );
+                            })()}
                             {st.buy_only && (
                               <span className="px-1.5 py-0.2 rounded bg-emerald-500/15 border border-emerald-500/30 text-[10px] text-emerald-300">
                                 仅买入

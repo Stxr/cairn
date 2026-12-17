@@ -135,6 +135,7 @@ class NotificationMessage:
         symbol_name: str = "",
         strategy_name: str = "",
         target_channels: list[str] | None = None,
+        metadata: dict[str, Any] | None = None,
     ) -> NotificationMessage:
         sym_label = f"{signal.symbol} {symbol_name.strip()}".strip()
         resolved_strategy = strategy_name.strip() or strategy_display_name(signal)
@@ -159,6 +160,7 @@ class NotificationMessage:
             indicators=dict(signal.indicators),
             severity=severity,
             target_channels=target_channels,
+            metadata=dict(metadata or {}),
         )
 
     @classmethod
@@ -189,6 +191,10 @@ class NotificationChannel(ABC):
 
     name: str = "base"
     channel_key: str = "base"  # logical key used by user channel checkboxes: feishu | weixin | macos | console
+
+    def accepts_message(self, message: NotificationMessage) -> bool:
+        """Return False to cleanly skip delivery when routing rules exclude this channel."""
+        return True
 
     def render(self, message: NotificationMessage) -> Any:
         """Render a `NotificationMessage` into this channel's native representation."""

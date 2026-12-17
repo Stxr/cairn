@@ -21,6 +21,7 @@ import {
   Unlink,
 } from "lucide-react";
 import { Alert } from "../components/ui/Alert";
+import { FeishuTargetsPanel } from "../components/FeishuTargetsPanel";
 import { KpiCard } from "../components/ui/KpiCard";
 import { Select, type SelectOption } from "../components/ui/Select";
 import { SymbolInput } from "../components/ui/SymbolInput";
@@ -1123,7 +1124,7 @@ export function SystemConnectView({
                     type="text"
                     value={feishuReceiveId}
                     onChange={(e) => setFeishuReceiveId(e.target.value)}
-                    placeholder="默认接收人 open_id 或 chat_id"
+                    placeholder="默认接收人 open_id 或 chat_id（支持逗号分隔多目标）"
                     className="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 text-[11px] font-mono-num text-slate-100"
                   />
                   <div className="flex justify-end gap-2">
@@ -1301,6 +1302,14 @@ export function SystemConnectView({
             </button>
           </div>
         </div>
+
+        {/* Feishu Multi-Group / Per-Strategy Routing Panel */}
+        <FeishuTargetsPanel
+          appConfigured={Boolean(feishuChannel?.detail?.app_configured)}
+          testSymbol={testSymbol}
+          onChannelsUpdated={(next) => setChannels(next)}
+          onDataChanged={onDataChanged}
+        />
       </div>
     </div>
   );
