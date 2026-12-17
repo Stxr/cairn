@@ -26,6 +26,7 @@ from typing import Any
 
 from cairn.core.models import AdjustMode, Market, Period, Position, Signal, SignalSide, TradeSessionFilter
 from cairn.data.cn_macro_free import refresh_cn_macro_free
+from cairn.data.ops_log import OpsLogDatabase
 from cairn.data.quota import StateDatabase
 from cairn.data.storage import MARKET_TIMEZONES, MarketDataStore
 from cairn.data.tushare import MacroDataStore
@@ -465,6 +466,7 @@ class MacroSignalService:
 
         results_summary: list[dict[str, Any]] = []
         sent_count = 0
+        ops_db: OpsLogDatabase | None = None
 
         for row_stype, sym, row_params, row_buy_only, row_channels in jobs:
             eval_res = await asyncio.to_thread(
@@ -478,6 +480,8 @@ class MacroSignalService:
             )
             sig: Signal | None = eval_res.pop("signal", None)
             dispatched_outcomes: dict[str, bool] = {}
+            notify_errors: dict[str, str] = {}
+            any_delivered = False
             skipped_reason: str | None = None
             sym_name = self.runtime_manager._resolve_symbol_display_name(sym)
 
@@ -531,18 +535,54 @@ class MacroSignalService:
                                 target_channels=row_channels,
                             )
                             dispatched_outcomes = await dispatcher.dispatch_message(msg, force=True)
+                            notify_errors = dict(getattr(dispatcher, "last_errors", {}) or {})
+                            attempted = {
+                                k: v for k, v in dispatched_outcomes.items() if not k.startswith("_")
+                            }
+                            any_delivered = any(attempted.values())
+                            failed_channels = {
+                                k: notify_errors.get(k) or "deliver returned False"
+                                for k, ok in attempted.items()
+                                if not ok
+                            }
+                            if failed_channels:
+                                if ops_db is None:
+                                    ops_db = OpsLogDatabase(self.store.data_dir / "cairn_ops.sqlite")
+                                for ch_name, err_msg in failed_channels.items():
+                                    ops_db.safe_record_api_error(
+                                        source="notify",
+                                        endpoint=f"{ch_name}:macro_signal",
+                                        error_type="NotifyDeliveryError",
+                                        message=err_msg,
+                                        context={
+                                            "strategy": row_stype,
+                                            "symbol": sym,
+                                            "side": signal_to_send.side.value,
+                                            "price": signal_to_send.price,
+                                            "date": eval_res.get("latest_date"),
+                                            "kind": msg_kind.value,
+                                        },
+                                    )
                             if not is_snapshot:
-                                dispatched_map[state_key] = dedup_key
+                                # Only lock dedup when at least one channel succeeded (or no channel was configured);
+                                # if every attempted channel failed, keep it eligible for automatic retry on next run.
+                                if any_delivered or not attempted:
+                                    dispatched_map[state_key] = dedup_key
+                                else:
+                                    eval_res["delivery_failed"] = True
                                 if paper_order_mgr is not None and Market.from_symbol(sym) != Market.CN:
                                     try:
                                         eval_res["paper_order"] = await paper_order_mgr.submit_signal(signal_to_send)
                                     except Exception as exc:
                                         eval_res["paper_order"] = {"accepted": False, "status": "ERROR", "reason": str(exc)}
-                            sent_count += 1
+                            if any_delivered:
+                                sent_count += 1
 
             eval_res["sync"] = sync_reports.get(sym, "skipped")
-            eval_res["notified"] = bool(dispatched_outcomes)
+            eval_res["notified"] = any_delivered
             eval_res["notify_outcomes"] = dispatched_outcomes
+            if notify_errors:
+                eval_res["notify_errors"] = notify_errors
             if skipped_reason:
                 eval_res["skipped_reason"] = skipped_reason
             results_summary.append(eval_res)

@@ -7,6 +7,7 @@ import base64
 from dataclasses import replace
 import hashlib
 import hmac
+import logging
 import platform
 import subprocess
 import time
@@ -27,6 +28,8 @@ from cairn.notify.channel import (
     indicator_display,
     strategy_display_name,
 )
+
+logger = logging.getLogger(__name__)
 
 
 def compute_feishu_sign(secret: str, timestamp: int) -> str:
@@ -109,13 +112,14 @@ class MacOSNotifier(NotificationChannel):
 
     def render(self, message: NotificationMessage) -> dict[str, str]:
         sig = message.signal
+        sym_display = f"{sig.symbol} {message.symbol_name}".strip() if sig else message.title
         if message.kind == NotificationKind.TEST:
-            title = f"[测试] Cairn · {sig.symbol if sig else message.title}"
+            title = f"[测试] Cairn · {sym_display}"
             subtitle = "联调测试消息（非真实交易信号）"
             sound = "Pop"
         elif message.kind == NotificationKind.SNAPSHOT:
             w_s = f"目标仓位 {sig.target_weight * 100:.0f}%" if sig and sig.target_weight is not None else "无新调仓"
-            title = f"[快照] Cairn · {sig.symbol if sig else message.title}"
+            title = f"[快照] Cairn · {sym_display}"
             subtitle = f"盘后状态快照 · {w_s}（今日无新信号）"
             sound = "Pop"
         elif message.kind == NotificationKind.ALERT:
@@ -124,8 +128,7 @@ class MacOSNotifier(NotificationChannel):
             sound = "Basso"
         else:
             side = sig.side.value if sig else "SIGNAL"
-            sym = sig.symbol if sig else message.title
-            title = f"Cairn {side} · {sym}"
+            title = f"Cairn {side} · {sym_display}"
             strat_cn = (message.strategy_name.strip() or strategy_display_name(sig)) if sig else ""
             subtitle = (
                 f"{strat_cn} @ {sig.price:.4f} ({sig.market.value})"
@@ -189,14 +192,17 @@ class FeishuWebhookNotifier(NotificationChannel):
             is_buy = sig is not None and sig.side == SignalSide.BUY
             template = "green" if is_buy else "red"
             side_label = "买入信号 BUY" if is_buy else "卖出信号 SELL"
+            sym_display = f"{sig.symbol} {message.symbol_name}".strip() if sig else ""
             header_title = (
-                f"[Cairn] {side_label} · {sig.symbol} ({sig.market.value})"
+                f"[Cairn] {side_label} · {sym_display} ({sig.market.value})"
                 if sig
                 else f"[Cairn] {message.title}"
             )
 
         body_lines: list[str] = []
         if sig is not None:
+            sym_md = f"`{sig.symbol}` {message.symbol_name}".strip()
+            body_lines.append(f"**标的**: {sym_md} ({sig.market.value})")
             exec_note = "仅信号推送（A股锁定只读）" if sig.market == Market.CN else "信号提醒"
             timing = "日线(D1)收盘触发 → 建议下个交易日开盘操作" if sig.period == Period.DAY else f"周期 `{sig.period.value}`"
             body_lines.append(f"**参考价**: `{sig.price:.4f}`  |  **时机**: {timing}")
@@ -259,6 +265,7 @@ class SignalDispatcher:
         self.paused: bool = False
         self._last_sent: dict[tuple[str, str, str], float] = {}
         self._muted_until: dict[str, float] = {}
+        self.last_errors: dict[str, str] = {}
 
     def mute_symbol(self, symbol: str, seconds: int = 3600) -> None:
         self._muted_until[symbol.upper()] = time.monotonic() + max(seconds, 0)
@@ -305,18 +312,29 @@ class SignalDispatcher:
         if not sym_name and self.state_db is not None:
             sym = sig.symbol.upper().strip()
             try:
-                names = self.state_db.get_catalog_names([sym])
-                sym_name = str(names.get(sym) or "").strip()
-                if not sym_name:
-                    st = self.state_db.get_static(sym)
-                    if st and (st.name_zh or st.name_en):
-                        sym_name = (st.name_zh or st.name_en).strip()
+                if hasattr(self.state_db, "resolve_symbol_name"):
+                    sym_name = str(self.state_db.resolve_symbol_name(sym) or "").strip()
+                else:
+                    names = self.state_db.lookup_catalog_names([sym])
+                    sym_name = str(names.get(sym) or "").strip()
+                    if not sym_name:
+                        st = self.state_db.get_static(sym)
+                        if st and (st.name_zh or st.name_en):
+                            sym_name = (st.name_zh or st.name_en).strip()
             except Exception:
                 pass
 
-        if strat_cn == message.strategy_name and sym_name == message.symbol_name:
+        new_title = message.title
+        if sym_name and sym_name not in new_title and sig.symbol in new_title:
+            new_title = new_title.replace(sig.symbol, f"{sig.symbol} {sym_name}", 1)
+
+        if (
+            strat_cn == message.strategy_name
+            and sym_name == message.symbol_name
+            and new_title == message.title
+        ):
             return message
-        return replace(message, strategy_name=strat_cn, symbol_name=sym_name)
+        return replace(message, title=new_title, strategy_name=strat_cn, symbol_name=sym_name)
 
     async def dispatch_message(
         self,
@@ -327,6 +345,8 @@ class SignalDispatcher:
         now = time.monotonic()
         message = self._enrich_message(message)
         sig = message.signal
+        self.last_errors = {}
+        cooldown_key: tuple[str, str, str] | None = None
 
         if message.kind == NotificationKind.SIGNAL and sig is not None:
             if not force and self.paused:
@@ -336,8 +356,8 @@ class SignalDispatcher:
             if not force and self.is_in_cooldown(sig, now=now):
                 return {"_skipped_cooldown": True}
 
-            key = (sig.strategy, sig.symbol.upper(), sig.side.value)
-            self._last_sent[key] = now
+            cooldown_key = (sig.strategy, sig.symbol.upper(), sig.side.value)
+            self._last_sent[cooldown_key] = now
             if self.state_db is not None:
                 self.state_db.log_signal(sig)
 
@@ -361,7 +381,30 @@ class SignalDispatcher:
             return_exceptions=True,
         )
         for ch, outcome in zip(selected, outcomes, strict=True):
-            results[ch.name] = bool(outcome) if not isinstance(outcome, Exception) else False
+            if isinstance(outcome, Exception):
+                results[ch.name] = False
+                err_str = f"{type(outcome).__name__}: {outcome}"
+                self.last_errors[ch.name] = err_str
+                logger.warning(
+                    "Notification channel '%s' raised %s (symbol=%s)",
+                    ch.name,
+                    err_str,
+                    sig.symbol if sig else "-",
+                )
+            else:
+                ok = bool(outcome)
+                results[ch.name] = ok
+                if not ok:
+                    ch_err = str(getattr(ch, "last_error", "") or "").strip()
+                    self.last_errors[ch.name] = ch_err or "deliver returned False"
+                    logger.warning(
+                        "Notification channel '%s' failed: %s (symbol=%s)",
+                        ch.name,
+                        self.last_errors[ch.name],
+                        sig.symbol if sig else "-",
+                    )
+        if cooldown_key is not None and results and not any(results.values()):
+            self._last_sent.pop(cooldown_key, None)
         return results
 
     async def dispatch(self, signal: Signal, force: bool = False) -> dict[str, bool]:

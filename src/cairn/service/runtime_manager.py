@@ -239,17 +239,10 @@ class RuntimeManager:
         return None
 
     def _resolve_symbol_display_name(self, symbol: str) -> str:
-        sym = symbol.upper().strip()
         try:
-            names = self.state_db.get_catalog_names([sym])
-            if names.get(sym):
-                return names[sym]
-            st = self.state_db.get_static(sym)
-            if st and (st.name_zh or st.name_en):
-                return st.name_zh or st.name_en
+            return self.state_db.resolve_symbol_name(symbol)
         except Exception:
-            pass
-        return ""
+            return ""
 
     def build_weixin_notifier(self) -> WeixinNotifier | None:
         s = self.auth_service.settings

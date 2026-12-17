@@ -643,6 +643,19 @@ class StateDatabase:
                 out[str(r["symbol"]).upper()] = name
         return out
 
+    def resolve_symbol_name(self, symbol: str) -> str:
+        """Resolve canonical display name for a single symbol (catalog preferred, static fallback)."""
+        sym = symbol.strip().upper()
+        if not sym:
+            return ""
+        names = self.lookup_catalog_names([sym])
+        if names.get(sym):
+            return names[sym]
+        st = self.get_static(sym)
+        if st and (st.name_zh or st.name_en):
+            return (st.name_zh or st.name_en).strip()
+        return ""
+
     def search_symbol_catalog(
         self,
         query: str,

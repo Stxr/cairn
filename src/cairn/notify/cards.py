@@ -311,6 +311,7 @@ def build_signal_card(
         else "无"
     )
     field_rows: list[tuple[str, str]] = [
+        ("标的", f"`{signal.symbol}` {symbol_name}".strip()),
         ("策略名称", strat_cn),
         ("触发时机", timing_text),
     ]

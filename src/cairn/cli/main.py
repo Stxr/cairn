@@ -2746,6 +2746,8 @@ def ops_macro_signal_cmd(
             console.print(f"    最近信号: {ls.get('date')} {ls.get('side')} @{ls.get('price')} · {ls.get('reason')}")
         if r.get("notify_outcomes"):
             console.print(f"    推送回执: {r['notify_outcomes']}")
+        if r.get("notify_errors"):
+            console.print(f"    [yellow]推送失败详情: {r['notify_errors']}[/yellow]")
 
 
 @ops_app.command("gold-radar")

@@ -451,3 +451,138 @@ def test_weixin_notifier_retries_tokenless_on_stale_context_token(tmp_path: Path
     assert load_weixin_account(acct_path).context_token == ""
 
 
+async def test_macro_signal_does_not_dedup_when_all_channels_fail_and_logs_ops_error(tmp_path: Path) -> None:
+    """When every notification channel fails, dedup must NOT lock and errors must be logged to api_error_logs."""
+    from cairn.core.config import CairnSettings
+    from cairn.core.models import Bar, TradeSessionFilter
+    from cairn.data.ops_log import OpsLogDatabase
+    from cairn.data.storage import MarketDataStore
+    from cairn.data.tushare import MacroDataStore
+    from cairn.notify.channel import NotificationChannel
+    from cairn.notify.dispatcher import SignalDispatcher
+    from cairn.service.auth_service import AuthService
+    from cairn.service.data_sync_service import DataSyncService
+    from cairn.service.macro_signal_service import MacroSignalService
+    from cairn.service.runtime_manager import RuntimeManager
+
+    cfg = CairnSettings(
+        CAIRN_HOME=tmp_path,
+        CAIRN_NOTIFY_MACOS=False,
+        CAIRN_MACRO_WATCH_SYMBOLS="159915.SZ",
+    )
+    cfg.ensure_dirs()
+    db = StateDatabase(cfg.cairn_data_dir / "cairn_state.sqlite")
+    store = MarketDataStore(cfg.cairn_data_dir, db)
+    macro = MacroDataStore(cfg.cairn_data_dir)
+    uni_path = tmp_path / "universe.yaml"
+    strat_path = tmp_path / "strategies.yaml"
+    uni_path.write_text("markets: {}\n", encoding="utf-8")
+    strat_path.write_text("strategies: []\n", encoding="utf-8")
+
+    base_dt = datetime(2026, 8, 1, 16, 0, tzinfo=timezone.utc)
+    bars: list[Bar] = []
+    cn10y_rows: list[dict[str, Any]] = []
+    idx_rows: list[dict[str, Any]] = []
+    for i in range(65):
+        dt = base_dt + timedelta(days=i)
+        d8 = (dt + timedelta(hours=8)).strftime("%Y%m%d")
+        close = 2.00 if i < 64 else 2.50
+        bars.append(
+            Bar(
+                symbol="159915.SZ",
+                market=Market.CN,
+                period=Period.DAY,
+                timestamp=dt,
+                open=close,
+                high=close * 1.01,
+                low=close * 0.99,
+                close=close,
+                volume=100_000,
+                raw_volume=1000,
+                turnover=close * 100_000,
+            )
+        )
+        cn10y_rows.append({"trade_date": d8, "curve_term": "10.0000", "yield": "2.000000"})
+        idx_rows.append({"ts_code": "000300.SH", "trade_date": d8, "pe": 20.0 if i < 64 else 12.0, "pe_ttm": 20.0 if i < 64 else 12.0})
+
+    store.save_bars(bars, session=TradeSessionFilter.INTRADAY)
+    macro.upsert_rows("macro", "CN10Y", cn10y_rows, unique_cols=["trade_date"], sort_col="trade_date")
+    macro.upsert_rows("index_dailybasic", "000300.SH", idx_rows, unique_cols=["ts_code", "trade_date"], sort_col="trade_date")
+
+    auth_svc = AuthService(settings=cfg, state_db=db, store=store, env_path=cfg.env_file_path)
+    runtime_mgr = RuntimeManager(
+        auth_service=auth_svc,
+        state_db=db,
+        store=store,
+        universe_path=uni_path,
+        strategies_path=strat_path,
+    )
+    sync_svc = DataSyncService(
+        auth_service=auth_svc,
+        state_db=db,
+        store=store,
+        universe_path=uni_path,
+    )
+
+    fail_mode = {"fail": True}
+
+    class _ToggleChannel(NotificationChannel):
+        def __init__(self, ch_name: str, err_text: str) -> None:
+            self.name = ch_name
+            self.channel_key = ch_name
+            self.last_error = ""
+            self._err_text = err_text
+
+        async def deliver(self, rendered: Any) -> bool:
+            if fail_mode["fail"]:
+                self.last_error = self._err_text
+                return False
+            self.last_error = ""
+            return True
+
+    runtime_mgr.build_dispatcher = lambda: SignalDispatcher(  # type: ignore[method-assign]
+        notifiers=[
+            _ToggleChannel("feishu_app", "RemoteProtocolError: Server disconnected"),
+            _ToggleChannel("weixin", "微信 iLink 会话已失效"),
+        ],
+        state_db=db,
+        cooldown_seconds=0,
+    )
+
+    svc = MacroSignalService(
+        runtime_manager=runtime_mgr,
+        data_sync_service=sync_svc,
+        state_db=db,
+        store=store,
+        macro_store=macro,
+    )
+
+    # 1st scan: all channels fail -> must NOT lock dedup, must capture notify_errors & api_error_logs
+    rep1 = await svc.run_scan(sync_data=False, refresh_macro=False, notify=True)
+    assert rep1["sent_count"] == 0
+    r0 = rep1["results"][0]
+    assert r0["notified"] is False
+    assert r0["delivery_failed"] is True
+    assert r0["notify_outcomes"] == {"feishu_app": False, "weixin": False}
+    assert "Server disconnected" in r0["notify_errors"]["feishu_app"]
+    assert "会话已失效" in r0["notify_errors"]["weixin"]
+
+    ops_db = OpsLogDatabase(cfg.cairn_data_dir / "cairn_ops.sqlite")
+    errs = ops_db.list_api_errors(source="notify", limit=10)
+    assert len(errs) == 2
+    assert {e["endpoint"] for e in errs} == {"feishu_app:macro_signal", "weixin:macro_signal"}
+
+    # 2nd scan after network recovers -> retries automatically and succeeds
+    fail_mode["fail"] = False
+    rep2 = await svc.run_scan(sync_data=False, refresh_macro=False, notify=True)
+    assert rep2["sent_count"] == 1
+    assert rep2["results"][0]["notified"] is True
+    assert rep2["results"][0]["notify_outcomes"] == {"feishu_app": True, "weixin": True}
+
+    # 3rd scan -> now deduplicated cleanly
+    rep3 = await svc.run_scan(sync_data=False, refresh_macro=False, notify=True)
+    assert rep3["sent_count"] == 0
+    assert rep3["results"][0]["skipped_reason"] == "already_dispatched_today"
+
+
+

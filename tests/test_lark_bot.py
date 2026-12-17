@@ -161,6 +161,78 @@ async def test_lark_app_notifier_send_success_and_error() -> None:
     )
     assert await fail_notifier.send(_sample_signal()) is False
     assert "99991672" in fail_notifier.last_error
+    assert len(fail_svc.requests) == 1  # non-transient permission error must NOT retry
+
+
+async def test_lark_app_notifier_retries_transient_errors_and_recovers() -> None:
+    class _FlakyService:
+        def __init__(self, outcomes: list[object]) -> None:
+            self._outcomes = list(outcomes)
+            self.calls = 0
+
+        async def acreate(self, req: object) -> object:
+            self.calls += 1
+            item = self._outcomes.pop(0)
+            if isinstance(item, Exception):
+                raise item
+            return item
+
+    # 1. Transient network error followed by success -> recovers on 2nd attempt
+    svc1 = _FlakyService(
+        [
+            ConnectionResetError("Server disconnected without sending a response."),
+            SimpleNamespace(success=lambda: True, code=0, msg="ok"),
+        ]
+    )
+    notifier1 = LarkAppNotifier(
+        app_id="cli_test",
+        app_secret="sec_test",
+        receive_id="ou_owner_1",
+        client=SimpleNamespace(im=SimpleNamespace(v1=SimpleNamespace(message=svc1))),
+        max_retries=2,
+        retry_backoff=0.0,
+    )
+    assert await notifier1.send(_sample_signal()) is True
+    assert svc1.calls == 2
+    assert notifier1.last_error == ""
+
+    # 2. Transient Feishu rate-limit code (99991400) -> retries and succeeds
+    svc2 = _FlakyService(
+        [
+            SimpleNamespace(success=lambda: False, code=99991400, msg="rate limit"),
+            SimpleNamespace(success=lambda: True, code=0, msg="ok"),
+        ]
+    )
+    notifier2 = LarkAppNotifier(
+        app_id="cli_test",
+        app_secret="sec_test",
+        receive_id="ou_owner_1",
+        client=SimpleNamespace(im=SimpleNamespace(v1=SimpleNamespace(message=svc2))),
+        max_retries=2,
+        retry_backoff=0.0,
+    )
+    assert await notifier2.send(_sample_signal()) is True
+    assert svc2.calls == 2
+
+    # 3. Exhausted retries -> returns False and preserves exact exception message in last_error
+    svc3 = _FlakyService(
+        [
+            TimeoutError("connect timed out"),
+            TimeoutError("connect timed out"),
+            TimeoutError("connect timed out"),
+        ]
+    )
+    notifier3 = LarkAppNotifier(
+        app_id="cli_test",
+        app_secret="sec_test",
+        receive_id="ou_owner_1",
+        client=SimpleNamespace(im=SimpleNamespace(v1=SimpleNamespace(message=svc3))),
+        max_retries=2,
+        retry_backoff=0.0,
+    )
+    assert await notifier3.send(_sample_signal()) is False
+    assert svc3.calls == 3
+    assert "TimeoutError" in notifier3.last_error
 
 
 async def test_lark_command_router_cards_and_callbacks(tmp_path: Path) -> None:

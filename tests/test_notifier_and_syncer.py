@@ -501,3 +501,118 @@ async def test_dispatcher_enriches_strategy_name_from_state_db_fallback(tmp_path
     assert captured[0].strategy_name == "日内开盘动量（零隔夜）"
 
 
+async def test_dispatcher_enriches_symbol_name_across_all_channels(tmp_path: Path) -> None:
+    """SignalDispatcher must resolve symbol names from symbol_catalog / security_static and render them on every channel."""
+    import json
+    from io import StringIO
+
+    from rich.console import Console
+
+    from cairn.core.models import SecurityStatic
+    from cairn.notify.cards import build_notification_card
+    from cairn.notify.channel import NotificationChannel, NotificationKind, NotificationMessage
+    from cairn.notify.dispatcher import ConsoleNotifier, FeishuWebhookNotifier, MacOSNotifier
+    from cairn.notify.weixin_bot import render_weixin_notification_markdown
+
+    db = StateDatabase(tmp_path / "state.sqlite")
+    db.upsert_catalog_entries(
+        [
+            {"symbol": "MU.US", "market": "US", "name_zh": "美光科技", "name_en": "Micron Tech"},
+        ]
+    )
+    db.upsert_static(
+        SecurityStatic(
+            symbol="GLD.US",
+            market=Market.US,
+            currency="USD",
+            lot_size=1,
+            name_zh="黄金 ETF - SPDR",
+            name_en="SPDR Gold Shares",
+        )
+    )
+
+    assert db.resolve_symbol_name("mu.us") == "美光科技"
+    assert db.resolve_symbol_name("GLD.US") == "黄金 ETF - SPDR"
+    assert db.resolve_symbol_name("UNKNOWN.US") == ""
+
+    captured: list[NotificationMessage] = []
+
+    class _CaptureChannel(NotificationChannel):
+        name = "capture"
+        channel_key = "capture"
+
+        def render(self, message: NotificationMessage) -> NotificationMessage:
+            return message
+
+        async def deliver(self, rendered: object) -> bool:
+            assert isinstance(rendered, NotificationMessage)
+            captured.append(rendered)
+            return True
+
+    disp = SignalDispatcher([_CaptureChannel()], state_db=db, cooldown_seconds=0)
+    sig_mu = Signal(
+        signal_id="sig-mu-1",
+        strategy="trend_pullback_swing",
+        symbol="MU.US",
+        market=Market.US,
+        period=Period.DAY,
+        side=SignalSide.BUY,
+        price=739.65,
+        timestamp=datetime(2026, 12, 14, 5, 0, tzinfo=timezone.utc),
+        reason="强势趋势回踩买入",
+    )
+    await disp.dispatch(sig_mu)
+    assert len(captured) == 1
+    msg = captured[0]
+    assert msg.symbol_name == "美光科技"
+    assert "MU.US 美光科技" in msg.title
+
+    # 1. Feishu App Card 2.0 (title + summary + body field)
+    card = build_notification_card(msg)
+    assert "MU.US 美光科技" in card["header"]["title"]["content"]
+    assert "MU.US 美光科技" in card["config"]["summary"]["content"]
+    fields_div = next(el for el in card["body"]["elements"] if el.get("tag") == "div")
+    assert "`MU.US` 美光科技" in json.dumps(fields_div, ensure_ascii=False)
+
+    # 2. Feishu Webhook
+    hook = FeishuWebhookNotifier("https://example.com/hook").render(msg, now_ts=1700000000)
+    assert "MU.US 美光科技" in hook["card"]["header"]["title"]["content"]
+    assert "`MU.US` 美光科技" in json.dumps(hook, ensure_ascii=False)
+
+    # 3. Weixin Markdown (heading + table row)
+    wx_md = render_weixin_notification_markdown(msg)
+    assert "### 🟢 买入 / 加仓信号 · MU.US 美光科技" in wx_md
+    assert "| 标的 | `MU.US 美光科技` (US) |" in wx_md
+
+    # 4. macOS desktop notification
+    mac_payload = MacOSNotifier().render(msg)
+    assert "MU.US 美光科技" in mac_payload["title"]
+
+    # 5. Console
+    buf = StringIO()
+    cn = ConsoleNotifier(Console(file=buf, force_terminal=False, width=120))
+    cn.console.print(cn.render(msg))
+    assert "MU.US 美光科技" in buf.getvalue()
+
+    # 6. Snapshot fallback to security_static (GLD.US)
+    sig_gld = Signal(
+        signal_id="sig-gld-snap",
+        strategy="gold_macro_all_weather",
+        symbol="GLD.US",
+        market=Market.US,
+        period=Period.DAY,
+        side=SignalSide.BUY,
+        price=335.09,
+        timestamp=datetime(2026, 12, 16, 5, 0, tzinfo=timezone.utc),
+        reason="今日仓位维持 58% 无变动",
+        target_weight=0.58,
+    )
+    await disp.dispatch_message(NotificationMessage.from_signal(sig_gld, kind=NotificationKind.SNAPSHOT), force=True)
+    snap_msg = captured[-1]
+    assert snap_msg.symbol_name == "黄金 ETF - SPDR"
+    assert "GLD.US 黄金 ETF - SPDR" in snap_msg.title
+    snap_card = build_notification_card(snap_msg)
+    assert "GLD.US 黄金 ETF - SPDR" in snap_card["header"]["title"]["content"]
+
+
+

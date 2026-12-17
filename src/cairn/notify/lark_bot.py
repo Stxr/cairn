@@ -89,6 +89,19 @@ def infer_receive_id_type(receive_id: str, configured: str = "auto") -> str:
     return "user_id"
 
 
+_TRANSIENT_LARK_CODES: frozenset[int] = frozenset(
+    {
+        2200,      # internal server error
+        99991400,  # request rate limit / busy
+        99991401,
+        99991403,
+        99991429,  # too many requests
+        1061045,   # transient service unavailable
+        1254290,   # too many requests
+    }
+)
+
+
 class LarkAppNotifier(NotificationChannel):
     """Outbound Feishu channel using official `lark-oapi` Self-Built App OpenAPI."""
 
@@ -103,12 +116,16 @@ class LarkAppNotifier(NotificationChannel):
         receive_id_type: str = "auto",
         domain: str = "feishu",
         client: Any | None = None,
+        max_retries: int = 2,
+        retry_backoff: float = 1.0,
     ) -> None:
         self.app_id = app_id.strip()
         self.app_secret = app_secret.strip()
         self.receive_id = receive_id.strip()
         self.receive_id_type = infer_receive_id_type(self.receive_id, receive_id_type)
         self.domain_url = resolve_lark_domain(domain)
+        self.max_retries = max(0, int(max_retries))
+        self.retry_backoff = max(0.0, float(retry_backoff))
         self.last_error: str = ""
         self._client = client or (
             lark.Client.builder()
@@ -179,11 +196,30 @@ class LarkAppNotifier(NotificationChannel):
             .request_body(body_builder.build())
             .build()
         )
-        resp = await self._client.im.v1.message.acreate(req)
-        if resp.success():
-            self.last_error = ""
-            return True
-        self.last_error = f"code={resp.code}, msg={resp.msg}"
+        attempts = self.max_retries + 1
+        for attempt in range(attempts):
+            try:
+                resp = await self._client.im.v1.message.acreate(req)
+            except Exception as exc:
+                self.last_error = f"{type(exc).__name__}: {exc}"
+                if attempt + 1 < attempts:
+                    if self.retry_backoff > 0:
+                        await asyncio.sleep(self.retry_backoff * (2**attempt))
+                    continue
+                return False
+
+            if resp.success():
+                self.last_error = ""
+                return True
+
+            self.last_error = f"code={resp.code}, msg={resp.msg}"
+            raw_status = int(getattr(getattr(resp, "raw", None), "status_code", 0) or 0)
+            is_transient = (resp.code in _TRANSIENT_LARK_CODES) or (raw_status >= 500)
+            if is_transient and attempt + 1 < attempts:
+                if self.retry_backoff > 0:
+                    await asyncio.sleep(self.retry_backoff * (2**attempt))
+                continue
+            return False
         return False
 
     def reply_card_sync(self, message_id: str, card: dict[str, Any]) -> bool:

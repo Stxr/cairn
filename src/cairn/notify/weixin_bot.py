@@ -102,12 +102,13 @@ def render_weixin_notification_markdown(message: NotificationMessage, *, fallbac
     sig = message.signal
     sym_name = (message.symbol_name or fallback_symbol_name).strip()
 
+    sym_display = f"{sig.symbol} {sym_name}".strip() if sig else ""
+    sym_tag = f" · {sym_display}" if sym_display else ""
+
     if message.kind == NotificationKind.TEST:
-        sym_tag = f" · {sig.symbol}" if sig else ""
         heading = f"### 🧪 通道联调测试{sym_tag}"
         quote_line = "> ℹ️ **这是一条联调测试消息** · 非真实交易信号，无需操作"
     elif message.kind == NotificationKind.SNAPSHOT:
-        sym_tag = f" · {sig.symbol}" if sig else ""
         heading = f"### 📋 盘后状态快照{sym_tag}"
         quote_line = "> ℹ️ **今日仓位无变动（仅状态巡检快照）** · 无需加仓或减仓"
     elif message.kind == NotificationKind.ALERT:
@@ -117,7 +118,6 @@ def render_weixin_notification_markdown(message: NotificationMessage, *, fallbac
     else:
         is_buy = sig is not None and sig.side == SignalSide.BUY
         side_title = "🟢 买入 / 加仓信号" if is_buy else "🔴 卖出 / 减仓信号"
-        sym_tag = f" · {sig.symbol}" if sig else ""
         heading = f"### {side_title}{sym_tag}"
         if sig is not None and sig.period == Period.DAY:
             quote_line = (
