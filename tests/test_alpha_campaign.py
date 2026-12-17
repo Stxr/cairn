@@ -96,13 +96,13 @@ def test_build_alpha_plan_and_drawdown_brake(tmp_path: Path) -> None:
     assert "7747.HK" not in syms
     assert plan_normal.diagnostics["total_gross_leverage"] <= cfg.max_total_gross_leverage + 1e-4
 
-    # Drawdown > 15% triggers drawdown brake
-    plan_brake = build_alpha_plan(store, cfg, current_drawdown_pct=0.18)
+    # Drawdown > 25% triggers drawdown brake
+    plan_brake = build_alpha_plan(store, cfg, current_drawdown_pct=0.28)
     assert plan_brake.leverage_scale == cfg.drawdown_brake_scale
     assert plan_brake.diagnostics["total_gross_leverage"] < plan_normal.diagnostics["total_gross_leverage"]
 
-    # Drawdown >= 30% triggers hard kill (0 target leverage)
-    plan_kill = build_alpha_plan(store, cfg, current_drawdown_pct=0.31)
+    # Drawdown >= 45% triggers hard kill (0 target leverage)
+    plan_kill = build_alpha_plan(store, cfg, current_drawdown_pct=0.46)
     assert plan_kill.leverage_scale == 0.0
     assert plan_kill.legs == []
 
@@ -334,5 +334,167 @@ def test_catalyst_overlay_veto_cap_and_expiry(tmp_path: Path) -> None:
     assert "OLD.US" not in syms
     assert "US11.US" not in syms
     assert any("VETO_LONG:US11.US" in v for v in plan.diagnostics.get("catalyst_vetoes", []))
+
+
+def test_rebalancer_skips_inflight_and_waits_for_close_settlement(tmp_path: Path) -> None:
+    db, store = _seed_synthetic_store(tmp_path)
+    settings = CairnSettings(
+        CAIRN_HOME=tmp_path,
+        CAIRN_AUTH_MODE="token",
+        CAIRN_EXECUTION_MODE=ExecutionMode.PAPER,
+    )
+    cfg = AlphaCampaignConfig(us_top_k=2, us_short_k=0, hk_core_top_k=0)
+
+    # Plan will pick top 2 US symbols (US11.US and US10.US).
+    # Pretend we hold US00.US (must close) and US10.US already has an in-flight WaitToNew order.
+    call_log: list[str] = []
+
+    fake_tctx = MagicMock()
+    fake_tctx.account_balance = AsyncMock(
+        return_value=[
+            SimpleNamespace(
+                currency="HKD",
+                net_assets=Decimal("780000"),
+                buy_power=Decimal("300000"),
+                max_finance_amount=Decimal("2000000"),
+                cash_infos=[],
+            )
+        ]
+    )
+    fake_tctx.stock_positions = AsyncMock(
+        return_value=SimpleNamespace(
+            channels=[
+                SimpleNamespace(
+                    account_channel="lb_papertrading",
+                    positions=[
+                        SimpleNamespace(
+                            symbol="US00.US",
+                            quantity=Decimal("100"),
+                            available_quantity=Decimal("100"),
+                            cost_price=Decimal("50.0"),
+                            currency="USD",
+                        )
+                    ],
+                )
+            ]
+        )
+    )
+    fake_tctx.today_orders = AsyncMock(
+        return_value=[
+            SimpleNamespace(symbol="US10.US", status="OrderStatus.WaitToNew"),
+        ]
+    )
+
+    async def fake_est(**kwargs):
+        call_log.append(f"est:{kwargs['symbol']}")
+        return SimpleNamespace(cash_max_qty=Decimal("1000"), margin_max_qty=Decimal("1000"))
+
+    async def fake_submit(**kwargs):
+        call_log.append(f"submit:{kwargs['symbol']}")
+        return SimpleNamespace(order_id=f"oid-{kwargs['symbol']}")
+
+    async def fake_detail(order_id: str):
+        call_log.append(f"detail:{order_id}")
+        return SimpleNamespace(status="OrderStatus.Filled")
+
+    fake_tctx.estimate_max_purchase_quantity = AsyncMock(side_effect=fake_est)
+    fake_tctx.submit_order = AsyncMock(side_effect=fake_submit)
+    fake_tctx.order_detail = AsyncMock(side_effect=fake_detail)
+
+    fake_qctx = MagicMock()
+    fake_qctx.quote = AsyncMock(
+        side_effect=lambda syms: [
+            SimpleNamespace(symbol=s, last_done=Decimal("100.0"), prev_close=Decimal("100.0"))
+            for s in syms
+        ]
+    )
+
+    rebal = PaperPortfolioRebalancer(
+        settings=settings,
+        state_db=db,
+        store=store,
+        trade_ctx=fake_tctx,
+        quote_ctx=fake_qctx,
+        config=cfg,
+    )
+    res = asyncio.run(
+        rebal.execute_rebalance(
+            markets={"US"},
+            execute=True,
+            close_settle_timeout_sec=1.0,
+        )
+    )
+    by_sym = {r["symbol"]: r for r in res["execution_results"]}
+    assert by_sym["US10.US"]["status"] == "SKIPPED_INFLIGHT"
+    assert by_sym["US00.US"]["accepted"] is True
+    assert by_sym["US11.US"]["accepted"] is True
+    # Closing order US00.US MUST be polled via order_detail BEFORE opening order US11.US runs estimate/submit
+    assert call_log.index("submit:US00.US") < call_log.index("detail:oid-US00.US")
+    assert call_log.index("detail:oid-US00.US") < call_log.index("est:US11.US")
+
+
+def test_hk_semi2x_blocks_on_live_soxx_crash_and_stale_data(tmp_path: Path) -> None:
+    _, store = _seed_synthetic_store(tmp_path)
+    cfg = AlphaCampaignConfig(us_top_k=4, us_short_k=2, hk_core_top_k=3)
+
+    # Normal synthetic SOXX is bullish & fresh -> 7709.HK enters
+    plan_bull = build_alpha_plan(store, cfg)
+    assert "7709.HK" in {l.symbol for l in plan_bull.legs}
+
+    # Live overnight SOXX crash (-5%) MUST trigger hard circuit breaker and block 7709.HK
+    plan_crash = build_alpha_plan(
+        store,
+        cfg,
+        live_soxx_quote={"last_done": 128.74, "prev_close": 135.55, "trade_date": "20261210"},
+    )
+    assert "7709.HK" not in {l.symbol for l in plan_crash.legs}
+    assert plan_crash.diagnostics["hk_semi2x"]["7709.HK"]["us_semi_crash"] is True
+    assert plan_crash.diagnostics["hk_semi2x"]["7709.HK"]["used_live_soxx"] is True
+
+
+def test_rebalancer_scales_weights_within_broker_im_budget(tmp_path: Path) -> None:
+    db, store = _seed_synthetic_store(tmp_path)
+    settings = CairnSettings(
+        CAIRN_HOME=tmp_path,
+        CAIRN_AUTH_MODE="token",
+        CAIRN_EXECUTION_MODE=ExecutionMode.PAPER,
+    )
+    cfg = AlphaCampaignConfig(us_long_gross=2.20, us_short_gross=1.00, us_top_k=4, us_short_k=2, hk_core_gross=0.0, hk_core_top_k=0)
+
+    fake_tctx = MagicMock()
+    fake_tctx.account_balance = AsyncMock(
+        return_value=[
+            SimpleNamespace(
+                currency="HKD",
+                net_assets=Decimal("700000"),
+                buy_power=Decimal("700000"),
+                max_finance_amount=Decimal("3200000"),
+                cash_infos=[],
+            )
+        ]
+    )
+    fake_tctx.stock_positions = AsyncMock(
+        return_value=SimpleNamespace(channels=[SimpleNamespace(account_channel="lb_papertrading", positions=[])])
+    )
+    # Pretend every symbol has IM = 1.00 -> total raw IM = 3.20 > 0.92 -> must proportionally scale down to <= 0.92!
+    fake_tctx.margin_ratio = AsyncMock(return_value=SimpleNamespace(im_factor=Decimal("1.00"), mm_factor=Decimal("1.00")))
+
+    fake_qctx = MagicMock()
+    fake_qctx.quote = AsyncMock(
+        side_effect=lambda syms: [
+            SimpleNamespace(symbol=s, last_done=Decimal("100.0"), prev_close=Decimal("100.0"))
+            for s in syms
+        ]
+    )
+
+    rebal = PaperPortfolioRebalancer(
+        settings=settings, state_db=db, store=store, trade_ctx=fake_tctx, quote_ctx=fake_qctx, config=cfg
+    )
+    res = asyncio.run(rebal.execute_rebalance(markets={"US"}, execute=False))
+    total_abs_w = sum(abs(o["target_weight"]) for o in res["orders_plan"])
+    assert 0.85 <= total_abs_w <= 0.93
+
+
+
 
 

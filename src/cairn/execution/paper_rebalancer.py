@@ -14,13 +14,16 @@ Safety guardrails (non-negotiable):
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
+import time
 import uuid
 from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from longbridge.openapi import (
     AsyncQuoteContext,
@@ -40,6 +43,33 @@ from cairn.execution.oms import OUTSIDE_RTH_MAP, _estimate_paper_fees, _round_li
 from cairn.research.alpha_campaign import AlphaCampaignConfig, AlphaPlan, build_alpha_plan
 
 USD_TO_HKD_DEFAULT = 7.78
+_ACTIVE_ORDER_STATUSES = {
+    "NOTREPORTED",
+    "REPLACEDNOTREPORTED",
+    "PROTECTEDNOTREPORTED",
+    "VARIETIESNOTREPORTED",
+    "WAITTONEW",
+    "NEW",
+    "WAITTOREPLACE",
+    "PENDINGREPLACE",
+    "WAITTOCANCEL",
+    "PARTIALFILLED",
+}
+_TERMINAL_ORDER_STATUSES = {
+    "FILLED",
+    "CANCELED",
+    "CANCELLED",
+    "REJECTED",
+    "EXPIRED",
+    "PARTIALWITHDRAWAL",
+}
+
+
+def _normalize_order_status(status: Any) -> str:
+    raw = str(status or "").strip()
+    if "." in raw:
+        raw = raw.rsplit(".", 1)[-1]
+    return raw.upper()
 
 
 def load_campaign_state(state_path: Path, config: AlphaCampaignConfig) -> dict[str, Any]:
@@ -244,6 +274,52 @@ class PaperPortfolioRebalancer:
             "positions": positions,
         }
 
+    async def _fetch_inflight_symbols(self) -> set[str]:
+        """Return symbols that currently have active in-flight orders today to avoid duplicate submits."""
+        inflight: set[str] = set()
+        if not hasattr(self.trade_ctx, "today_orders"):
+            return inflight
+        try:
+            orders = await self.trade_ctx.today_orders()
+        except Exception:
+            return inflight
+        for o in orders or []:
+            st = _normalize_order_status(getattr(o, "status", ""))
+            if st in _ACTIVE_ORDER_STATUSES:
+                sym = str(getattr(o, "symbol", "") or "").upper()
+                if sym:
+                    inflight.add(sym)
+        return inflight
+
+    async def _wait_for_orders_settlement(
+        self,
+        order_ids: list[str],
+        *,
+        timeout_sec: float = 12.0,
+        poll_interval_sec: float = 1.5,
+    ) -> dict[str, str]:
+        """Wait briefly for closing orders to reach terminal status so freed buying power settles."""
+        if not order_ids or timeout_sec <= 0 or not hasattr(self.trade_ctx, "order_detail"):
+            return {}
+        deadline = time.monotonic() + timeout_sec
+        statuses: dict[str, str] = {oid: "UNKNOWN" for oid in order_ids}
+        while True:
+            pending = [oid for oid, st in statuses.items() if st not in _TERMINAL_ORDER_STATUSES]
+            if not pending:
+                break
+            for oid in pending:
+                try:
+                    detail = await self.trade_ctx.order_detail(oid)
+                    statuses[oid] = _normalize_order_status(getattr(detail, "status", ""))
+                except Exception:
+                    pass
+            if all(st in _TERMINAL_ORDER_STATUSES for st in statuses.values()):
+                break
+            if time.monotonic() >= deadline:
+                break
+            await asyncio.sleep(min(poll_interval_sec, max(0.1, deadline - time.monotonic())))
+        return statuses
+
     async def execute_rebalance(
         self,
         *,
@@ -253,6 +329,7 @@ class PaperPortfolioRebalancer:
         force_close_symbols: set[str] | None = None,
         only_symbols: set[str] | None = None,
         outside_rth: str = "RTH_ONLY",
+        close_settle_timeout_sec: float = 12.0,
     ) -> dict[str, Any]:
         """Compute target weights and optionally submit marketable LO rebalance orders to paper account."""
         self._assert_paper_safety()
@@ -266,10 +343,30 @@ class PaperPortfolioRebalancer:
         state["latest_nav_hkd"] = nav_hkd
         dd_pct = compute_current_drawdown_pct(state, nav_hkd)
 
+        live_soxx_quote: dict[str, Any] | None = None
+        if "HK" in eff_markets and hasattr(self.quote_ctx, "quote"):
+            try:
+                sq_list = await self.quote_ctx.quote(["SOXX.US"])
+                if sq_list:
+                    sq = sq_list[0]
+                    ts = getattr(sq, "timestamp", None)
+                    td_ny = ""
+                    if isinstance(ts, datetime):
+                        dt_aware = ts.astimezone(ZoneInfo("America/New_York")) if ts.tzinfo else ts.astimezone().astimezone(ZoneInfo("America/New_York"))
+                        td_ny = dt_aware.strftime("%Y%m%d")
+                    live_soxx_quote = {
+                        "last_done": float(getattr(sq, "last_done", 0.0) or 0.0),
+                        "prev_close": float(getattr(sq, "prev_close", 0.0) or 0.0),
+                        "trade_date": td_ny,
+                    }
+            except Exception:
+                live_soxx_quote = None
+
         plan: AlphaPlan = build_alpha_plan(
             self.store,
             self.config,
             current_drawdown_pct=dd_pct,
+            live_soxx_quote=live_soxx_quote,
         )
         merged = plan.merged_weights(markets=eff_markets)
         target_weights = {sym: leg.target_weight for sym, leg in merged.items()}
@@ -333,6 +430,56 @@ class PaperPortfolioRebalancer:
             except Exception:
                 pass
 
+        # IM-budget proportional scaling: prevent high-IM (1.00) symbols from starving later longs/shorts
+        if hasattr(self.trade_ctx, "margin_ratio") and target_weights and nav_hkd > 0 and not only_symbols:
+            im_map: dict[str, float] = {}
+            all_im_syms = sorted(set(target_weights) | set(cur_pos_qty))
+            for sym in all_im_syms:
+                if sym.endswith((".SH", ".SZ")):
+                    continue
+                try:
+                    mr = await self.trade_ctx.margin_ratio(sym)
+                    im_val = float(getattr(mr, "im_factor", 0.5) or 0.5)
+                    im_map[sym] = max(0.20, min(1.0, im_val))
+                except Exception:
+                    im_map[sym] = 0.50
+
+            # Compute IM already tied up in markets NOT being rebalanced right now (e.g. HK held during US night)
+            other_mkt_im = 0.0
+            for sym, qty in cur_pos_qty.items():
+                if qty == 0 or sym in target_weights:
+                    continue
+                mkt_s = Market.from_symbol(sym)
+                if mkt_s.value in eff_markets and sym not in eff_preserve:
+                    continue  # will be closed in this rebalance
+                px_s = float(prices.get(sym) or acct["positions"].get(sym, {}).get("cost_price") or 0.0)
+                if px_s <= 0:
+                    continue
+                notional_hkd = abs(qty) * px_s * (1.0 if mkt_s == Market.HK else usd_to_hkd)
+                other_mkt_im += (notional_hkd / nav_hkd) * im_map.get(sym, 0.50)
+
+            req_im = sum(abs(w) * im_map.get(sym, 0.50) for sym, w in target_weights.items())
+            avail_im_budget = max(0.25, 0.92 - other_mkt_im)
+            if req_im > avail_im_budget and req_im > 0:
+                # Margin-efficiency weighting: gently tilt away from IM=1.00 non-marginable names
+                # so one cash-only stock doesn't choke the whole portfolio's deployed leverage
+                adj_w = {
+                    sym: w / (im_map.get(sym, 0.50) ** 0.75)
+                    for sym, w in target_weights.items()
+                }
+                adj_im = sum(abs(w) * im_map.get(sym, 0.50) for sym, w in adj_w.items())
+                im_scale = avail_im_budget / max(adj_im, 1e-9)
+                cap_w = float(self.config.max_single_position_weight)
+                target_weights = {
+                    sym: round(max(-cap_w, min(cap_w, w * im_scale)), 5)
+                    for sym, w in adj_w.items()
+                }
+                # Final safety pass in case capping left residual or exceeded budget
+                final_im = sum(abs(w) * im_map.get(sym, 0.50) for sym, w in target_weights.items())
+                if final_im > avail_im_budget and final_im > 0:
+                    s2 = avail_im_budget / final_im
+                    target_weights = {sym: round(w * s2, 5) for sym, w in target_weights.items()}
+
         orders_plan = compute_rebalance_deltas(
             nav_hkd=nav_hkd,
             usd_to_hkd=usd_to_hkd,
@@ -355,11 +502,27 @@ class PaperPortfolioRebalancer:
                 if ch_name and "paper" not in ch_name:
                     raise RuntimeError(f"安全拦截：非模拟通道 '{ch_name}'，终止下单！")
 
+            inflight_symbols = await self._fetch_inflight_symbols()
+            closing_order_ids: list[str] = []
+            waited_for_closes = False
+
             for item in orders_plan:
                 sym = item["symbol"]
                 mkt = Market.from_symbol(sym)
                 if mkt == Market.CN or sym.endswith((".SH", ".SZ")):
                     continue
+                if sym in inflight_symbols:
+                    execution_results.append(
+                        {**item, "accepted": False, "status": "SKIPPED_INFLIGHT", "reason": "当日已有在途挂单，跳过防重复提交"}
+                    )
+                    continue
+                # Transition from closing phase to opening phase: wait briefly for closing fills to release buying power
+                if not item.get("is_closing") and closing_order_ids and not waited_for_closes:
+                    waited_for_closes = True
+                    await self._wait_for_orders_settlement(
+                        closing_order_ids,
+                        timeout_sec=close_settle_timeout_sec,
+                    )
                 side_enum = SignalSide.BUY if item["side"] == "BUY" else SignalSide.SELL
                 lb_side = OrderSide.Buy if side_enum == SignalSide.BUY else OrderSide.Sell
                 ref_px = float(item["ref_price"])
@@ -431,6 +594,9 @@ class PaperPortfolioRebalancer:
                         client_request_id=req_id,
                     )
                     order_id = str(getattr(resp, "order_id", ""))
+                    if item.get("is_closing") and order_id:
+                        closing_order_ids.append(order_id)
+                    inflight_symbols.add(sym)
                     self.state_db.log_order(
                         client_request_id=req_id,
                         order_id=order_id,

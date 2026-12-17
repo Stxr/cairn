@@ -65,14 +65,14 @@ def _round_limit_price(
     buf_pct = 0.005 if (market == Market.US and outside_rth.upper() in ("ANY_TIME", "OVERNIGHT")) else 0.003
     buffered = price * (1.0 + buf_pct if side == SignalSide.BUY else 1.0 - buf_pct)
     if market == Market.HK:
-        # HKEX main-board tick ladder (simplified exact tiers for common price bands)
+        # HKEX main-board tick ladder (updated for HKEX Phase-1 minimum spread reduction)
         if buffered < 0.25:
             tick = 0.001
         elif buffered < 0.50:
             tick = 0.005
-        elif buffered < 10.0:
-            tick = 0.01
         elif buffered < 20.0:
+            tick = 0.01
+        elif buffered < 50.0:
             tick = 0.02
         elif buffered < 100.0:
             tick = 0.05
@@ -80,8 +80,10 @@ def _round_limit_price(
             tick = 0.10
         elif buffered < 500.0:
             tick = 0.20
-        else:
+        elif buffered < 1000.0:
             tick = 0.50
+        else:
+            tick = 1.00
         return round(round(buffered / tick) * tick, 3)
     return round(max(buffered, 0.01), 2)
 

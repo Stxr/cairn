@@ -3,14 +3,14 @@
 Validated strictly out-of-sample (2019–2026 full cycle & 2025–2026 OOS) with zero lookahead
 (day-t close signals executed on day-(t+1) open, realistic fees, stamp duty & margin interest):
 
-1. Sleeve `us_v4_idio` (US Cross-Sectional 5-Pillar CAPM-Residual & Flow Alpha, 3d rebalance):
-   - 0.20 * CS_Rank(sharpe_60d)       [Risk-adjusted medium-term momentum]
-   - 0.20 * CS_Rank(idio_sharpe_60d)  [CAPM beta-neutral residual Sharpe (Blitz-Huij-Martens)]
-   - 0.20 * CS_Rank(mom_120d)         [6-month intermediate momentum]
-   - 0.20 * CS_Rank(on_id_3d)         [3d overnight minus intraday institutional flow]
+1. Sleeve `us_turbo_b` (US High-Beta Momentum + CAPM-Residual + FIP Sprint Alpha, 3d rebalance):
+   - 0.25 * CS_Rank(mom_120d)         [6-month intermediate raw momentum]
+   - 0.25 * CS_Rank(idio_mom_60d)     [60d CAPM beta-neutral residual momentum]
    - 0.20 * CS_Rank(trend_pb_60_5)    [60d trend minus 5d pullback, ATR-normalized]
-   - Smart Short Leg: bottom-ranked liquid shortable names strictly filtered by
-     `ann_vol_20d <= 60%` and `close < ema50` (avoids violent short squeezes).
+   - 0.15 * CS_Rank(fip_60d)          [60d Frog-in-the-Pan continuous information]
+   - 0.15 * CS_Rank(on_id_3d)         [3d overnight minus intraday institutional flow]
+   - High-Conviction Equal-Weight 4L/4S (2.20x Long / 1.00x Short), Smart Short Leg filtered by
+     `ann_vol_20d <= 85%` and `close < ema50`.
 
 2. Sleeve `hk_v3_idio` (HK CAPM-Residual Momentum & Southbound Flow Alpha, 5d rebalance):
    - 0.30 * CS_Rank(idio_sharpe_20d)  [20d CAPM residual risk-adjusted momentum]
@@ -78,25 +78,25 @@ class AlphaCampaignConfig:
     start_date: str = "2026-12-02"
     end_date: str = "2027-01-02"
 
-    # Sleeve target weights (as fraction of account NAV; balanced for real initial-margin efficiency across US+HK)
-    us_long_gross: float = 1.30
-    us_short_gross: float = 0.35
-    us_top_k: int = 6
+    # Sleeve target weights (Turbo-B Sprint Mode: concentrated high-beta US L/S + stamp-duty-free HK 2x Semi)
+    us_long_gross: float = 2.20
+    us_short_gross: float = 1.00
+    us_top_k: int = 4
     us_short_k: int = 4
-    us_short_max_ann_vol: float = 0.60
+    us_short_max_ann_vol: float = 0.85
 
-    hk_core_gross: float = 0.45
-    hk_core_top_k: int = 4
+    hk_core_gross: float = 0.00
+    hk_core_top_k: int = 0
     hk_semi2x_gross: float = 0.40
 
-    # Risk guardrails
-    max_single_position_weight: float = 0.35
-    max_total_gross_leverage: float = 3.20
+    # Risk guardrails (calibrated for high-octane sprint mode)
+    max_single_position_weight: float = 0.60
+    max_total_gross_leverage: float = 3.85
     max_catalyst_single_weight: float = 0.15
-    max_catalyst_total_gross: float = 0.40
-    drawdown_brake_pct: float = 0.15       # halve new leverage if drawdown > 15% from peak
-    drawdown_brake_scale: float = 0.55
-    hard_kill_drawdown_pct: float = 0.30   # stop opening new positions if drawdown > 30%
+    max_catalyst_total_gross: float = 0.30
+    drawdown_brake_pct: float = 0.25       # scale leverage to 0.60x if drawdown > 25% from peak
+    drawdown_brake_scale: float = 0.60
+    hard_kill_drawdown_pct: float = 0.45   # stop opening new positions if drawdown > 45%
     preserve_symbols: tuple[str, ...] = ()  # optional manual holdings untouched by rebalancer
 
 
@@ -372,16 +372,34 @@ def build_alpha_features(panel: pl.DataFrame, *, bench_ret_df: pl.DataFrame | No
         (pl.col("close").shift(20).over("symbol") / (pl.col("close").shift(240).over("symbol") + eps) - 1.0).alias("mom_240_20"),
     )
     p = p.with_columns(
-        # US V4 pillars (incl. CAPM residual Sharpe60)
+        # US Turbo-B pillars (raw 120d mom + 60d CAPM residual mom + pullback + FIP60 + flow)
         (pl.col("ret_1d").rolling_mean(60).over("symbol") / (pl.col("vol_60d") + 1e-6)).alias("f_sharpe_60d"),
         (
             pl.col("idio_ret_1d").rolling_mean(60, min_samples=25).over("symbol")
             / (pl.col("idio_ret_1d").rolling_std(60, min_samples=25).over("symbol") + 1e-6)
         ).alias("f_idio_sharpe_60d"),
+        pl.col("idio_ret_1d").rolling_sum(60, min_samples=25).over("symbol").alias("f_idio_mom_60d"),
         pl.col("ret_120d").alias("f_mom_120d"),
         pl.col("on_id_1d").rolling_sum(3).over("symbol").alias("f_on_id_3d"),
         ((pl.col("mom_60_s5") - 2.0 * pl.col("ret_5d")) / (pl.col("atr14_pct") + 0.005)).alias("f_trend_pb_60_5"),
+        (
+            pl.col("ret_60d").sign()
+            * pl.when(pl.col("ret_1d") > 0)
+            .then(1.0)
+            .when(pl.col("ret_1d") < 0)
+            .then(-1.0)
+            .otherwise(0.0)
+            .rolling_mean(60, min_samples=25)
+            .over("symbol")
+        ).alias("f_fip_60d"),
         (-pl.col("ret_3d")).alias("f_rev_3d"),
+        # US Dedicated Short Breakdown pillars (Iteration 5: residual bleed + 60d drawdown + EMA20 velocity + down-volume)
+        (pl.col("close") / (pl.col("high").rolling_max(60, min_samples=20).over("symbol") + eps) - 1.0).alias("f_dd_high60"),
+        (pl.col("ema20") / (pl.col("ema20").shift(10).over("symbol") + eps) - 1.0).alias("f_ema20_slope10"),
+        (
+            pl.when(pl.col("ret_1d") > 0).then(pl.col("volume")).otherwise(0.0).rolling_sum(20, min_samples=10).over("symbol")
+            / (pl.col("volume").rolling_sum(20, min_samples=10).over("symbol") + 1.0)
+        ).alias("f_up_vol_share_20d"),
         # HK V3 pillars (CAPM residual 20d Sharpe/Mom + Southbound intraday + 6m high proximity)
         (
             pl.col("idio_ret_1d").rolling_mean(20, min_samples=10).over("symbol")
@@ -395,12 +413,18 @@ def build_alpha_features(panel: pl.DataFrame, *, bench_ret_df: pl.DataFrame | No
     )
     return p.with_columns(
         (
-            0.20 * _cs_rank("f_sharpe_60d")
-            + 0.20 * _cs_rank("f_idio_sharpe_60d")
-            + 0.20 * _cs_rank("f_mom_120d")
-            + 0.20 * _cs_rank("f_on_id_3d")
+            0.25 * _cs_rank("f_mom_120d")
+            + 0.25 * _cs_rank("f_idio_mom_60d")
             + 0.20 * _cs_rank("f_trend_pb_60_5")
+            + 0.15 * _cs_rank("f_fip_60d")
+            + 0.15 * _cs_rank("f_on_id_3d")
         ).alias("score_us_v1"),
+        (
+            0.30 * _cs_rank("f_idio_mom_60d")
+            + 0.25 * _cs_rank("f_dd_high60")
+            + 0.25 * _cs_rank("f_ema20_slope10")
+            + 0.20 * _cs_rank("f_up_vol_share_20d")
+        ).alias("score_us_short"),
         (
             0.30 * _cs_rank("f_idio_sharpe_20d")
             + 0.20 * _cs_rank("f_idio_mom_20d")
@@ -489,16 +513,22 @@ def compute_us_alpha_targets(
                 )
             )
 
-    # Smart Short Bottom-K: strictly moderate-vol (<60% ann) & confirmed downtrend (close < EMA50)
-    short_picks = [
+    # Smart Short Bottom-K using Dedicated Breakdown Score (`score_us_short`: residual bleed + 60d DD + EMA20 slope + down-vol)
+    long_sym_set = {r["symbol"] for r in long_picks}
+    short_pool = [
         r
-        for r in reversed(rows)
+        for r in rows
         if r["symbol"] not in config.preserve_symbols
+        and r["symbol"] not in long_sym_set
         and r["symbol"] not in US_NON_SHORTABLE_HINTS
         and r["symbol"] not in {"SPY.US", "QQQ.US", "DIA.US", "IWM.US", "TLT.US", "GLD.US"}
+        and r.get("score_us_short") is not None
+        and math.isfinite(float(r["score_us_short"]))
         and float(r["vol_20d"]) * math.sqrt(252.0) <= config.us_short_max_ann_vol
         and float(r["close"]) < float(r["ema50"])
-    ][: config.us_short_k]
+    ]
+    short_pool.sort(key=lambda r: float(r["score_us_short"]))
+    short_picks = short_pool[: config.us_short_k]
 
     if short_picks and eff_short > 0:
         per_sw = min(config.max_single_position_weight, eff_short / len(short_picks))
@@ -511,12 +541,12 @@ def compute_us_alpha_targets(
                     sleeve="us_v1_smart_short",
                     side="SHORT",
                     target_weight=round(-per_sw, 5),
-                    score=round(float(r["score_us_v1"]), 4),
+                    score=round(float(r["score_us_short"]), 4),
                     close=round(float(r["close"]), 4),
                     ann_vol_pct=round(ann_vol, 1),
                     reason=(
-                        f"US低波破位空头(score={r['score_us_v1']:+.3f}, <EMA50, "
-                        f"mom120={r['f_mom_120d']*100:+.1f}%, vol={ann_vol:.0f}%)"
+                        f"US专用破位空头(short_sc={r['score_us_short']:+.3f}, <EMA50, "
+                        f"dd60={r['f_dd_high60']*100:+.1f}%, vol={ann_vol:.0f}%)"
                     ),
                 )
             )
@@ -537,6 +567,7 @@ def compute_hk_alpha_targets(
     *,
     leverage_scale: float = 1.0,
     as_of_date: str | None = None,
+    live_soxx_quote: dict[str, Any] | None = None,
 ) -> tuple[str, list[TargetLeg], dict[str, Any]]:
     """Compute HK_Core (4-pillar trend+Southbound) + HK_Semi2x_LeadLag (7709.HK/7747.HK) target legs."""
     panel = load_market_daily_panel(store, "HK", min_rows=130, as_of_date=as_of_date)
@@ -594,18 +625,44 @@ def compute_hk_alpha_targets(
     soxx_df = store.load_bars_df("SOXX.US", Period.DAY, adjust=AdjustMode.FORWARD)
     soxx_r1, soxx_r3 = 0.0, 0.0
     soxx_dt = ""
+    soxx_dt8 = ""
+    soxx_closes: list[float] = []
     if soxx_df.height >= 5:
-        sdf = soxx_df.sort("timestamp")
+        sdf = soxx_df.sort("timestamp").with_columns(
+            pl.col("timestamp").dt.convert_time_zone("America/New_York").dt.strftime("%Y%m%d").alias("_ny_date")
+        )
         if as_of_date:
             cutoff8 = as_of_date.replace("-", "").strip()[:8]
-            sdf = sdf.filter(pl.col("timestamp").dt.strftime("%Y%m%d") <= cutoff8)
+            sdf = sdf.filter(pl.col("_ny_date") <= cutoff8)
         if sdf.height >= 4:
-            cs = sdf["close"].to_list()
-            soxx_r1 = cs[-1] / cs[-2] - 1.0
-            soxx_r3 = cs[-1] / cs[-4] - 1.0
-            soxx_dt = str(sdf["timestamp"][-1])[:10]
+            soxx_closes = [float(x) for x in sdf["close"].to_list()]
+            soxx_r1 = soxx_closes[-1] / soxx_closes[-2] - 1.0
+            soxx_r3 = soxx_closes[-1] / soxx_closes[-4] - 1.0
+            soxx_dt8 = str(sdf["_ny_date"][-1])
+            soxx_dt = f"{soxx_dt8[:4]}-{soxx_dt8[4:6]}-{soxx_dt8[6:8]}"
 
-    us_semi_bull = (soxx_r3 > 0.015) or (soxx_r1 > 0.012)
+    # Override with live overnight SOXX quote (0 history quota) when available & newer than Parquet
+    used_live_soxx = False
+    if live_soxx_quote:
+        live_last = float(live_soxx_quote.get("last_done") or 0.0)
+        live_prev = float(live_soxx_quote.get("prev_close") or 0.0)
+        live_dt8 = str(live_soxx_quote.get("trade_date") or "").replace("-", "").strip()[:8]
+        if live_last > 0 and live_prev > 0 and (not soxx_dt8 or not live_dt8 or live_dt8 >= soxx_dt8):
+            soxx_r1 = live_last / live_prev - 1.0
+            if live_dt8 and live_dt8 > soxx_dt8 and len(soxx_closes) >= 3:
+                soxx_r3 = live_last / soxx_closes[-3] - 1.0
+            elif len(soxx_closes) >= 4:
+                soxx_r3 = live_last / soxx_closes[-4] - 1.0
+            if live_dt8:
+                soxx_dt8 = live_dt8
+                soxx_dt = f"{live_dt8[:4]}-{live_dt8[4:6]}-{live_dt8[6:8]}"
+            used_live_soxx = True
+
+    # Freshness guard: US SOXX bar must be at least as fresh as HK panel date (prevents stale-signal misfires)
+    soxx_is_fresh = bool(soxx_dt8) and (soxx_dt8 >= latest_date or used_live_soxx)
+    us_semi_bull = soxx_is_fresh and ((soxx_r3 > 0.015) or (soxx_r1 > 0.012))
+    # Hard overnight crash circuit breaker: never buy 2x HK semi ETFs after a severe US SOXX sell-off
+    us_semi_crash = (not soxx_is_fresh) or (soxx_r1 <= -0.02) or (soxx_r3 <= -0.03)
     eff_semi = config.hk_semi2x_gross * leverage_scale
     semi_signals: dict[str, dict[str, Any]] = {}
     semi_candidates: list[tuple[str, float, float, float, str]] = []
@@ -617,7 +674,7 @@ def compute_hk_alpha_targets(
         df = df.sort("timestamp")
         if as_of_date:
             cutoff8 = as_of_date.replace("-", "").strip()[:8]
-            df = df.filter(pl.col("timestamp").dt.strftime("%Y%m%d") <= cutoff8)
+            df = df.filter(pl.col("timestamp").dt.convert_time_zone("Asia/Hong_Kong").dt.strftime("%Y%m%d") <= cutoff8)
         if df.height < 20:
             continue
         df = df.with_columns(
@@ -631,13 +688,23 @@ def compute_hk_alpha_targets(
         e15 = float(last["ema15"])
         ann_v = float(last["vol20"] or 0.05) * math.sqrt(252.0) * 100.0
         uptrend = e5 > e15 and c_px > e15
-        mult = 1.0 if (uptrend and us_semi_bull) else (0.5 if uptrend else 0.0)
+        if us_semi_crash:
+            mult = 0.0
+        elif uptrend and us_semi_bull:
+            mult = 1.0
+        elif uptrend:
+            mult = 0.5
+        else:
+            mult = 0.0
         semi_signals[sym] = {
             "close": round(c_px, 3),
             "ema5": round(e5, 3),
             "ema15": round(e15, 3),
             "uptrend": uptrend,
             "us_semi_bull": us_semi_bull,
+            "us_semi_crash": us_semi_crash,
+            "soxx_fresh": soxx_is_fresh,
+            "used_live_soxx": used_live_soxx,
             "weight_mult": mult,
         }
         if mult > 0 and eff_semi > 0:
@@ -685,6 +752,7 @@ def build_alpha_plan(
     current_drawdown_pct: float = 0.0,
     as_of_date: str | None = None,
     catalysts_path: Path | None = None,
+    live_soxx_quote: dict[str, Any] | None = None,
 ) -> AlphaPlan:
     """Build unified US + HK target portfolio plan with drawdown-brake scaling and event/news catalyst overlay."""
     cfg = config or AlphaCampaignConfig()
@@ -699,7 +767,11 @@ def build_alpha_plan(
         store, cfg, leverage_scale=lev_scale, as_of_date=as_of_date
     )
     hk_dt, hk_legs, hk_diag = compute_hk_alpha_targets(
-        store, cfg, leverage_scale=lev_scale, as_of_date=as_of_date
+        store,
+        cfg,
+        leverage_scale=lev_scale,
+        as_of_date=as_of_date,
+        live_soxx_quote=live_soxx_quote,
     )
 
     # Apply News / Research Event Overlay (vetoes + bounded directional catalyst sleeve)
@@ -824,7 +896,8 @@ def run_rolling_factor_audit(
             (pl.col("open").shift(-(horizon + 1)).over("symbol") / pl.col("open").shift(-1).over("symbol") - 1.0).alias("fwd_ret")
         )
         candidates = [
-            "f_sharpe_60d", "f_idio_sharpe_60d", "f_mom_120d", "f_on_id_3d", "f_trend_pb_60_5",
+            "f_mom_120d", "f_idio_mom_60d", "f_trend_pb_60_5", "f_fip_60d", "f_on_id_3d",
+            "f_sharpe_60d", "f_idio_sharpe_60d",
             "f_idio_sharpe_20d", "f_idio_mom_20d", "f_high120_prox", "f_id_ret_20d",
             "score_us_v1" if mkt == "US" else "score_hk_core",
         ]
